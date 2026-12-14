@@ -90,10 +90,14 @@ export function headlessExecutable(selected = process.env.PI_BROWSER_HARNESS_HEA
 }
 // external: A fresh Chromium ephemeral port prevents attachment to an existing personal CDP endpoint.
 
+/** PI_BROWSER_HARNESS_DISABLE_GPU=1 keeps a headless run off the GPU, whose process crashes under load on shared runners. */
+export function browserArgs(profile, headless, env = process.env) {
+  return ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check',
+    ...(headless ? ['--headless=new'] : []), ...(headless && env.PI_BROWSER_HARNESS_DISABLE_GPU === '1' ? ['--disable-gpu'] : []), 'about:blank'];
+}
+
 function launchBrowser(profile, logFd, headless) {
-  return spawn((headless && headlessExecutable()) || executable(), ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
-    '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check',
-    ...(headless ? ['--headless=new'] : []), 'about:blank'], { detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
+  return spawn((headless && headlessExecutable()) || executable(), browserArgs(profile, headless), { detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
 }
 
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
