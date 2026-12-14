@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { noDisplay, start } from '../scripts/browser.mjs';
+import { browserArgs, noDisplay, start } from '../scripts/browser.mjs';
 
 
 
@@ -105,4 +105,12 @@ test('a Linux host without a display starts headless instead of a browser that e
   assert.equal(noDisplay('linux', { WAYLAND_DISPLAY: 'wayland-0' }), false);
   assert.equal(noDisplay('win32', {}), false);
   assert.equal(noDisplay('darwin', {}), false);
+});
+
+test('GPU stays on for a headless run unless asked off, and a visible browser is never affected', () => {
+  const gpuOff = { PI_BROWSER_HARNESS_DISABLE_GPU: '1' };
+  assert.equal(browserArgs('/p', true, {}).includes('--disable-gpu'), false);
+  assert.equal(browserArgs('/p', true, gpuOff).includes('--disable-gpu'), true);
+  assert.equal(browserArgs('/p', false, gpuOff).includes('--disable-gpu'), false);
+  assert.equal(browserArgs('/p', true, {}).at(-1), 'about:blank');
 });
