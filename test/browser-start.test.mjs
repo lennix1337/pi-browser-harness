@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -113,4 +113,30 @@ test('GPU stays on for a headless run unless asked off, and a visible browser is
   assert.equal(browserArgs('/p', true, gpuOff).includes('--disable-gpu'), true);
   assert.equal(browserArgs('/p', false, gpuOff).includes('--disable-gpu'), false);
   assert.equal(browserArgs('/p', true, {}).at(-1), 'about:blank');
+});
+
+test('a proxy set in the environment routes the browser through it', () => {
+  assert.ok(browserArgs('/p', true, { PI_BROWSER_HARNESS_PROXY: 'socks5://127.0.0.1:1080' }).includes('--proxy-server=socks5://127.0.0.1:1080'));
+  assert.equal(browserArgs('/p', true, {}).some(arg => arg.startsWith('--proxy-server')), false);
+});
+
+test('the browser does not announce itself as automated, so sign-in pages accept it', () => {
+  assert.ok(browserArgs('/p', false, {}).includes('--disable-blink-features=AutomationControlled'));
+});
+
+test('a fixed profile keeps its logins across starts and a stale debugging port file is never read', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'browser-start-'));
+  const profile = join(dir, 'kept');
+  const ready = fileURLToPath(new URL('./fixtures/ready-browser.mjs', import.meta.url));
+  let browser;
+  try {
+    mkdirSync(profile);
+    writeFileSync(join(profile, 'Cookies'), 'login');
+    writeFileSync(join(profile, 'DevToolsActivePort'), '1\n/devtools/browser/stale');
+    const launch = p => (browser = spawn(process.execPath, [ready, p], { detached: true, stdio: 'ignore', windowsHide: true }));
+    const result = await start(true, { dir, launch, env: { PI_BROWSER_HARNESS_PROFILE: profile } });
+    assert.equal(result.profile, profile);
+    assert.equal(readFileSync(join(profile, 'Cookies'), 'utf8'), 'login');
+    assert.notEqual(result.endpoint, 'http://127.0.0.1:1');
+  } finally { reap(dir, browser?.pid); }
 });
