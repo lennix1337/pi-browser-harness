@@ -149,7 +149,6 @@ export async function start(headless, io = {}) {
   }
   mkdirSync(dir, { recursive: true });
   const { mkdtempSync, rmSync } = await import('node:fs');
-  // PI_BROWSER_HARNESS_PROFILE keeps one profile, and its logins, across starts; the default is a fresh one per start.
   const profile = env.PI_BROWSER_HARNESS_PROFILE || mkdtempSync(join(dir, 'profile-'));
   mkdirSync(profile, { recursive: true });
   rmSync(join(profile, 'DevToolsActivePort'), { force: true });
