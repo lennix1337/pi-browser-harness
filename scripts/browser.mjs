@@ -90,14 +90,20 @@ export function headlessExecutable(selected = process.env.PI_BROWSER_HARNESS_HEA
 }
 // external: A fresh Chromium ephemeral port prevents attachment to an existing personal CDP endpoint.
 
-/** PI_BROWSER_HARNESS_DISABLE_GPU=1 keeps a headless run off the GPU, whose process crashes under load on shared runners. */
+/**
+ * PI_BROWSER_HARNESS_DISABLE_GPU=1 keeps a headless run off the GPU, whose process crashes under load on shared runners.
+ * PI_BROWSER_HARNESS_PROXY (for example socks5://127.0.0.1:1080) sends all browser traffic through that proxy.
+ */
 export function browserArgs(profile, headless, env = process.env) {
   return ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check',
+    // external: Google sign-in and Cloudflare refuse a browser whose navigator.webdriver is true.
+    '--disable-blink-features=AutomationControlled',
+    ...(env.PI_BROWSER_HARNESS_PROXY ? ['--proxy-server=' + env.PI_BROWSER_HARNESS_PROXY] : []),
     ...(headless ? ['--headless=new'] : []), ...(headless && env.PI_BROWSER_HARNESS_DISABLE_GPU === '1' ? ['--disable-gpu'] : []), 'about:blank'];
 }
 
-function launchBrowser(profile, logFd, headless) {
-  return spawn((headless && headlessExecutable()) || executable(), browserArgs(profile, headless), { detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
+function launchBrowser(profile, logFd, headless, env = process.env) {
+  return spawn((headless && headlessExecutable()) || executable(), browserArgs(profile, headless, env), { detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
 }
 
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
@@ -134,7 +140,7 @@ export function noDisplay(platform = process.platform, env = process.env) {
 export async function start(headless, io = {}) {
   headless ||= noDisplay();
   // external: A cold Chromium launch can take over 15 seconds to write DevToolsActivePort.
-  const { dir = home, launch = launchBrowser, readyMs = 45000, kill = killTree, confirmMs = 2000 } = io;
+  const { dir = home, launch = launchBrowser, readyMs = 45000, kill = killTree, confirmMs = 2000, env = process.env } = io;
   const file = join(dir, 'browser.json');
   const { saved, current, gone } = await recordedBrowser(file);
   if (saved && !gone) {
@@ -142,12 +148,14 @@ export async function start(headless, io = {}) {
     return { status: 'running', endpoint: saved.endpoint, profile: saved.profile };
   }
   mkdirSync(dir, { recursive: true });
-  const { mkdtempSync } = await import('node:fs');
-  const profile = mkdtempSync(join(dir, 'profile-'));
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const profile = env.PI_BROWSER_HARNESS_PROFILE || mkdtempSync(join(dir, 'profile-'));
+  mkdirSync(profile, { recursive: true });
+  rmSync(join(profile, 'DevToolsActivePort'), { force: true });
   const log = join(profile, 'browser.log');
   const logFd = openSync(log, 'a');
   let child;
-  try { child = await launch(profile, logFd, headless); }
+  try { child = await launch(profile, logFd, headless, env); }
   finally { closeSync(logFd); }
   let failure;
   child.once('error', error => { failure = error; });
