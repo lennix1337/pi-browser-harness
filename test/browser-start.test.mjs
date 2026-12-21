@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { browserArgs, noDisplay, start } from '../scripts/browser.mjs';
+import { browserArgs, majorVersion, noDisplay, normalUserAgent, start } from '../scripts/browser.mjs';
 
 
 
@@ -122,6 +122,34 @@ test('a proxy set in the environment routes the browser through it', () => {
 
 test('the browser does not announce itself as automated, so sign-in pages accept it', () => {
   assert.ok(browserArgs('/p', false, {}).includes('--disable-blink-features=AutomationControlled'));
+});
+
+test('a headless browser presents the normal Chrome user agent of its own version, never HeadlessChrome', () => {
+  const ua = browserArgs('/p', true, {}, '159').find(arg => arg.startsWith('--user-agent='));
+  assert.match(ua, /Chrome\/159\.0\.0\.0 Safari/);
+  assert.doesNotMatch(ua, /Headless/);
+  assert.equal(browserArgs('/p', false, {}, '159').some(arg => arg.startsWith('--user-agent=')), false);
+  assert.equal(browserArgs('/p', true, {}).some(arg => arg.startsWith('--user-agent=')), false);
+  assert.equal(majorVersion('chrome', 'linux', () => ({ stdout: 'Google Chrome for Testing 159.0.8154.6 \n' })), '159');
+  assert.equal(majorVersion('chrome', 'linux', () => ({ stdout: '' })), null);
+  const neverRun = () => assert.fail('Windows browsers open a window on --version');
+  assert.equal(majorVersion('C:\\x\\chrome-headless-shell\\win64-159.0.8154.6\\chrome-headless-shell-win64\\chrome-headless-shell.exe', 'win32', neverRun), '159');
+  assert.equal(majorVersion('C:/Edge/Application/msedge.exe', 'win32', neverRun), null);
+  assert.equal(majorVersion('\\\\10.0.0.12\\apps\\chrome.exe', 'win32', neverRun), null);
+  assert.match(normalUserAgent('159', 'win32'), /Windows NT 10\.0/);
+});
+
+test('a version probe that ignores SIGTERM does not block the launch', { skip: process.platform === 'win32' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bh-version-'));
+  const exe = join(dir, 'chrome');
+  writeFileSync(exe, "#!/bin/sh\ntrap '' TERM\nexec sleep 30\n", { mode: 0o755 });
+  try {
+    const started = Date.now();
+    assert.equal(majorVersion(exe, 'linux', undefined, 300), null);
+    assert.ok(Date.now() - started < 5000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('a fixed profile keeps its logins across starts and a stale debugging port file is never read', async () => {

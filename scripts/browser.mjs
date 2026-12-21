@@ -94,16 +94,35 @@ export function headlessExecutable(selected = process.env.PI_BROWSER_HARNESS_HEA
  * PI_BROWSER_HARNESS_DISABLE_GPU=1 keeps a headless run off the GPU, whose process crashes under load on shared runners.
  * PI_BROWSER_HARNESS_PROXY (for example socks5://127.0.0.1:1080) sends all browser traffic through that proxy.
  */
-export function browserArgs(profile, headless, env = process.env) {
+export function browserArgs(profile, headless, env = process.env, major = null) {
   return ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check',
     // external: Google sign-in and Cloudflare refuse a browser whose navigator.webdriver is true.
     '--disable-blink-features=AutomationControlled',
     ...(env.PI_BROWSER_HARNESS_PROXY ? ['--proxy-server=' + env.PI_BROWSER_HARNESS_PROXY] : []),
-    ...(headless ? ['--headless=new'] : []), ...(headless && env.PI_BROWSER_HARNESS_DISABLE_GPU === '1' ? ['--disable-gpu'] : []), 'about:blank'];
+    ...(headless ? ['--headless=new'] : []), ...(headless && env.PI_BROWSER_HARNESS_DISABLE_GPU === '1' ? ['--disable-gpu'] : []),
+    // external: Cloudflare blocks the HeadlessChrome user agent; the normal one keeps the browser's own major version.
+    ...(headless && major ? ['--user-agent=' + normalUserAgent(major)] : []), 'about:blank'];
+}
+
+export function normalUserAgent(major, platform = process.platform) {
+  const os = platform === 'win32' ? 'Windows NT 10.0; Win64; x64' : platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'X11; Linux x86_64';
+  return `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+}
+
+/**
+ * The browser's major version, or null when unknown (the user agent then stays as it is).
+ * external: Windows Chrome and Edge ignore `--version` and open a window, so on Windows only chrome-headless-shell,
+ * which carries its version in its cache path, gets one.
+ */
+export function majorVersion(exe, platform = process.platform, run = spawnSync, timeout = 10000) {
+  // external: A wrapper script may ignore SIGTERM; SIGKILL keeps a stuck probe from blocking the launch.
+  if (platform !== 'win32') return run(exe, ['--version'], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'] }).stdout?.match(/(\d+)\.\d+\.\d+\.\d+/)?.[1] ?? null;
+  return exe.replaceAll('\\', '/').match(/\/chrome-headless-shell\/[a-z0-9]+-(\d+)\.\d+\.\d+\.\d+\//)?.[1] ?? null;
 }
 
 function launchBrowser(profile, logFd, headless, env = process.env) {
-  return spawn((headless && headlessExecutable()) || executable(), browserArgs(profile, headless, env), { detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
+  const exe = (headless && headlessExecutable()) || executable();
+  return spawn(exe, browserArgs(profile, headless, env, headless ? majorVersion(exe) : null), { detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
 }
 
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
