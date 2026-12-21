@@ -114,8 +114,9 @@ export function normalUserAgent(major, platform = process.platform) {
  * external: Windows Chrome and Edge ignore `--version` and open a window, so on Windows only chrome-headless-shell,
  * which carries its version in its cache path, gets one.
  */
-export function majorVersion(exe, platform = process.platform, run = spawnSync) {
-  if (platform !== 'win32') return run(exe, ['--version'], { encoding: 'utf8', timeout: 10000 }).stdout?.match(/(\d+)\.\d+\.\d+\.\d+/)?.[1] ?? null;
+export function majorVersion(exe, platform = process.platform, run = spawnSync, timeout = 10000) {
+  // external: A wrapper script may ignore SIGTERM; SIGKILL keeps a stuck probe from blocking the launch.
+  if (platform !== 'win32') return run(exe, ['--version'], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'] }).stdout?.match(/(\d+)\.\d+\.\d+\.\d+/)?.[1] ?? null;
   return exe.replaceAll('\\', '/').match(/\/chrome-headless-shell\/[a-z0-9]+-(\d+)\.\d+\.\d+\.\d+\//)?.[1] ?? null;
 }
 

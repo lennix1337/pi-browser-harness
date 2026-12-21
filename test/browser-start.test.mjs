@@ -139,6 +139,19 @@ test('a headless browser presents the normal Chrome user agent of its own versio
   assert.match(normalUserAgent('159', 'win32'), /Windows NT 10\.0/);
 });
 
+test('a version probe that ignores SIGTERM does not block the launch', { skip: process.platform === 'win32' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bh-version-'));
+  const exe = join(dir, 'chrome');
+  writeFileSync(exe, "#!/bin/sh\ntrap '' TERM\nexec sleep 30\n", { mode: 0o755 });
+  try {
+    const started = Date.now();
+    assert.equal(majorVersion(exe, 'linux', undefined, 300), null);
+    assert.ok(Date.now() - started < 5000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a fixed profile keeps its logins across starts and a stale debugging port file is never read', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'browser-start-'));
   const profile = join(dir, 'kept');
