@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync, openSync, closeSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
@@ -111,19 +111,12 @@ export function normalUserAgent(major, platform = process.platform) {
 
 /**
  * The browser's major version, or null when unknown (the user agent then stays as it is).
- * external: Windows Chrome and Edge ignore `--version` and open a window, so there the version comes from the
- * version-named folder beside the executable (chrome-headless-shell carries it in its cache path).
+ * external: Windows Chrome and Edge ignore `--version` and open a window, so on Windows only chrome-headless-shell,
+ * which carries its version in its cache path, gets one.
  */
-export function majorVersion(exe, platform = process.platform, run = spawnSync, list = readdirSync) {
-  const major = text => text.match(/(\d+)\.\d+\.\d+\.\d+/)?.[1] ?? null;
-  if (platform !== 'win32') return major(run(exe, ['--version'], { encoding: 'utf8', timeout: 10000 }).stdout ?? '');
-  let names;
-  try { names = list(dirname(exe)); } catch { names = []; }
-  const folders = names.filter(name => /^\d+\.\d+\.\d+\.\d+$/.test(name));
-  // external: An update can leave the old and new version folders side by side; which one runs is then unknown.
-  const folder = folders.length === 1 ? folders[0] : folders.length ? '' : undefined;
-  const shell = exe.replaceAll('\\', '/').match(/\/chrome-headless-shell\/[a-z0-9]+-(\d+\.\d+\.\d+\.\d+)\//)?.[1];
-  return major(folder ?? shell ?? '');
+export function majorVersion(exe, platform = process.platform, run = spawnSync) {
+  if (platform !== 'win32') return run(exe, ['--version'], { encoding: 'utf8', timeout: 10000 }).stdout?.match(/(\d+)\.\d+\.\d+\.\d+/)?.[1] ?? null;
+  return exe.replaceAll('\\', '/').match(/\/chrome-headless-shell\/[a-z0-9]+-(\d+)\.\d+\.\d+\.\d+\//)?.[1] ?? null;
 }
 
 function launchBrowser(profile, logFd, headless, env = process.env) {
