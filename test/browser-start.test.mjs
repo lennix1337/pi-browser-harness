@@ -136,6 +136,7 @@ test('a headless browser presents the normal Chrome user agent of its own versio
   assert.equal(majorVersion('C:/Edge/Application/msedge.exe', 'win32', neverRun, () => ['Locales', '143.0.3650.66', 'msedge.exe']), '143');
   assert.equal(majorVersion('C:/x/chrome-headless-shell/win64-159.0.8154.6/chrome-headless-shell-win64/chrome-headless-shell.exe', 'win32', neverRun, () => []), '159');
   assert.equal(majorVersion('C:/x/chrome.exe', 'win32', neverRun, () => { throw new Error('ENOENT'); }), null);
+  assert.equal(majorVersion('C:/Edge/Application/msedge.exe', 'win32', neverRun, () => ['142.0.1.1', '143.0.3650.66']), null);
   assert.equal(majorVersion('\\\\10.0.0.12\\apps\\chrome.exe', 'win32', neverRun, () => []), null);
   assert.match(normalUserAgent('159', 'win32'), /Windows NT 10\.0/);
 });

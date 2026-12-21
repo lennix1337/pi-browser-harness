@@ -119,7 +119,9 @@ export function majorVersion(exe, platform = process.platform, run = spawnSync, 
   if (platform !== 'win32') return major(run(exe, ['--version'], { encoding: 'utf8', timeout: 10000 }).stdout ?? '');
   let names;
   try { names = list(dirname(exe)); } catch { names = []; }
-  const folder = names.find(name => /^\d+\.\d+\.\d+\.\d+$/.test(name));
+  const folders = names.filter(name => /^\d+\.\d+\.\d+\.\d+$/.test(name));
+  // external: An update can leave the old and new version folders side by side; which one runs is then unknown.
+  const folder = folders.length === 1 ? folders[0] : folders.length ? '' : undefined;
   const shell = exe.replaceAll('\\', '/').match(/\/chrome-headless-shell\/[a-z0-9]+-(\d+\.\d+\.\d+\.\d+)\//)?.[1];
   return major(folder ?? shell ?? '');
 }
