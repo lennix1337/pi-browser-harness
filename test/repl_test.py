@@ -1,9 +1,13 @@
 """The REPL cell runtime: persistent namespace per tab, a guarded cdp(), refusal before running, error vs uncertain,
 dialog policy and event routing. No browser: browser_harness.helpers is replaced by a recording double."""
+import gc
 import importlib.util
 import sys
 import threading
+import time
 import unittest
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -544,6 +548,141 @@ class ConsoleAndErrors(unittest.TestCase):
             out,
             '[state] http://127.0.0.1:8080/page\nwebmcp: submit_form\nconsole: 1 error\n[1] button "Submit"\n',
         )
+
+
+class AxLifecycle(unittest.TestCase):
+    def wait_for_threads(self, expected, timeout=1.0):
+        deadline = time.monotonic() + timeout
+        while threading.active_count() > expected and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def test_real_make_ax_cycles_return_threads_to_baseline_and_collect_weakrefs(self):
+        Harness(self)
+        router = repl.Router(min_interval=0)
+        baseline = threading.active_count()
+        tab_refs = []
+        ax_refs = []
+
+        for i in range(10):
+            tab = repl.Tab(router, ENDPOINT, f"target-{i}", f"session-{i}")
+            helpers = tab.ax
+            self.assertIsInstance(helpers, repl._TabAxHelpers)
+            futures = [helpers._pool.submit(lambda n=n: n * 2) for n in range(4)]
+            self.assertEqual([f.result(timeout=5) for f in futures], [0, 2, 4, 6])
+            tab_refs.append(weakref.ref(tab))
+            ax_refs.append(weakref.ref(helpers))
+            tab.close()
+            del helpers
+            del tab
+
+        gc.collect()
+        self.wait_for_threads(baseline)
+        self.assertEqual(threading.active_count(), baseline)
+        self.assertTrue(all(ref() is None for ref in tab_refs), "closed Tab instances should be garbage-collected")
+        self.assertTrue(all(ref() is None for ref in ax_refs), "closed AxHelpers instances should be garbage-collected")
+
+    def test_close_is_idempotent_and_safe_when_ax_is_unused(self):
+        Harness(self)
+        router = repl.Router(min_interval=0)
+
+        unused = repl.Tab(router, ENDPOINT, "unused-target", "unused-session")
+        unused.ax_queue.append({"method": "Network.requestWillBeSent", "params": {}})
+        unused.close()
+        unused.close()
+        self.assertIsNone(unused._ax)
+        self.assertEqual(len(unused.ax_queue), 0)
+        self.assertEqual(unused.namespace, {})
+        self.assertNotIn("unused-session", router.tabs)
+
+        used = repl.Tab(router, ENDPOINT, "used-target", "used-session")
+        helpers = used.ax
+        with patch.object(helpers._pool, "shutdown", wraps=helpers._pool.shutdown) as shutdown:
+            used.close()
+            used.close()
+            helpers.close()
+        shutdown.assert_called_once_with(wait=True, cancel_futures=True)
+        self.assertIsNone(used._ax)
+
+    def test_close_cleans_up_even_when_stop_interceptor_raises(self):
+        Harness(self)
+        router = repl.Router(min_interval=0)
+        tab = repl.Tab(router, ENDPOINT, "err-target", "err-session")
+        helpers = tab.ax
+        self.assertEqual(helpers._pool.submit(lambda: 42).result(timeout=5), 42)
+        tab.ax_queue.append({"method": "Network.loadingFinished", "params": {"requestId": "r1"}})
+
+        class BrokenInterceptor:
+            def close(self):
+                raise RuntimeError("interceptor teardown failed")
+
+        tab.interceptor = BrokenInterceptor()
+        with self.assertRaisesRegex(RuntimeError, "interceptor teardown failed"):
+            tab.close()
+
+        self.assertNotIn("err-session", router.tabs)
+        self.assertIsNone(tab._ax)
+        self.assertEqual(len(tab.ax_queue), 0)
+        self.assertEqual(tab.namespace, {})
+        with self.assertRaises(RuntimeError):
+            helpers._pool.submit(lambda: 1)
+
+    def test_close_shuts_down_pool_for_custom_ax_factory_without_close_method(self):
+        Harness(self)
+        router = repl.Router(min_interval=0)
+        pool = ThreadPoolExecutor(2)
+        self.addCleanup(pool.shutdown, wait=True, cancel_futures=True)
+
+        class CustomAx:
+            def __init__(self, cdp, log=print, on_event=None):
+                self._pool = pool
+
+        tab = repl.Tab(router, ENDPOINT, "custom-target", "custom-session", ax_factory=CustomAx)
+        _ = tab.ax
+        with patch.object(pool, "shutdown", wraps=pool.shutdown) as shutdown:
+            tab.close()
+        shutdown.assert_called_once_with(wait=True, cancel_futures=True)
+        self.assertIsNone(tab._ax)
+
+    def test_routed_network_events_update_ax_state_without_polling_thread(self):
+        harness = Harness(self)
+        router = repl.Router(min_interval=0)
+        tab = repl.Tab(router, ENDPOINT, "net-target", "net-session")
+        self.addCleanup(tab.close)
+        helpers = tab.ax
+
+        harness.events = [
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "net-session",
+                "params": {"requestId": "r1", "type": "Fetch", "request": {"method": "GET", "url": "http://x/api"}},
+            },
+            {
+                "method": "Network.loadingFailed",
+                "session_id": "net-session",
+                "params": {"requestId": "doc1", "type": "Document", "errorText": "net::ERR_NAME_NOT_RESOLVED"},
+            },
+            {
+                "method": "Page.javascriptDialogOpening",
+                "session_id": "net-session",
+                "params": {"type": "confirm", "message": "proceed?", "defaultPrompt": ""},
+            },
+        ]
+        router.pump()
+
+        self.assertIn("r1", helpers.inflight.get("net-session", {}))
+        self.assertIn("net-session", helpers.last_net)
+        self.assertEqual(helpers.nav_errors.get("net-session"), "net::ERR_NAME_NOT_RESOLVED")
+        self.assertEqual(helpers.dialogs, [], "Tab keeps dialog policy instead of forwarding dialogs to AxHelpers")
+
+        harness.events = [
+            {
+                "method": "Network.loadingFinished",
+                "session_id": "net-session",
+                "params": {"requestId": "r1"},
+            }
+        ]
+        router.pump()
+        self.assertNotIn("r1", helpers.inflight.get("net-session", {}))
 
 
 if __name__ == "__main__":
