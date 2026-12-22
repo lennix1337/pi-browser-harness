@@ -1,6 +1,7 @@
 {
   "version": 1,
   "checks": {
+    "lint-comments": { "argv": ["node", "scripts/lint-comments.mjs"], "timeoutMs": 30000, "description": "Comment policy lint on tracked JS/TS files, offline" },
     "typecheck": { "argv": ["node", "node_modules/typescript/bin/tsc", "--noEmit"], "timeoutMs": 60000, "description": "Strict TypeScript, no inference/network" },
     "unit": { "argv": ["node", "--import", "tsx", "--test", "test/controller.test.ts", "test/discovery.test.ts", "test/browser.test.mjs", "test/browser-start.test.mjs", "test/browser-cli.test.mjs", "test/bridge-worker.test.ts", "test/extension-lifecycle.test.ts", "test/only-root.test.ts"], "timeoutMs": 60000, "description": "Controller boundaries (exec/state surface, FIFO, receipts), persistent bridge worker lifecycle, session shutdown and fresh native Pi discovery, offline" },
     "mutations": { "argv": ["node", "test/mutations.mjs"], "timeoutMs": 60000, "description": "Disposable ownership/session/endpoint/replay/closure/URL/concurrency/paging/shutdown/idle/failed-start cleanup, REPL guard, per-session daemon and request-editor boundary mutants must fail assertions" },

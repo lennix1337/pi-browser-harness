@@ -385,7 +385,6 @@ class Tab:
 
     def _ax_cdp(self, method, session_id=None, **params):
         self._guard(method)
-        self.called = True
         return self._raw(method, params)
 
     def cdp(self, method, session_id=None, **params):
@@ -394,7 +393,6 @@ class Tab:
         params.pop("targetId", None) if method == "Target.getTargetInfo" else None
         if is_effect(method):
             self.effect = True
-        self.called = True
         return self._raw(method, params)
 
     def _emit(self, text):
@@ -562,7 +560,6 @@ class Tab:
                 "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop, "screenshot": screenshot}
 
     def _read(self, method, **params):
-        self.called = True
         return self._raw(method, params)
 
     def _webmcp_list(self, quiet=False):
@@ -673,7 +670,6 @@ class Tab:
     def run(self, code, on_output=None):
         """`on_output` is told each piece of text the cell prints as it happens, so a cell that never ends still shows where it was."""
         self.effect = False
-        self.called = False
         self.buffer = []
         stdout = _Writer(self.buffer, on_output)
         try:
@@ -703,7 +699,6 @@ class Tab:
 
     def state(self, max=3000):
         self.effect = False
-        self.called = False
         self.buffer = []
         stdout = _Writer(self.buffer)
         failure = None

@@ -9,9 +9,10 @@ git clone https://github.com/lennix1337/pi-browser-harness.git
 cd pi-browser-harness
 npm ci --ignore-scripts
 npm run setup
+npm run hooks:install
 ```
 
-Requer Node 24.2+, `uv` e Edge/Chrome instalado. `uv sync --frozen --python 3.12` usa ambiente `.venv` local e dependências fixadas por `uv.lock`; não instala ferramentas globais. Adicione o caminho absoluto deste pacote a `packages` em `~/.pi/agent/settings.json` e faça `/reload` uma vez. Os dotfiles do proprietário já contêm pacote, pin e instaladores Windows/macOS.
+Requer Node 24.2+, `uv` e Edge/Chrome instalado. `uv sync --frozen --python 3.12` usa ambiente `.venv` local e dependências fixadas por `uv.lock`; não instala ferramentas globais. `npm run hooks:install` configura `git config core.hooksPath .githooks` para executar o lint de comentários (`.githooks/pre-commit`) antes de cada commit, mantendo a instalação compatível com `npm ci --ignore-scripts`. Adicione o caminho absoluto deste pacote a `packages` em `~/.pi/agent/settings.json` e faça `/reload` uma vez. Os dotfiles do proprietário já contêm pacote, pin e instaladores Windows/macOS.
 
 ```sh
 npm run browser -- start            # perfil isolado, janela visível
@@ -86,7 +87,7 @@ npm run smoke
 npm run smoke:webmcp
 ```
 
-As mesmas receitas estão em `.pi/checks.json` (incluindo `browser-smoke` e `webmcp-smoke`, ambos executados por `npm run smoke`). O smoke usa pacote real via `DefaultResourceLoader` → ferramenta nativa → Python upstream → daemon → CDP → formulário HTTP local; verifica texto digitado, um POST, resultado visível, JPEG, aba sentinela intacta, recusa de aba alheia e fechamento dos recursos próprios. A edição é confirmada pelo servidor local (URL, método, cabeçalhos, corpo Unicode); também cobre variáveis por aba, recusas do guarda, diálogos, prazo estourado com reinício do REPL, filtros, limite de aplicações, URL de outra origem recusada, parada, EOF e morte do worker sem replay. Sem provedor/modelo. Artefatos ficam fora do Git em `../local-validation/runs/browser-harness/` (ou `PI_BROWSER_HARNESS_EVIDENCE`). Windows/Edge local validado; CI testa Windows/Linux, macOS depende de validação na máquina alvo.
+As mesmas receitas estão em `.pi/checks.json` (incluindo `lint-comments` e `typecheck`, equivalentes a `npm run check`, e `browser-smoke` e `webmcp-smoke`, ambos executados por `npm run smoke`). O hook `.githooks/pre-commit` (ativado com `npm run hooks:install`) roda `node scripts/lint-comments.mjs` antes de cada commit. O smoke usa pacote real via `DefaultResourceLoader` → ferramenta nativa → Python upstream → daemon → CDP → formulário HTTP local; verifica texto digitado, um POST, resultado visível, JPEG, aba sentinela intacta, recusa de aba alheia e fechamento dos recursos próprios. A edição é confirmada pelo servidor local (URL, método, cabeçalhos, corpo Unicode); também cobre variáveis por aba, recusas do guarda, diálogos, prazo estourado com reinício do REPL, filtros, limite de aplicações, URL de outra origem recusada, parada, EOF e morte do worker sem replay. Sem provedor/modelo. Artefatos ficam fora do Git em `../local-validation/runs/browser-harness/` (ou `PI_BROWSER_HARNESS_EVIDENCE`). Windows/Edge local validado; CI testa Windows/Linux, macOS depende de validação na máquina alvo.
 
 ## Origem
 
