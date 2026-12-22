@@ -1,12 +1,20 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const root = fileURLToPath(new URL('../', import.meta.url));
 export const python = join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
-export function endpoint(value = process.env.PI_BROWSER_HARNESS_CDP_URL ?? 'http://127.0.0.1:9333') {
+const runtimeHome = () => process.env.PI_BROWSER_HARNESS_HOME ?? join(homedir(), '.cache', 'pi-browser-harness');
+/** The CDP origin of the isolated browser `npm run browser -- start` recorded; its port changes on every start. */
+export function recordedEndpoint(home = runtimeHome()): string | undefined {
+  try {
+    const { endpoint } = JSON.parse(readFileSync(join(home, 'browser.json'), 'utf8'));
+    return typeof endpoint === 'string' ? endpoint : undefined;
+  } catch { return undefined; }
+}
+export function endpoint(value = process.env.PI_BROWSER_HARNESS_CDP_URL ?? recordedEndpoint() ?? 'http://127.0.0.1:9333') {
   const u = new URL(value);
   if (u.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)
     || u.username || u.password || u.pathname !== '/' || u.search || u.hash) {
@@ -40,7 +48,7 @@ function head(): string | undefined {
 export function installation() {
   const sha = head();
   return { root: realpathSync.native(root), ...(sha ? { head: sha } : {}), installed: existsSync(python), version: 'browser-harness 0.1.13',
-    defaultEndpoint: endpoint(), runtimeHome: process.env.PI_BROWSER_HARNESS_HOME ?? join(homedir(), '.cache', 'pi-browser-harness'),
+    defaultEndpoint: endpoint(), runtimeHome: runtimeHome(),
     setup: `cd ${root} && npm run setup`, start: `cd ${root} && npm run browser -- start`,
     scope: 'Owned tabs only; status never attaches or launches (it only asks each owned tab\'s browser /json/version). Local CDP. No cloud, telemetry or recordings.' };
 }
