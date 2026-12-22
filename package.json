@@ -27,7 +27,8 @@
     "mutations": "node test/mutations.mjs",
     "setup": "uv sync --frozen --python 3.12",
     "browser": "node scripts/browser.mjs",
-    "smoke": "node --import tsx test/browser-smoke.ts"
+    "smoke": "node --import tsx test/browser-smoke.ts && npm run smoke:webmcp",
+    "smoke:webmcp": "node --import tsx --test test/webmcp-smoke.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.4.0",

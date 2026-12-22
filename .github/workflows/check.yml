@@ -31,4 +31,5 @@ jobs:
           name: browser-diagnostics-${{ matrix.os }}
           path: |
             ${{ runner.temp }}/pi-browser-real-*/profile-*/browser.log
+            ${{ runner.temp }}/pi-browser-webmcp-*/profile-*/browser.log
             ${{ runner.temp }}/browser-harness-evidence/**

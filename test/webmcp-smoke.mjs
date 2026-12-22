@@ -98,7 +98,19 @@ describe('WebMCP helpers and state output', () => {
   let endpoint;
   let bridge;
   let controller;
+  let failed = false;
   const tabs = [];
+
+  function smokeTest(name, fn) {
+    test(name, async () => {
+      try {
+        await fn();
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    });
+  }
 
   async function openTab(path) {
     const opened = await controller.execute({ action: 'open', endpoint, url: base + path });
@@ -118,24 +130,29 @@ describe('WebMCP helpers and state output', () => {
   }
 
   before(async () => {
-    home = mkdtempSync(join(tmpdir(), 'pi-browser-webmcp-'));
+    home = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'pi-browser-webmcp-'));
     env = { ...process.env, PI_BROWSER_HARNESS_HOME: home };
-    server = createServer((req, res) => {
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      if (req.url === '/register') { res.end(REGISTER_HTML); return; }
-      if (req.url === '/provide') { res.end(PROVIDE_HTML); return; }
-      res.end(PLAIN_HTML);
-    });
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    base = `http://127.0.0.1:${server.address().port}`;
-    const launched = JSON.parse(execFileSync(process.execPath, ['scripts/browser.mjs', 'start', '--headless'], { encoding: 'utf8', env }));
-    endpoint = launched.endpoint;
-    const prevHome = process.env.PI_BROWSER_HARNESS_HOME;
-    process.env.PI_BROWSER_HARNESS_HOME = home;
-    bridge = new BridgeSession();
-    controller = new Controller((request, signal) => bridge.send(request, signal));
-    if (prevHome === undefined) delete process.env.PI_BROWSER_HARNESS_HOME;
-    else process.env.PI_BROWSER_HARNESS_HOME = prevHome;
+    try {
+      server = createServer((req, res) => {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        if (req.url === '/register') { res.end(REGISTER_HTML); return; }
+        if (req.url === '/provide') { res.end(PROVIDE_HTML); return; }
+        res.end(PLAIN_HTML);
+      });
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      base = `http://127.0.0.1:${server.address().port}`;
+      const launched = JSON.parse(execFileSync(process.execPath, ['scripts/browser.mjs', 'start', '--headless'], { encoding: 'utf8', env }));
+      endpoint = launched.endpoint;
+      const prevHome = process.env.PI_BROWSER_HARNESS_HOME;
+      process.env.PI_BROWSER_HARNESS_HOME = home;
+      bridge = new BridgeSession();
+      controller = new Controller((request, signal) => bridge.send(request, signal));
+      if (prevHome === undefined) delete process.env.PI_BROWSER_HARNESS_HOME;
+      else process.env.PI_BROWSER_HARNESS_HOME = prevHome;
+    } catch (error) {
+      failed = true;
+      throw error;
+    }
   });
 
   after(async () => {
@@ -145,10 +162,20 @@ describe('WebMCP helpers and state output', () => {
     try { await bridge?.close(); } catch {}
     try { execFileSync(process.execPath, ['scripts/browser.mjs', 'stop'], { encoding: 'utf8', env }); } catch {}
     if (server) await new Promise(resolve => server.close(() => resolve()));
-    if (home) rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+    if (home && !failed && !process.env.RUNNER_TEMP) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          rmSync(home, { recursive: true, force: true });
+          break;
+        } catch (error) {
+          if (attempt === 4 || (error?.code !== 'ENOTEMPTY' && error?.code !== 'EBUSY')) throw error;
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
+      }
+    }
   });
 
-  test('registerTool page: lists both tools, calls them to mutate DOM, errors on unknown name, and reports webmcp line in state()', async () => {
+  smokeTest('registerTool page: lists both tools, calls them to mutate DOM, errors on unknown name, and reports webmcp line in state()', async () => {
     const tab = await openTab('/register');
 
     const listed = await execJson(tab, 'webmcp_tools()');
@@ -194,7 +221,7 @@ describe('WebMCP helpers and state output', () => {
     assert.match(unknown.value.message, /add_mugs/);
   });
 
-  test('provideContext page: lists tools, runs them, reports state line, and surfaces tool execution errors', async () => {
+  smokeTest('provideContext page: lists tools, runs them, reports state line, and surfaces tool execution errors', async () => {
     const tab = await openTab('/provide');
 
     const listed = await execJson(tab, 'webmcp_tools()');
@@ -218,7 +245,7 @@ describe('WebMCP helpers and state output', () => {
     assert.match(failed.value.message, /inventory locked/);
   });
 
-  test('page without tools returns [] and omits the webmcp line from state()', async () => {
+  smokeTest('page without tools returns [] and omits the webmcp line from state()', async () => {
     const tab = await openTab('/plain');
 
     const listed = await execJson(tab, 'webmcp_tools()');
@@ -238,7 +265,7 @@ describe('WebMCP helpers and state output', () => {
     assert.match(unknown.value.message, /add_mugs/);
   });
 
-  test('native navigator.modelContext is preserved and never overridden by the shim', async () => {
+  smokeTest('native navigator.modelContext is preserved and never overridden by the shim', async () => {
     const tab = await openTab('/plain');
     const preserved = await execJson(tab, `js("""(() => {
       const native = {

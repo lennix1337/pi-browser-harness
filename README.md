@@ -83,9 +83,10 @@ npm test
 npm run mutations
 uv run --frozen --offline python -m unittest discover -s test -p "*_test.py"
 npm run smoke
+npm run smoke:webmcp
 ```
 
-As mesmas receitas estão em `.pi/checks.json`. O smoke usa pacote real via `DefaultResourceLoader` → ferramenta nativa → Python upstream → daemon → CDP → formulário HTTP local; verifica texto digitado, um POST, resultado visível, JPEG, aba sentinela intacta, recusa de aba alheia e fechamento dos recursos próprios. A edição é confirmada pelo servidor local (URL, método, cabeçalhos, corpo Unicode); também cobre variáveis por aba, recusas do guarda, diálogos, prazo estourado com reinício do REPL, filtros, limite de aplicações, URL de outra origem recusada, parada, EOF e morte do worker sem replay. Sem provedor/modelo. Artefatos ficam fora do Git em `../local-validation/runs/browser-harness/` (ou `PI_BROWSER_HARNESS_EVIDENCE`). Windows/Edge local validado; CI testa Windows/Linux, macOS depende de validação na máquina alvo.
+As mesmas receitas estão em `.pi/checks.json` (incluindo `browser-smoke` e `webmcp-smoke`, ambos executados por `npm run smoke`). O smoke usa pacote real via `DefaultResourceLoader` → ferramenta nativa → Python upstream → daemon → CDP → formulário HTTP local; verifica texto digitado, um POST, resultado visível, JPEG, aba sentinela intacta, recusa de aba alheia e fechamento dos recursos próprios. A edição é confirmada pelo servidor local (URL, método, cabeçalhos, corpo Unicode); também cobre variáveis por aba, recusas do guarda, diálogos, prazo estourado com reinício do REPL, filtros, limite de aplicações, URL de outra origem recusada, parada, EOF e morte do worker sem replay. Sem provedor/modelo. Artefatos ficam fora do Git em `../local-validation/runs/browser-harness/` (ou `PI_BROWSER_HARNESS_EVIDENCE`). Windows/Edge local validado; CI testa Windows/Linux, macOS depende de validação na máquina alvo.
 
 ## Origem
 
