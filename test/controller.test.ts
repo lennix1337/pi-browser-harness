@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { Controller, render, type Args } from '../src/controller.ts';
-import { endpoint, type Request } from '../src/client.ts';
+import { endpoint, recordedEndpoint, type Request } from '../src/client.ts';
 
 const ok = (output = '', url = 'https://example.com/') => ({ status: 'ok', output, url });
 
@@ -27,6 +30,17 @@ test('status is read-only; rejects unowned tabs and invalid actions before trans
   }
   for (const args of [{ action: 'unknown' }, { action: 'status', tab: 'personal' }]) assert.equal((await controller.execute(args)).isError, true);
   assert.deepEqual(calls, []);
+});
+
+test('the default endpoint is the browser the package started, whatever its port', () => {
+  const home = mkdtempSync(join(tmpdir(), 'pbh-endpoint-'));
+  try {
+    assert.equal(recordedEndpoint(home), undefined);
+    writeFileSync(join(home, 'browser.json'), '{broken');
+    assert.equal(recordedEndpoint(home), undefined);
+    writeFileSync(join(home, 'browser.json'), JSON.stringify({ endpoint: 'http://127.0.0.1:40745', pid: 1 }));
+    assert.equal(recordedEndpoint(home), 'http://127.0.0.1:40745');
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test('removed actions answer with the replacement instead of a bare unknown-action error', async () => {
