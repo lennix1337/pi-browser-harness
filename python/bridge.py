@@ -245,10 +245,6 @@ class Worker:
         action = request.get("action")
         if action == "open":
             return self.open()
-        if action == "shutdown":
-            from browser_harness.helpers import _send
-            self.close_all()
-            return _send({"meta": "shutdown"})
         if action not in {"exec", "state", "screenshot", "close"}:
             raise ValueError("Unknown action")
         if action == "close":
@@ -345,10 +341,7 @@ def serve(read, write, start_router=False):
                     raise ValueError("request endpoint does not match this worker")
                 if request.get("action") in REMOVED:
                     raise ValueError(f"removed action {request['action']}; use exec (click(id), type(id, text), js(expr), goto(url), network(...)) or state")
-                action = request.get("action")
-                if action == "shutdown":
-                    worker.prepared = False
-                elif not worker.prepared:
+                if not worker.prepared:
                     prepare(endpoint)
                     worker.prepared = True
                 result = worker.dispatch(request, progress_to(write, request.get("id")))

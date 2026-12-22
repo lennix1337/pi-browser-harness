@@ -101,6 +101,11 @@ class Boundaries(unittest.TestCase):
         self.assertFalse(hasattr(bridge, "main"), "one request per process was removed; the persistent worker is the only path")
         self.assertFalse(hasattr(bridge, "act"))
 
+    def test_shutdown_action_is_rejected_as_unknown(self):
+        worker = bridge.Worker(ENDPOINT)
+        with self.assertRaisesRegex(ValueError, "Unknown action"):
+            worker.dispatch({"action": "shutdown"})
+
 
 class Serve(unittest.TestCase):
     """Persistent worker: one hello, then JSON-line requests answered by id on the same channel."""
@@ -376,7 +381,7 @@ class Serve(unittest.TestCase):
             self.assertEqual(ensure.call_count, 2)
             self.assertEqual(self.opener_calls, 2)
 
-    def test_prepare_re_runs_after_cell_transport_error_and_shutdown(self):
+    def test_prepare_re_runs_after_cell_transport_error(self):
         runs = []
 
         def failing(params):
@@ -390,18 +395,16 @@ class Serve(unittest.TestCase):
             self.hello,
             self.cell(1, "cdp('Input.dispatchMouseEvent', type='mousePressed', x=1, y=1)"),
             self.cell(2, "1 + 1"),
-            {"id": 3, "action": "shutdown", "endpoint": ENDPOINT},
-            self.cell(4, "2 + 2"),
+            self.cell(3, "2 + 2"),
         ]
         with tempfile.TemporaryDirectory() as root:
             _, outbox, _, ensure = self.run_worker(messages, root, answers)
             self.assertEqual(len(runs), 1)
             self.assertEqual(outbox[1]["result"]["status"], "outcome_uncertain")
             self.assertEqual(outbox[2]["result"]["output"], "2\n")
-            self.assertTrue(outbox[3]["ok"])
-            self.assertEqual(outbox[4]["result"]["output"], "4\n")
-            self.assertEqual(ensure.call_count, 3)
-            self.assertEqual(self.opener_calls, 3)
+            self.assertEqual(outbox[3]["result"]["output"], "4\n")
+            self.assertEqual(ensure.call_count, 2)
+            self.assertEqual(self.opener_calls, 2)
 
 
 class TypeDispatch(unittest.TestCase):

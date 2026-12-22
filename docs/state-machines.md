@@ -34,7 +34,7 @@ Severity: P1 wrong behaviour with real impact, P2 wrong behaviour in a reachable
 - **Mechanism:** `python/bridge.py --serve` runs `serve()`: a hello with the endpoint, then requests carrying an `id` (ping answered without touching the browser). Each action runs the same endpoint check and daemon self-heal as the one-shot path (`prepare`). The one-shot `client.ts` `bridge` remains for the benchmark baseline and the smoke test.
 - **Findings**
   - BH-5 (P3, measured on this Windows host). Killing a worker ends its venv launcher and its interpreter child (three runs). The upstream daemon the worker started outlives the kill, as designed: the next worker reuses it (same daemon pid), and a daemon replaced under a live worker is reached without restarting it (new daemon pid, same worker). Not verified under other console or job setups.
-  - BH-6 (P3, catalogued). `python/bridge.py` has a `shutdown` action the controller's field table does not allow: a dead branch from the TypeScript side.
+  - **BH-6 (P3, fixed).** `python/bridge.py` had a `shutdown` action the controller's field table did not allow: a dead branch from the TypeScript side. Fix: removed the `shutdown` branch from `Worker.dispatch` and its `prepare` guard in `serve`; host teardown continues via stdin EOF (`Worker.close_all` and `Worker.release_daemon`). Test: `test_shutdown_action_is_rejected_as_unknown`.
   - BH-7 (P3, catalogued). `startup_lock` uses a non-blocking OS lock: two Pi processes opening on the same endpoint at the same instant make one of them fail with a lock error (reported as an error, nothing dispatched) instead of waiting. Per-session serialization means it needs two sessions.
 
   - BH-11 (P3, new). An idle worker lives until its session shuts down. Measured resident size: about 43 MB (launcher, helper, interpreter). Controllers are capped at 32, so the worst case is about 1.4 GB of idle workers. No idle reaping yet.
@@ -59,7 +59,7 @@ FIFO of 8 results; unknown or expired receipts and bad offsets are errors, not e
 | --- | --- | --- | --- | --- |
 | Owned tab | unknown / owned | map membership, one writer per transition | map membership + "target gone" release | BH-1 P2 fixed, BH-2 P3, BH-3 P3, BH-4 P3 |
 | Session operation lock | free / busy | one flag, released by owner only | unchanged | none |
-| Bridge process | one process per action (before), one worker per session: starting / idle / busy / ended / killed | `failure` string + listeners | ping before dispatch, replace on kill, EOF on close | BH-5 P3 (measured), BH-6 P3, BH-7 P3, BH-11 P3 |
+| Bridge process | one process per action (before), one worker per session: starting / idle / busy / ended / killed | `failure` string + listeners | ping before dispatch, replace on kill, EOF on close | BH-5 P3 (measured), BH-6 P3 fixed, BH-7 P3, BH-11 P3 |
 | Local browser record | absent / recorded | persisted JSON read unvalidated | stale record detected by connection refusal | BH-8 P2 fixed, BH-9 P3, BH-10 P3 |
 | Result receipts | up to 8 | explicit | unchanged | none |
 

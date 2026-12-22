@@ -96,6 +96,7 @@ class Worker {
 
   async end(graceMs: number): Promise<'ended' | 'killed'> {
     if (!this.alive) return 'killed';
+    this.child.ref();
     this.child.stdin.end();
     const timer = setTimeout(() => this.kill(`Bridge worker did not exit after close; ${UNCERTAIN}`), graceMs);
     await this.closed;
