@@ -27,6 +27,10 @@ import ax  # noqa: E402  vendored from browser-use 1.0.0, never edited
 OUTPUT_LIMIT = 1_000_000
 PAGE_TIMEOUT = 40.0
 NETWORK_LIMIT = 256
+CONSOLE_LIMIT = 256
+ERROR_LIMIT = 256
+CONSOLE_TEXT_LIMIT = 4096
+CONSOLE_LEVELS = ("error", "warning", "info", "debug", "log")
 CAPTURE_TIMEOUT = 4.0
 CAPTURE_RETRY_TIMEOUT = 60.0
 
@@ -114,6 +118,173 @@ def network_filter(criteria):
     if status is not None and (isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599):
         raise ValueError("network(status=...) must be an HTTP status, 100-599")
     return criteria
+
+
+def _clip_text(value, limit=CONSOLE_TEXT_LIMIT):
+    text = str(value)
+    return text if len(text) <= limit else text[:limit]
+
+
+def _format_console_arg(arg):
+    if not isinstance(arg, dict):
+        return str(arg)
+    if "value" in arg:
+        val = arg["value"]
+        if val is None:
+            return "null"
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, str):
+            return val
+        try:
+            return json.dumps(val, ensure_ascii=False)
+        except Exception:
+            return str(val)
+    if arg.get("unserializableValue") is not None:
+        return str(arg["unserializableValue"])
+    if arg.get("type") == "undefined":
+        return "undefined"
+    preview = arg.get("preview")
+    if isinstance(preview, dict):
+        props = preview.get("properties")
+        if isinstance(props, list) and props:
+            if preview.get("subtype") == "array":
+                items = [str(p.get("value", p.get("type", ""))) for p in props[:10] if isinstance(p, dict)]
+                if preview.get("overflow") or len(props) > 10:
+                    items.append("...")
+                return "[" + ", ".join(items) + "]"
+            pairs = [f"{p.get('name', '')}: {p.get('value', p.get('type', ''))}" for p in props[:10] if isinstance(p, dict)]
+            if preview.get("overflow") or len(props) > 10:
+                pairs.append("...")
+            return "{" + ", ".join(pairs) + "}"
+        if preview.get("description") is not None:
+            return str(preview["description"])
+    if arg.get("description") is not None:
+        return str(arg["description"])
+    return str(arg.get("type", ""))
+
+
+def _format_stack_trace(stack_trace):
+    if not isinstance(stack_trace, dict):
+        return None
+    frames = stack_trace.get("callFrames")
+    if not isinstance(frames, list) or not frames:
+        return None
+    lines = []
+    for frame in frames:
+        if not isinstance(frame, dict):
+            continue
+        fn = frame.get("functionName") or "(anonymous)"
+        url = frame.get("url") or ""
+        line = frame.get("lineNumber")
+        col = frame.get("columnNumber")
+        if isinstance(line, int) and not isinstance(line, bool):
+            loc = f"{url}:{line + 1}" + (f":{col + 1}" if isinstance(col, int) and not isinstance(col, bool) else "")
+        else:
+            loc = url
+        lines.append(f"at {fn} ({loc})" if loc else f"at {fn}")
+    return _clip_text("\n".join(lines)) if lines else None
+
+
+def _one_based_line(value):
+    return value + 1 if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def normalize_console_event(event, nav_generation):
+    method, params = event.get("method", ""), event.get("params") or {}
+    if method == "Runtime.consoleAPICalled":
+        kind = str(params.get("type") or "log").lower()
+        if kind in ("error", "assert"):
+            level = "error"
+        elif kind in ("warning", "warn"):
+            level = "warning"
+        elif kind == "info":
+            level = "info"
+        elif kind in ("debug", "trace", "timeend", "count"):
+            level = "debug"
+        else:
+            level = "log"
+        args = params.get("args") if isinstance(params.get("args"), list) else []
+        text = _clip_text(" ".join(_format_console_arg(a) for a in args))
+        ts = params.get("timestamp")
+        stack_trace = params.get("stackTrace")
+        frames = stack_trace.get("callFrames") if isinstance(stack_trace, dict) and isinstance(stack_trace.get("callFrames"), list) else []
+        first = frames[0] if frames and isinstance(frames[0], dict) else {}
+        url = first.get("url") if isinstance(first.get("url"), str) and first.get("url") else None
+        line = _one_based_line(first.get("lineNumber"))
+        stack = _format_stack_trace(stack_trace)
+        source = "console"
+    elif method == "Runtime.exceptionThrown":
+        details = params.get("exceptionDetails") if isinstance(params.get("exceptionDetails"), dict) else {}
+        exc = details.get("exception") if isinstance(details.get("exception"), dict) else {}
+        desc = exc.get("description") if isinstance(exc.get("description"), str) else ""
+        if desc:
+            text = _clip_text(desc.splitlines()[0])
+        elif "value" in exc and exc["value"] is not None:
+            prefix = details.get("text")
+            text = _clip_text(f"{prefix}: {exc['value']}" if prefix else str(exc["value"]))
+        else:
+            text = _clip_text(details.get("text") or "Uncaught exception")
+        ts = params.get("timestamp")
+        stack_trace = details.get("stackTrace")
+        frames = stack_trace.get("callFrames") if isinstance(stack_trace, dict) and isinstance(stack_trace.get("callFrames"), list) else []
+        first = frames[0] if frames and isinstance(frames[0], dict) else {}
+        url = details.get("url") if isinstance(details.get("url"), str) and details.get("url") else (first.get("url") if isinstance(first.get("url"), str) and first.get("url") else None)
+        line = _one_based_line(details.get("lineNumber"))
+        if line is None:
+            line = _one_based_line(first.get("lineNumber"))
+        stack = _format_stack_trace(stack_trace)
+        if not stack and "\n" in desc:
+            stack = _clip_text(desc)
+        level = "error"
+        source = "exception"
+    elif method == "Log.entryAdded":
+        raw = params.get("entry") if isinstance(params.get("entry"), dict) else {}
+        raw_level = str(raw.get("level") or "log").lower()
+        level = {"verbose": "debug", "debug": "debug", "info": "info", "warning": "warning", "warn": "warning", "error": "error"}.get(raw_level, "log")
+        text = _clip_text(raw.get("text") or "")
+        ts = raw.get("timestamp")
+        url = raw.get("url") if isinstance(raw.get("url"), str) and raw.get("url") else None
+        line = _one_based_line(raw.get("lineNumber"))
+        stack = _format_stack_trace(raw.get("stackTrace"))
+        source = "browser"
+    else:
+        return None
+    timestamp = ts if isinstance(ts, (int, float)) and not isinstance(ts, bool) else time.time()
+    item = {"timestamp": timestamp, "level": level, "source": source, "text": text, "navigation": nav_generation}
+    if url:
+        item["url"] = _clip_text(url)
+    if line is not None:
+        item["line"] = line
+    if stack:
+        item["stack"] = stack
+    return item
+
+
+def console_filter(level=None, textContains=None, all=False, clear=False, **extra):
+    if extra:
+        raise ValueError(f"console() takes level, textContains, all, clear; got {sorted(extra)[0]}")
+    if level is not None and (not isinstance(level, str) or level not in CONSOLE_LEVELS):
+        raise ValueError(f"console(level=...) must be one of {', '.join(CONSOLE_LEVELS)}")
+    if textContains is not None and (not isinstance(textContains, str) or not 0 < len(textContains) <= 512):
+        raise ValueError("console(textContains=...) must be a string of 1-512 characters")
+    if not isinstance(all, bool):
+        raise ValueError("console(all=...) must be a boolean")
+    if not isinstance(clear, bool):
+        raise ValueError("console(clear=...) must be a boolean")
+    return {"level": level, "textContains": textContains, "all": all, "clear": clear}
+
+
+def errors_filter(textContains=None, all=False, clear=False, **extra):
+    if extra:
+        raise ValueError(f"errors() takes textContains, all, clear; got {sorted(extra)[0]}")
+    if textContains is not None and (not isinstance(textContains, str) or not 0 < len(textContains) <= 512):
+        raise ValueError("errors(textContains=...) must be a string of 1-512 characters")
+    if not isinstance(all, bool):
+        raise ValueError("errors(all=...) must be a boolean")
+    if not isinstance(clear, bool):
+        raise ValueError("errors(clear=...) must be a boolean")
+    return {"textContains": textContains, "all": all, "clear": clear}
 
 
 def page_url(value):
@@ -299,6 +470,9 @@ class Tab:
         self.ws_url = ws_url
         self.ax_queue = deque(maxlen=ax.EVENT_BUFFER)
         self.network_entries = {}
+        self.console_entries = deque(maxlen=CONSOLE_LIMIT)
+        self.error_entries = deque(maxlen=ERROR_LIMIT)
+        self.nav_generation = 0
         self.inflight = {}
         self.last_net = 0.0
         self.dialog_accept = False
@@ -320,6 +494,17 @@ class Tab:
         with self.lock:
             if method == "Page.javascriptDialogOpening":
                 self._dialog(params)
+                return
+            if method == "Page.frameNavigated":
+                frame = params.get("frame") or {}
+                if not frame.get("parentId"):
+                    self.nav_generation += 1
+            if method in ("Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Log.entryAdded"):
+                entry = normalize_console_event(event, self.nav_generation)
+                if entry is not None:
+                    self.console_entries.append(entry)
+                    if entry["level"] == "error":
+                        self.error_entries.append(entry)
                 return
             if method.startswith("Network."):
                 apply_network_event(self.network_entries, event)
@@ -522,6 +707,33 @@ class Tab:
                     and (not criteria.get("resourceType") or item.get("resourceType") == criteria["resourceType"])
                     and (criteria.get("status") is None or item.get("status") == criteria["status"])]
 
+        def console(level=None, textContains=None, all=False, clear=False, **extra):
+            opts = console_filter(level=level, textContains=textContains, all=all, clear=clear, **extra)
+            tab.router.pump()
+            with tab.lock:
+                entries = list(tab.console_entries)
+                gen = tab.nav_generation
+                if opts["clear"]:
+                    tab.console_entries.clear()
+                    tab.error_entries.clear()
+            return [dict(item) for item in entries
+                    if (opts["all"] or item.get("navigation") == gen)
+                    and (opts["level"] is None or item.get("level") == opts["level"])
+                    and (opts["textContains"] is None or opts["textContains"] in item.get("text", ""))]
+
+        def errors(textContains=None, all=False, clear=False, **extra):
+            opts = errors_filter(textContains=textContains, all=all, clear=clear, **extra)
+            tab.router.pump()
+            with tab.lock:
+                entries = list(tab.error_entries)
+                gen = tab.nav_generation
+                if opts["clear"]:
+                    tab.error_entries.clear()
+                    tab.console_entries = deque((e for e in tab.console_entries if e.get("level") != "error"), maxlen=CONSOLE_LIMIT)
+            return [dict(item) for item in entries
+                    if (opts["all"] or item.get("navigation") == gen)
+                    and (opts["textContains"] is None or opts["textContains"] in item.get("text", ""))]
+
         def dialog(accept=True):
             tab.dialog_accept = bool(accept)
             return ax.Printed(f"[dialog policy] confirm/prompt will be {'accepted' if accept else 'dismissed'}")
@@ -558,8 +770,9 @@ class Tab:
         return {"__name__": "__cell__", "__builtins__": __builtins__, "__bu_echo": echo, "json": json, "re": re, "time": time,
                 "math": math, "cdp": tab.cdp, "goto": goto, "state": state, "click": click, "type": type_, "press": press,
                 "scroll": scroll, "upload": upload, "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
-                "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network, "dialog": dialog,
-                "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop, "screenshot": screenshot}
+                "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network, "console": console,
+                "errors": errors, "dialog": dialog, "intercept": intercept, "intercept_status": intercept_status,
+                "intercept_stop": intercept_stop, "screenshot": screenshot}
 
     def _read(self, method, **params):
         self.called = True
@@ -611,19 +824,30 @@ class Tab:
         out = self.ax.state(max=max)
         tools = self._webmcp_list(quiet=True)
         names = [ax.norm(t.get("name")) for t in tools if isinstance(t, dict) and ax.norm(t.get("name"))]
-        if not names:
+        try:
+            self.router.pump()
+        except Exception:
+            pass
+        with self.lock:
+            err_count = sum(1 for item in self.error_entries if item.get("navigation") == self.nav_generation)
+        headers = []
+        if names:
+            headers.append("webmcp: " + ", ".join(names))
+        if err_count:
+            headers.append(f"console: {err_count} {'error' if err_count == 1 else 'errors'}")
+        if not headers:
             return out
-        line = "webmcp: " + ", ".join(names)
+        header_block = "\n".join(headers)
         text = str(out)
         if text.startswith("[state] ") and "\n" in text:
             head, rest = text.split("\n", 1)
-            updated = f"{head}\n{line}\n{rest}"
+            updated = f"{head}\n{header_block}\n{rest}"
         else:
-            updated = f"{text}\n{line}" if text else line
+            updated = f"{text}\n{header_block}" if text else header_block
         if self.buffer and self.buffer[-1] == f"{text}\n":
             self.buffer[-1] = f"{updated}\n"
         else:
-            self._emit(line)
+            self._emit(header_block)
         return ax.Printed(updated)
 
     def stop_interceptor(self):
@@ -741,6 +965,12 @@ class Tab:
             self.stop_interceptor()
         finally:
             self.router.unregister(self.session)
+            with self.lock:
+                self.console_entries.clear()
+                self.error_entries.clear()
+                self.network_entries.clear()
+                self.ax_queue.clear()
+                self.dialog_reports.clear()
             self.namespace.clear()
 
 

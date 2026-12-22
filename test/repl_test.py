@@ -357,5 +357,194 @@ class WebMCP(unittest.TestCase):
         self.assertIn("webmcp: add_to_cart, remove_item", with_tools["output"])
 
 
+class ConsoleAndErrors(unittest.TestCase):
+    def console_event(self, session, kind, args, ts=1000.0, stack=None):
+        params = {"type": kind, "args": args, "timestamp": ts}
+        if stack is not None:
+            params["stackTrace"] = stack
+        return {"method": "Runtime.consoleAPICalled", "session_id": session, "params": params}
+
+    def exception_event(self, session, desc, url="http://127.0.0.1:8080/app.js", line=11, ts=1001.0, stack=None):
+        details = {"text": "Uncaught", "url": url, "lineNumber": line, "exception": {"type": "object", "subtype": "error", "description": desc}}
+        if stack is not None:
+            details["stackTrace"] = stack
+        return {"method": "Runtime.exceptionThrown", "session_id": session, "params": {"timestamp": ts, "exceptionDetails": details}}
+
+    def log_event(self, session, level, text, url="http://127.0.0.1:8080/app.js", line=4, ts=1002.0):
+        return {"method": "Log.entryAdded", "session_id": session, "params": {"entry": {"source": "network", "level": level, "text": text, "url": url, "lineNumber": line, "timestamp": ts}}}
+
+    def nav_event(self, session, url="http://127.0.0.1:8080/next", parent_id=None):
+        frame = {"id": "f-sub" if parent_id else "f-main", "url": url}
+        if parent_id is not None:
+            frame["parentId"] = parent_id
+        return {"method": "Page.frameNavigated", "session_id": session, "params": {"frame": frame}}
+
+    def test_captures_console_exception_and_browser_log_events_with_session_isolation(self):
+        harness, router, tab = make_tab(self)
+        stack = {"callFrames": [{"functionName": "submit", "url": "http://127.0.0.1:8080/app.js", "lineNumber": 9, "columnNumber": 3}]}
+        harness.events = [
+            self.console_event("owned-session", "log", [
+                {"type": "string", "value": "clicked"},
+                {"type": "number", "unserializableValue": "NaN"},
+                {"type": "object", "preview": {"type": "object", "properties": [{"name": "ok", "type": "boolean", "value": "true"}]}},
+                {"type": "object", "preview": {"type": "object", "subtype": "array", "properties": [{"name": "0", "type": "number", "value": "1"}, {"name": "1", "type": "number", "value": "2"}]}},
+            ], ts=10.0, stack=stack),
+            self.console_event("owned-session", "warning", [{"type": "string", "value": "deprecated api"}], ts=11.0),
+            self.console_event("owned-session", "error", [{"type": "string", "value": "submit failed"}], ts=12.0, stack=stack),
+            self.exception_event("owned-session", "TypeError: x is not a function\n    at submit (http://127.0.0.1:8080/app.js:12:5)", ts=13.0, stack=stack),
+            self.log_event("owned-session", "verbose", "debug detail", ts=14.0),
+            self.log_event("owned-session", "error", "Failed to load resource: 500", ts=15.0),
+            self.console_event("other-session", "error", [{"type": "string", "value": "leaked error"}], ts=16.0),
+        ]
+        router.pump()
+
+        res = tab.run("all_c = console()\n[(e['level'], e['source'], e['text']) for e in all_c]")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn("('log', 'console', 'clicked NaN {ok: true} [1, 2]')", res["output"])
+        self.assertIn("('warning', 'console', 'deprecated api')", res["output"])
+        self.assertIn("('error', 'console', 'submit failed')", res["output"])
+        self.assertIn("('error', 'exception', 'TypeError: x is not a function')", res["output"])
+        self.assertIn("('debug', 'browser', 'debug detail')", res["output"])
+        self.assertIn("('error', 'browser', 'Failed to load resource: 500')", res["output"])
+        self.assertNotIn("leaked error", res["output"])
+
+        errs = tab.run("errs = errors()\nassert len(errs) == 3\nassert errs[1]['url'] == 'http://127.0.0.1:8080/app.js'\nassert errs[1]['line'] == 12\nassert 'at submit (http://127.0.0.1:8080/app.js:10:4)' in errs[1]['stack']\n[e['source'] for e in errs]")
+        self.assertEqual(errs["status"], "ok")
+        self.assertEqual(errs["output"].strip(), "['console', 'exception', 'browser']")
+
+        filtered = tab.run("console(level='warning', textContains='deprecated')")
+        self.assertEqual(filtered["status"], "ok")
+        self.assertIn("deprecated api", filtered["output"])
+
+        readonly = tab.run("console()\nerrors()\n1/0")
+        self.assertEqual(readonly["status"], "error", "console() and errors() are reads, not effects")
+
+    def test_navigation_scoping_defaults_to_current_page_and_all_returns_history(self):
+        harness, router, tab = make_tab(self)
+        harness.events = [
+            self.console_event("owned-session", "log", [{"type": "string", "value": "page1 log"}]),
+            self.exception_event("owned-session", "Error: page1 boom"),
+            self.nav_event("owned-session", url="http://127.0.0.1:8080/iframe", parent_id="f-main"),
+            self.console_event("owned-session", "log", [{"type": "string", "value": "still page1"}]),
+            self.nav_event("owned-session", url="http://127.0.0.1:8080/page2"),
+            self.console_event("owned-session", "log", [{"type": "string", "value": "page2 log"}]),
+            self.console_event("owned-session", "error", [{"type": "string", "value": "page2 err"}]),
+        ]
+        router.pump()
+
+        current = tab.run("[e['text'] for e in console()]")
+        self.assertEqual(current["output"].strip(), "['page2 log', 'page2 err']")
+        history = tab.run("[e['text'] for e in console(all=True)]")
+        self.assertIn("page1 log", history["output"])
+        self.assertIn("still page1", history["output"])
+        self.assertIn("page2 log", history["output"])
+
+        cur_errs = tab.run("[e['text'] for e in errors()]")
+        self.assertEqual(cur_errs["output"].strip(), "['page2 err']")
+        all_errs = tab.run("[e['text'] for e in errors(all=True)]")
+        self.assertEqual(all_errs["output"].strip(), "['Error: page1 boom', 'page2 err']")
+
+    def test_ring_buffer_bounds_and_text_clipping(self):
+        harness, router, tab = make_tab(self)
+        long_msg = "x" * 6000
+        long_stack = {"callFrames": [{"functionName": "fn" * 200, "url": "http://127.0.0.1:8080/a.js", "lineNumber": i, "columnNumber": 0} for i in range(30)]}
+        harness.events = [self.exception_event("owned-session", long_msg, stack=long_stack)]
+        harness.events.extend(self.console_event("owned-session", "log", [{"type": "string", "value": f"msg-{i}"}]) for i in range(300))
+        router.pump()
+
+        res = tab.run("c = console(all=True)\ne = errors(all=True)\n(len(c), c[0]['text'], c[-1]['text'], len(e), len(e[0]['text']), len(e[0]['stack']))")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["output"].strip(), "(256, 'msg-44', 'msg-299', 1, 4096, 4096)")
+
+        harness.events = [self.console_event("owned-session", "error", [{"type": "string", "value": f"err-{i}"}]) for i in range(300)]
+        router.pump()
+        evicted = tab.run("e = errors(all=True)\n(len(e), e[0]['text'], e[-1]['text'])")
+        self.assertEqual(evicted["output"].strip(), "(256, 'err-44', 'err-299')")
+
+    def test_clear_and_close_reset_buffers(self):
+        harness, router, tab = make_tab(self)
+        harness.events = [
+            self.console_event("owned-session", "log", [{"type": "string", "value": "keep me"}]),
+            self.console_event("owned-session", "error", [{"type": "string", "value": "clear me"}]),
+        ]
+        router.pump()
+        cleared_errs = tab.run("[e['text'] for e in errors(clear=True)]")
+        self.assertEqual(cleared_errs["output"].strip(), "['clear me']")
+        self.assertEqual(tab.run("errors()")["output"].strip(), "[]")
+        self.assertEqual(tab.run("[e['text'] for e in console()]")["output"].strip(), "['keep me']")
+
+        cleared_console = tab.run("[e['text'] for e in console(clear=True)]")
+        self.assertEqual(cleared_console["output"].strip(), "['keep me']")
+        self.assertEqual(tab.run("console()")["output"].strip(), "[]")
+
+        harness.events = [self.exception_event("owned-session", "Error: before close")]
+        router.pump()
+        tab.close()
+        self.assertEqual(len(tab.console_entries), 0)
+        self.assertEqual(len(tab.error_entries), 0)
+
+    def test_filter_validation_rejects_invalid_keys_and_values(self):
+        _, _, tab = make_tab(self)
+        for expr in [
+            "console(bogus=1)",
+            "console(level='fatal')",
+            "console(level=123)",
+            "console(textContains='')",
+            "console(textContains='a' * 513)",
+            "console(all=1)",
+            "console(clear='yes')",
+            "errors(bogus=1)",
+            "errors(level='error')",
+            "errors(textContains='')",
+            "errors(all=1)",
+            "errors(clear=0)",
+        ]:
+            with self.subTest(expr=expr):
+                result = tab.run(expr)
+                self.assertEqual(result["status"], "error")
+                self.assertIn("ValueError", result["error"])
+
+    def test_state_prints_console_error_count_only_when_current_navigation_has_errors(self):
+        harness, router, tab = make_tab(self)
+        harness.answers["Runtime.evaluate"] = {"result": {"value": []}}
+        plain = tab.state()
+        self.assertEqual(plain["status"], "ok")
+        self.assertNotIn("console:", plain["output"])
+
+        harness.events = [self.exception_event("owned-session", "ReferenceError: nope")]
+        one = tab.state()
+        self.assertEqual(one["status"], "ok")
+        self.assertIn("console: 1 error", one["output"])
+
+        harness.events = [self.log_event("owned-session", "error", "HTTP 500")]
+        two = tab.state()
+        self.assertEqual(two["status"], "ok")
+        self.assertIn("console: 2 errors", two["output"])
+
+        harness.events = [self.nav_event("owned-session", url="http://127.0.0.1:8080/clean")]
+        after_nav = tab.state()
+        self.assertEqual(after_nav["status"], "ok")
+        self.assertNotIn("console:", after_nav["output"])
+
+    def test_state_places_console_summary_right_below_state_header(self):
+        class HeaderAx(FakeAx):
+            def state(self, max=3000):
+                self.acted = False
+                text = '[state] http://127.0.0.1:8080/page\n[1] button "Submit"'
+                self.log(text)
+                return repl.ax.Printed(text)
+
+        harness = Harness(self)
+        router = repl.Router(min_interval=0)
+        tab = repl.Tab(router, ENDPOINT, "owned-target", "owned-session", ax_factory=HeaderAx)
+        harness.answers["Runtime.evaluate"] = {"result": {"value": [{"name": "submit_form", "description": "", "inputSchema": {}}]}}
+        harness.events = [self.console_event("owned-session", "error", [{"type": "string", "value": "bad submit"}])]
+        out = tab.state()["output"]
+        self.assertEqual(
+            out,
+            '[state] http://127.0.0.1:8080/page\nwebmcp: submit_form\nconsole: 1 error\n[1] button "Submit"\n',
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

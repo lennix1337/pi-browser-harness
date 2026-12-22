@@ -111,6 +111,14 @@ class Serve(unittest.TestCase):
             self.assertTrue({"Page.enable", "Network.enable", "DOM.enable", "Runtime.enable"} <= enabled)
             self.assertEqual(ensure.call_count, 1)
 
+    def test_open_enables_log_domain(self):
+        answers = {**self.page, "Target.createTarget": {"targetId": "owned"}, "Target.attachToTarget": {"sessionId": "s"}}
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker([self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT}], root, answers)
+            self.assertTrue(outbox[1]["ok"])
+            enabled = {m for m, s, _ in calls if s == "s"}
+            self.assertIn("Log.enable", enabled)
+
     def test_a_background_tab_is_not_throttled_because_it_is_told_it_has_focus(self):
         # A hidden tab runs chained timers about once a second (10 ms asked, ~1000 ms measured): waits in cells would crawl.
         answers = {**self.page, "Target.createTarget": {"targetId": "owned"}, "Target.attachToTarget": {"sessionId": "s"}}

@@ -120,7 +120,7 @@ def prepare(endpoint):
 
 
 REMOVED = {"navigate", "inspect", "click", "type", "evaluate", "network", "intercept_start", "intercept_status", "intercept_stop"}
-DOMAINS = ("Page", "Network", "DOM", "Runtime")
+DOMAINS = ("Page", "Network", "DOM", "Runtime", "Log")
 
 
 class Worker:

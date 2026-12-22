@@ -186,7 +186,7 @@ export class Controller {
     this.tabs.set(result.target, { endpoint: origin, target: result.target, session: result.session });
     const tab = result.target;
     const opened = { endpoint: origin, exec: 'allowed',
-      note: 'exec runs Python cells on this owned tab only (goto, state, click, type, js, network, ...); it never reaches other tabs.',
+      note: 'exec runs Python cells on this owned tab only (goto, state, click, type, js, network, console, errors, ...); it never reaches other tabs.',
       next: { tool: 'browser_harness', arguments: { action: 'state', tab } } };
     if (url === 'about:blank') return { value: { status: 'ok', tab, ...opened }, isError: false };
     const loaded = this.cell(tab, await this.send({ action: 'exec', ...this.tabs.get(tab)!, code: `goto(${JSON.stringify(url)})`, timeout: DEFAULT_TIMEOUT }, signal));
