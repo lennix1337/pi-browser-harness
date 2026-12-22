@@ -32,10 +32,36 @@ export const bridgeDeadline = (request: { action: string; timeout?: unknown }) =
   request.action === 'exec' ? (typeof request.timeout === 'number' ? request.timeout : 30) * 1000 + 5000
     : request.action === 'screenshot' ? 90000 : 45000;
 
+export type CdpState = 'up' | 'unreachable' | 'unknown';
+
+function isConnectionRefused(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const record = error as { code?: unknown; cause?: unknown; errors?: unknown };
+  if (record.code === 'ECONNREFUSED') return true;
+  if (Array.isArray(record.errors) && record.errors.length > 0) return record.errors.every(isConnectionRefused);
+  return isConnectionRefused(record.cause);
+}
+
+const isStaleSocket = (error: unknown): boolean =>
+  typeof error === 'object' && error !== null && (error as { cause?: { code?: unknown } }).cause?.code === 'UND_ERR_SOCKET';
+
+/** Probes a CDP origin via one GET of /json/version: up on 2xx, unreachable on ECONNREFUSED, unknown on transient errors. */
+export async function cdpState(origin: string, timeoutMs = 2000): Promise<CdpState> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try { return (await fetch(`${origin}/json/version`, { signal })).ok ? 'up' : 'unknown'; }
+    catch (error) {
+      if (isConnectionRefused(error)) return 'unreachable';
+      if (attempt === 0 && isStaleSocket(error) && !signal.aborted) continue;
+      return 'unknown';
+    }
+  }
+  return 'unknown';
+}
+
 /** Whether a CDP origin still answers: one GET of /json/version, never a page attach. */
 export async function cdpAlive(origin: string, timeoutMs = 2000): Promise<boolean> {
-  try { return (await fetch(`${origin}/json/version`, { signal: AbortSignal.timeout(timeoutMs) })).ok; }
-  catch { return false; }
+  return (await cdpState(origin, timeoutMs)) === 'up';
 }
 
 

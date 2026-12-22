@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Controller, render, type Args } from '../src/controller.ts';
-import { endpoint, recordedEndpoint, type Request } from '../src/client.ts';
+import { cdpState, endpoint, recordedEndpoint, type Request } from '../src/client.ts';
 
 const ok = (output = '', url = 'https://example.com/') => ({ status: 'ok', output, url });
 
@@ -150,7 +151,7 @@ test('failed open+goto preserves the created identity', async () => {
 });
 
 test('failed close retains ownership; undefined close response cannot pretend success', async () => {
-  const controller = new Controller(async request => request.action === 'open' ? { target: 't', session: 's' } : {});
+  const controller = new Controller(async request => request.action === 'open' ? { target: 't', session: 's' } : {}, async () => true);
   await controller.execute({ action: 'open' });
   const result = await controller.execute({ action: 'close', tab: 't' });
   assert.equal(result.isError, true);
@@ -261,7 +262,7 @@ test('a tab the browser no longer has is released on close instead of staying ow
   const other = new Controller(async request => {
     if (request.action === 'open') return { target: 't', session: 's' };
     throw new Error('Deadline exceeded; external outcome uncertain.');
-  });
+  }, async () => true);
   await other.execute({ action: 'open' });
   assert.equal((await other.execute({ action: 'close', tab: 't' })).value.status, 'outcome_uncertain');
   assert.deepEqual((await other.execute({})).value.tabs, ['t'], 'an uncertain close keeps the handle');
@@ -270,26 +271,40 @@ test('a tab the browser no longer has is released on close instead of staying ow
 
 
 
-test('a timed-out call says when its browser no longer answers, and status shows it too', async () => {
+test('a timed-out call prunes an unreachable origin while status reports it read-only beforehand, and a live browser keeps ownership', async () => {
   const probed: string[] = [];
-  let up = false;
+  let state: 'up' | 'unreachable' | 'unknown' = 'unreachable';
+  let seq = 0;
   const controller = new Controller(async request => {
-    if (request.action === 'open') return { target: 't', session: 's' };
+    if (request.action === 'open') return { target: `t${++seq}`, session: 's' };
     throw new Error('Deadline exceeded; external outcome uncertain. Inspect before retrying.');
-  }, async origin => { probed.push(origin); return up; });
+  }, async origin => { probed.push(origin); return state; });
   await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444' });
-  const dead = await controller.execute({ action: 'exec', tab: 't', code: 'js("document.title")' });
+  const before = await controller.execute({ action: 'status' });
+  assert.deepEqual(before.value.browsers, { 'http://127.0.0.1:9444': 'unreachable' });
+  assert.deepEqual(before.value.tabDetails, { t1: { endpoint: 'http://127.0.0.1:9444', browser: 'unreachable' } });
+  const dead = await controller.execute({ action: 'exec', tab: 't1', code: 'js("document.title")' });
   assert.equal(dead.value.status, 'outcome_uncertain');
   assert.equal(dead.value.browser, 'unreachable');
+  assert.deepEqual(dead.value.released, ['t1']);
+  assert.deepEqual(dead.value.tabs, []);
   assert.match(dead.value.recovery, /http:\/\/127\.0\.0\.1:9444 does not answer.*npm run browser -- start/);
-  assert.deepEqual(probed, ['http://127.0.0.1:9444']);
-  const status = await controller.execute({ action: 'status' });
-  assert.deepEqual(status.value.browsers, { 'http://127.0.0.1:9444': 'unreachable' });
-  up = true;
-  const slow = await controller.execute({ action: 'exec', tab: 't', code: 'js("document.title")' });
+  assert.deepEqual(probed, ['http://127.0.0.1:9444', 'http://127.0.0.1:9444']);
+  const after = await controller.execute({ action: 'status' });
+  assert.deepEqual(after.value.tabs, []);
+  assert.equal(after.value.browsers, undefined);
+  assert.equal(after.value.tabDetails, undefined);
+  assert.equal(probed.length, 2, 'status stops probing pruned origins');
+  state = 'up';
+  await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444' });
+  const slow = await controller.execute({ action: 'exec', tab: 't2', code: 'js("document.title")' });
   assert.equal(slow.value.browser, undefined);
+  assert.equal(slow.value.released, undefined);
+  assert.deepEqual(slow.value.tabs, ['t2']);
   assert.match(slow.value.recovery, /^Do not replay an effect/);
-  assert.deepEqual((await controller.execute({ action: 'status' })).value.browsers, { 'http://127.0.0.1:9444': 'up' });
+  const liveStatus = await controller.execute({ action: 'status' });
+  assert.deepEqual(liveStatus.value.browsers, { 'http://127.0.0.1:9444': 'up' });
+  assert.deepEqual(liveStatus.value.tabDetails, { t2: { endpoint: 'http://127.0.0.1:9444', browser: 'up' } });
 });
 
 test('status without owned tabs probes nothing', async () => {
@@ -322,4 +337,100 @@ test('a cell that dies mid-run returns the output it had printed and reports it 
   assert.equal(result.value.status, 'outcome_uncertain');
   assert.equal(result.value.output, 'tab 1\ntab 2\n');
   assert.deepEqual(seen, ['tab 1\n', 'tab 1\ntab 2\n']);
+});
+
+test('close on an unreachable origin releases all tabs for that origin and recovers the 16-tab cap', async () => {
+  let seq = 0;
+  let dead = false;
+  const controller = new Controller(async request => {
+    if (request.action === 'open') return { target: `tab-${++seq}`, session: `s-${seq}` };
+    throw new Error('URLError: [Errno 111] Connection refused');
+  }, async () => !dead);
+  for (let i = 0; i < 16; i++) {
+    assert.equal((await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444' })).isError, false);
+  }
+  assert.equal((await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444' })).value.status, 'invalid_input');
+  dead = true;
+  const closed = await controller.execute({ action: 'close', tab: 'tab-1' });
+  assert.equal(closed.isError, false);
+  assert.equal(closed.value.status, 'ok');
+  assert.equal(closed.value.released.length, 16);
+  assert.deepEqual(closed.value.tabs, []);
+  assert.match(closed.value.note, /tab-1/);
+  assert.deepEqual((await controller.execute({ action: 'status' })).value.tabs, []);
+  dead = false;
+  for (let i = 0; i < 16; i++) {
+    assert.equal((await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9555' })).isError, false);
+  }
+  assert.equal((await controller.execute({ action: 'status' })).value.tabs.length, 16);
+});
+
+test('dead-origin exec, state, and screenshot prune only the dead origin and preserve live origins in status', async () => {
+  for (const action of ['exec', 'state', 'screenshot'] as const) {
+    let seq = 0;
+    const probed: string[] = [];
+    const alive = new Map<string, boolean>([['http://127.0.0.1:9444', false], ['http://127.0.0.1:9555', true]]);
+    const controller = new Controller(async request => {
+      if (request.action === 'open') return { target: `t-${++seq}`, session: `s-${seq}` };
+      throw new Error('Connection refused');
+    }, async origin => { probed.push(origin); return alive.get(origin) ?? false; });
+    await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444' });
+    await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444' });
+    await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9555' });
+    const before = await controller.execute({ action: 'status' });
+    assert.deepEqual(before.value.tabs, ['t-1', 't-2', 't-3']);
+    assert.deepEqual(before.value.browsers, { 'http://127.0.0.1:9444': 'unreachable', 'http://127.0.0.1:9555': 'up' });
+    assert.deepEqual(before.value.tabDetails, {
+      't-1': { endpoint: 'http://127.0.0.1:9444', browser: 'unreachable' },
+      't-2': { endpoint: 'http://127.0.0.1:9444', browser: 'unreachable' },
+      't-3': { endpoint: 'http://127.0.0.1:9555', browser: 'up' },
+    });
+    probed.length = 0;
+    const failed = await controller.execute(action === 'exec' ? { action, tab: 't-1', code: '1' } : { action, tab: 't-1' });
+    assert.equal(failed.isError, true, action);
+    assert.equal(failed.value.status, 'outcome_uncertain', action);
+    assert.equal(failed.value.browser, 'unreachable', action);
+    assert.deepEqual(failed.value.released, ['t-1', 't-2'], action);
+    assert.deepEqual(failed.value.tabs, ['t-3'], action);
+    probed.length = 0;
+    const after = await controller.execute({ action: 'status' });
+    assert.deepEqual(probed, ['http://127.0.0.1:9555'], `${action}: stops probing pruned origin`);
+    assert.deepEqual(after.value.tabs, ['t-3'], action);
+    assert.deepEqual(after.value.browsers, { 'http://127.0.0.1:9555': 'up' }, action);
+    assert.deepEqual(after.value.tabDetails, { 't-3': { endpoint: 'http://127.0.0.1:9555', browser: 'up' } }, action);
+  }
+});
+
+test('cdpState distinguishes up, definite ECONNREFUSED unreachable, and transient timeouts without dropping live tabs', async () => {
+  let hang = false;
+  const sockets = new Set<import('node:net').Socket>();
+  const server = createServer((_req, res) => {
+    if (hang) return;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ Browser: 'Test' }));
+  });
+  server.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as import('node:net').AddressInfo;
+  const origin = `http://127.0.0.1:${port}`;
+  try {
+    assert.equal(await cdpState(origin, 500), 'up');
+    hang = true;
+    assert.equal(await cdpState(origin, 80), 'unknown');
+    const controller = new Controller(async request => {
+      if (request.action === 'open') return { target: 't1', session: 's1' };
+      throw new Error('Deadline exceeded');
+    }, () => cdpState(origin, 80));
+    await controller.execute({ action: 'open', endpoint: origin });
+    const execTimeout = await controller.execute({ action: 'exec', tab: 't1', code: '1' });
+    assert.equal(execTimeout.value.browser, undefined);
+    assert.deepEqual(execTimeout.value.tabs, ['t1'], 'transient timeout retains tab ownership');
+    const closeTimeout = await controller.execute({ action: 'close', tab: 't1' });
+    assert.equal(closeTimeout.isError, true);
+    assert.deepEqual(closeTimeout.value.tabs, ['t1'], 'transient timeout on close retains tab ownership');
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+  assert.equal(await cdpState(origin, 500), 'unreachable');
 });

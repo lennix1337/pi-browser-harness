@@ -260,14 +260,14 @@ export async function closeIdle(file = record, used = activity, idleMs, io = {})
   if (!idleMs) return { status: 'disabled' };
   const { saved, current, gone } = await recordedBrowser(file, probe);
   if (!saved) return { status: 'not_started' };
-  if (gone) return { status: 'not_running' };
+  if (gone) return { status: 'not_running', endpoint: saved.endpoint };
   const idle = now - Math.max(mtime(file), mtime(used));
   if (idle < idleMs) return { status: 'in_use', idleMs: idle };
   if (current.webSocketDebuggerUrl !== saved.ws) return { status: 'refused', message: 'Browser identity mismatch; not closed.' };
   await close(saved.ws);
   await closed(saved.endpoint);
   unlinkSync(file);
-  return { status: 'closed_idle', idleMinutes: Math.round(idle / 60000), profileRetained: saved.profile };
+  return { status: 'closed_idle', endpoint: saved.endpoint, idleMinutes: Math.round(idle / 60000), profileRetained: saved.profile };
 }
 
 if (process.argv[1] && resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()) {

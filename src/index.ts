@@ -8,7 +8,7 @@ import { root } from './client.ts';
 import { activity, closeIdle, record, touch } from '../scripts/browser.mjs';
 
 /** The isolated browser closes after this long without a page action; 0 keeps it open. */
-export interface IdleOptions { minutes?: number; everyMs?: number; record?: string; activity?: string }
+export interface IdleOptions { minutes?: number; everyMs?: number; record?: string; activity?: string; io?: Record<string, unknown> }
 export interface ExtensionOptions { bridge?: BridgeOptions; idle?: IdleOptions }
 
 // external: Windows paths are case-insensitive and can refer to the same directory through links.
@@ -38,13 +38,18 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
   const sessions = new Map<string, Controller>();
 
   const bridges = new Map<string, BridgeSession>();
-  const idle = { minutes: options.idle?.minutes ?? idleMinutes(), file: options.idle?.record ?? record, used: options.idle?.activity ?? activity };
+  const idle = { minutes: options.idle?.minutes ?? idleMinutes(), file: options.idle?.record ?? record, used: options.idle?.activity ?? activity, io: options.idle?.io };
   // external: An idle browser retains multiple processes until it is closed.
   let checking = false;
   const check = async () => {
     if (checking) return;
     checking = true;
-    try { await closeIdle(idle.file, idle.used, idle.minutes * 60_000); }
+    try {
+      const closed = await closeIdle(idle.file, idle.used, idle.minutes * 60_000, idle.io);
+      if ((closed.status === 'closed_idle' || closed.status === 'not_running') && typeof closed.endpoint === 'string') {
+        for (const controller of sessions.values()) controller.releaseOrigin(closed.endpoint);
+      }
+    }
     catch {
       // external: An unclassified probe failure does not prove that the browser is idle.
     }

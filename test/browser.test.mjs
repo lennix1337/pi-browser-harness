@@ -112,8 +112,14 @@ test('an idle recorded browser is closed after the idle window; recent use, anot
   assert.equal(closes, 0);
   const result = await closeIdle(file, activity, 30 * minute, io);
   assert.equal(result.status, 'closed_idle');
+  assert.equal(result.endpoint, saved.endpoint);
   assert.equal(closes, 1);
   assert.equal(existsSync(file), false, 'the record goes with the closed browser');
+  writeFileSync(file, JSON.stringify(saved));
+  const gone = await closeIdle(file, activity, 30 * minute, { ...io, probe: async () => { throw new Error('fetch failed', { cause: { code: 'ECONNREFUSED' } }); } });
+  assert.equal(gone.status, 'not_running');
+  assert.equal(gone.endpoint, saved.endpoint);
+  assert.equal(existsSync(file), false);
 });
 test('a browser started but never used counts its idle time from the launch record', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'browser-idle-'));

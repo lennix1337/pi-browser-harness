@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { cdpAlive, endpoint, installation, type Request } from './client.ts';
+import { cdpState, endpoint, installation, type CdpState, type Request } from './client.ts';
 
 export type Args = { action?: string; endpoint?: string; tab?: string; url?: string; code?: string; timeout?: number;
   max?: number; full?: boolean; maxWidth?: number; receipt?: string; offset?: number; limit?: number };
 export type Progress = (text: string) => void;
 export type Transport = (request: Request, signal?: AbortSignal, progress?: Progress) => Promise<any>;
-export type Probe = (origin: string) => Promise<boolean>;
+export type Probe = (origin: string) => Promise<boolean | CdpState>;
 export type Outcome = { value: Record<string, any>; image?: string; mimeType?: string; isError: boolean };
 
 const fields: Record<string, string[]> = {
@@ -58,13 +58,29 @@ export class Controller {
   private tabs = new Map<string, { endpoint: string; target: string; session: string }>();
   private receipts = new Map<string, string>();
   private tail: Promise<void> = Promise.resolve();
-  constructor(private send: Transport, private alive: Probe = cdpAlive) {}
+  constructor(private send: Transport, private alive: Probe = cdpState) {}
 
+  /** Releases every owned tab bound to `origin` and returns the released tab IDs. */
+  releaseOrigin(origin: string): string[] {
+    const released: string[] = [];
+    for (const [id, tab] of this.tabs) {
+      if (tab.endpoint === origin) {
+        this.tabs.delete(id);
+        released.push(id);
+      }
+    }
+    return released;
+  }
 
-  private async browsers() {
+  private async probe(origin: string): Promise<CdpState> {
+    const state = await this.alive(origin);
+    return typeof state === 'boolean' ? (state ? 'up' : 'unreachable') : state;
+  }
+
+  private async browsers(): Promise<Record<string, 'up' | 'unreachable'> | undefined> {
     const origins = [...new Set([...this.tabs.values()].map(tab => tab.endpoint))];
     if (!origins.length) return undefined;
-    const states = await Promise.all(origins.map(async origin => [origin, await this.alive(origin) ? 'up' : 'unreachable'] as const));
+    const states = await Promise.all(origins.map(async origin => [origin, (await this.probe(origin)) === 'up' ? 'up' : 'unreachable'] as const));
     return Object.fromEntries(states);
   }
 
@@ -117,7 +133,11 @@ export class Controller {
       if (!accepted) throw new Error(`Unknown action "${action}"; actions: ${Object.keys(fields).join(', ')}. Start with status; page actions require an owned tab ID.`);
       const stray = Object.keys(args).find(key => !accepted.includes(key));
       if (stray !== undefined) throw new Error(`Unknown field "${stray}" for ${action}; accepts: ${accepted.join(', ')}.`);
-      if (action === 'status') return { value: { status: 'ok', ...installation(), tabs: [...this.tabs.keys()], browsers: await this.browsers() }, isError: false };
+      if (action === 'status') {
+        const browsers = await this.browsers();
+        const tabDetails = browsers ? Object.fromEntries([...this.tabs.entries()].map(([id, tab]) => [id, { endpoint: tab.endpoint, browser: browsers[tab.endpoint] }])) : undefined;
+        return { value: { status: 'ok', ...installation(), tabs: [...this.tabs.keys()], browsers, ...(tabDetails ? { tabDetails } : {}) }, isError: false };
+      }
       if (action === 'read') return { value: { status: 'ok', ...this.read(args) }, isError: false };
       if (signal?.aborted) throw new Error('Aborted before dispatch');
       release = await this.turn(signal);
@@ -153,13 +173,20 @@ export class Controller {
       }
       // external: An unreachable browser invalidates its tabs.
       const origin = dispatched ? this.tabs.get(args.tab ?? '')?.endpoint ?? (action === 'open' ? endpoint(args.endpoint) : undefined) : undefined;
-      const dead = origin !== undefined && !await this.alive(origin);
+      const dead = origin !== undefined && (await this.probe(origin)) === 'unreachable';
+      if (dead && action === 'close' && origin !== undefined) {
+        const released = this.releaseOrigin(origin);
+        return { value: { status: 'ok', tab: args.tab, released, tabs: [...this.tabs.keys()],
+          note: `The browser at ${origin} is unreachable; released ownership of ${released.join(', ')}.` }, isError: false };
+      }
+      const released = dead && origin !== undefined && ['exec', 'state', 'screenshot'].includes(action) ? this.releaseOrigin(origin) : [];
       const text = error instanceof Error ? error.message.slice(0, 500) : 'Browser request failed.';
       const lost = dispatched && action === 'exec' && WORKER_LOST.test(text) ? ' REPL restarted, variables lost.' : '';
       return { value: { status: dispatched ? 'outcome_uncertain' : 'invalid_input', ...(args.tab ? { tab: args.tab } : {}),
         message: text + lost,
         ...(partial ? this.view(partial) : {}),
         ...(dead ? { browser: 'unreachable' } : {}),
+        ...(released.length ? { released } : {}),
         tabs: [...this.tabs.keys()], next: { tool: 'browser_harness', arguments: { action: 'status' } },
         recovery: dead ? `The browser at ${origin} does not answer: it closed or crashed, and its tabs went with it. Start the isolated browser again (${installation().start}), open a new tab on the endpoint it prints, and read the page state there; do not replay effects.`
           : dispatched ? 'Do not replay an effect. Read the owned tab state first; closed/stale sessions never retarget.' : 'Correct input before executing.' }, isError: true };
