@@ -126,6 +126,9 @@ def page_url(value):
 KEYS = {"Enter": (13, "\r"), "Tab": (9, None), "Escape": (27, None), "Backspace": (8, None), "Delete": (46, None),
         "ArrowUp": (38, None), "ArrowDown": (40, None), "ArrowLeft": (37, None), "ArrowRight": (39, None),
         "Home": (36, None), "End": (35, None), "PageUp": (33, None), "PageDown": (34, None), "Space": (32, " ")}
+MODIFIERS = {"Alt": 1, "Control": 2, "Ctrl": 2, "Meta": 4, "Cmd": 4, "Command": 4, "Shift": 8}
+CLICK_BUTTONS = {"left", "right", "middle"}
+DRAG_STEPS = 10
 
 # Tiny W3C WebMCP shim installed at document start only when navigator.modelContext is absent; never overrides native.
 WEBMCP_SHIM_JS = r"""(() => {
@@ -302,6 +305,7 @@ class Tab:
         self.inflight = {}
         self.last_net = 0.0
         self.dialog_accept = False
+        self.dialog_prompt_text = None
         self.dialog_reports = []
         self.interceptor = None
         self.url = None
@@ -334,10 +338,11 @@ class Tab:
     def _dialog(self, params):
         kind = params.get("type")
         accept = kind in ("alert", "beforeunload") or self.dialog_accept
+        prompt_text = params.get("defaultPrompt", "") if self.dialog_prompt_text is None else self.dialog_prompt_text
         self.dialog_reports.append(f"[dialog {kind}] {ax.quote(ax.clip(params.get('message', ''), 300))} ({'accepted' if accept else 'dismissed'})")
         try:
             self.helpers.cdp("Page.handleJavaScriptDialog", session_id=self.session, accept=accept,
-                             promptText=params.get("defaultPrompt", ""), _response_timeout=5)
+                             promptText=prompt_text, _response_timeout=5)
         except Exception:
             pass
 
@@ -429,9 +434,49 @@ class Tab:
         def state(max=3000):
             return tab._state(max=max)
 
-        def click(id):
-            tab.effect = True
-            return tab.ax.click(id)
+        def _resolve_point(id):
+            point = tab.ax._point(id)
+            x, y = point["x"], point["y"]
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in (x, y)):
+                raise ValueError("Coordinates must be finite.")
+            return x, y
+
+        def click(id, button="left", clicks=1):
+            if not isinstance(button, str) or button not in CLICK_BUTTONS:
+                raise ValueError(f"click(button=...) must be one of {', '.join(sorted(CLICK_BUTTONS))}")
+            if isinstance(clicks, bool) or not isinstance(clicks, int) or not 1 <= clicks <= 3:
+                raise ValueError("click(clicks=...) must be an integer from 1 to 3")
+            if button == "left" and clicks == 1:
+                tab.effect = True
+                return tab.ax.click(id)
+            x, y = _resolve_point(id)
+            for count in range(1, clicks + 1):
+                tab.cdp("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button=button, clickCount=count)
+                tab.cdp("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button=button, clickCount=count)
+            tab._acted()
+            print(f"[ok] click [{id}] button={button} clicks={clicks}")
+            return ax.Printed("click")
+
+        def hover(id):
+            x, y = _resolve_point(id)
+            tab.cdp("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+            tab._acted()
+            print(f"[ok] hover [{id}]")
+            return ax.Printed("hover")
+
+        def drag(from_id, to_id):
+            sx, sy = _resolve_point(from_id)
+            dx, dy = _resolve_point(to_id)
+            tab.cdp("Input.dispatchMouseEvent", type="mouseMoved", x=sx, y=sy)
+            tab.cdp("Input.dispatchMouseEvent", type="mousePressed", x=sx, y=sy, button="left", buttons=1, clickCount=1)
+            for step in range(1, DRAG_STEPS + 1):
+                mx = dx if step == DRAG_STEPS else sx + (dx - sx) * step / DRAG_STEPS
+                my = dy if step == DRAG_STEPS else sy + (dy - sy) * step / DRAG_STEPS
+                tab.cdp("Input.dispatchMouseEvent", type="mouseMoved", x=mx, y=my, buttons=1)
+            tab.cdp("Input.dispatchMouseEvent", type="mouseReleased", x=dx, y=dy, button="left", clickCount=1)
+            tab._acted()
+            print(f"[ok] drag [{from_id}] -> [{to_id}]")
+            return ax.Printed("drag")
 
         def _type_helper(id, text, enter=False):
             tab.effect = True
@@ -441,14 +486,30 @@ class Tab:
             return _type_dispatch(_type_helper, *args, **kwargs)
 
         def press(key):
-            code, text = KEYS.get(key, (None, None))
+            if not isinstance(key, str) or not key:
+                raise ValueError(f"press() takes {', '.join(KEYS)}, one character, or Modifier+key chord")
+            if key == "+":
+                mod_parts, base_key = [], "+"
+            else:
+                parts = key.split("+")
+                if any(not part for part in parts):
+                    raise ValueError(f"press() chord has an empty part: {key!r}")
+                mod_parts, base_key = parts[:-1], parts[-1]
+            modifiers = 0
+            for mod in mod_parts:
+                bit = MODIFIERS.get(mod) or MODIFIERS.get(mod.capitalize())
+                if bit is None:
+                    raise ValueError(f"Unknown modifier {mod!r}; use {', '.join(MODIFIERS)}")
+                modifiers |= bit
+            code, text = KEYS.get(base_key, (None, None))
             if code is None:
-                if not isinstance(key, str) or len(key) != 1:
-                    raise ValueError(f"press() takes {', '.join(KEYS)} or one character")
-                code, text = ord(key.upper()), key
-            fields = {"key": key if key != "Space" else " ", "code": key, "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code}
+                if len(base_key) != 1:
+                    raise ValueError(f"press() takes {', '.join(KEYS)}, one character, or Modifier+key chord")
+                code, text = ord(base_key.upper()), base_key
+            fields = {"key": base_key if base_key != "Space" else " ", "code": base_key,
+                      "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code, "modifiers": modifiers}
             tab.cdp("Input.dispatchKeyEvent", type="rawKeyDown", **fields)
-            if text:
+            if text and not (modifiers & (1 | 2 | 4)):
                 tab.cdp("Input.dispatchKeyEvent", type="char", text=text, unmodifiedText=text, **fields)
             tab.cdp("Input.dispatchKeyEvent", type="keyUp", **fields)
             tab._acted()
@@ -522,9 +583,13 @@ class Tab:
                     and (not criteria.get("resourceType") or item.get("resourceType") == criteria["resourceType"])
                     and (criteria.get("status") is None or item.get("status") == criteria["status"])]
 
-        def dialog(accept=True):
+        def dialog(accept=True, prompt_text=None):
+            if prompt_text is not None and not isinstance(prompt_text, str):
+                raise ValueError("dialog(prompt_text=...) must be a string or None")
             tab.dialog_accept = bool(accept)
-            return ax.Printed(f"[dialog policy] confirm/prompt will be {'accepted' if accept else 'dismissed'}")
+            tab.dialog_prompt_text = prompt_text
+            suffix = f" (prompt_text={ax.quote(ax.clip(prompt_text, 60))})" if prompt_text is not None else ""
+            return ax.Printed(f"[dialog policy] confirm/prompt will be {'accepted' if accept else 'dismissed'}{suffix}")
 
         def intercept(rules):
             from interception import Interceptor, validate_rules
@@ -556,10 +621,11 @@ class Tab:
             return ax.Printed(str(path))
 
         return {"__name__": "__cell__", "__builtins__": __builtins__, "__bu_echo": echo, "json": json, "re": re, "time": time,
-                "math": math, "cdp": tab.cdp, "goto": goto, "state": state, "click": click, "type": type_, "press": press,
-                "scroll": scroll, "upload": upload, "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
-                "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network, "dialog": dialog,
-                "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop, "screenshot": screenshot}
+                "math": math, "cdp": tab.cdp, "goto": goto, "state": state, "click": click, "hover": hover, "drag": drag,
+                "type": type_, "press": press, "scroll": scroll, "upload": upload, "js": js, "webmcp_tools": webmcp_tools,
+                "webmcp_call": webmcp_call, "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle,
+                "network": network, "dialog": dialog, "intercept": intercept, "intercept_status": intercept_status,
+                "intercept_stop": intercept_stop, "screenshot": screenshot}
 
     def _read(self, method, **params):
         self.called = True

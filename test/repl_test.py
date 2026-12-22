@@ -21,6 +21,14 @@ class FakeAx:
 
     def __init__(self, cdp, log=print, on_event=None):
         self.cdp, self.log, self.acted, self.calls = cdp, log, False, []
+        self.points = {}
+        self.point_errors = {}
+
+    def _point(self, id, editable_cover=False):
+        self.calls.append(("_point", id))
+        if id in self.point_errors:
+            raise self.point_errors[id]
+        return self.points.get(id, {"x": float(id * 10), "y": float(id * 20), "covered": False})
 
     def state(self, max=3000):
         self.acted = False
@@ -220,7 +228,37 @@ class Dialogs(unittest.TestCase):
         harness.events = [self.dialog("confirm")]
         router.pump()
         self.assertTrue(self.handled(harness)[-1][2]["accept"])
+        self.assertEqual(self.handled(harness)[-1][2]["promptText"], "d")
         self.assertIn("(accepted)", tab.run("1")["output"])
+
+    def test_dialog_prompt_text_overrides_default_and_resets_when_omitted(self):
+        harness, router, tab = make_tab(self)
+        self.assertEqual(tab.run("dialog(accept=True, prompt_text='custom reply')")["status"], "ok")
+        harness.events = [self.dialog("prompt", "enter name")]
+        router.pump()
+        self.assertEqual(self.handled(harness)[-1][2]["accept"], True)
+        self.assertEqual(self.handled(harness)[-1][2]["promptText"], "custom reply")
+
+        self.assertEqual(tab.run("dialog(accept=True, prompt_text='')")["status"], "ok")
+        harness.events = [self.dialog("prompt", "enter empty")]
+        router.pump()
+        self.assertEqual(self.handled(harness)[-1][2]["promptText"], "")
+
+        self.assertEqual(tab.run("dialog(accept=True)")["status"], "ok")
+        harness.events = [self.dialog("prompt", "enter default")]
+        router.pump()
+        self.assertEqual(self.handled(harness)[-1][2]["promptText"], "d")
+
+    def test_dialog_rejects_non_string_prompt_text_without_mutating_policy(self):
+        harness, router, tab = make_tab(self)
+        for bad in ("123", "True", "['x']"):
+            with self.subTest(bad=bad):
+                result = tab.run(f"dialog(accept=True, prompt_text={bad})")
+                self.assertEqual(result["status"], "error")
+                self.assertIn("ValueError", result["error"])
+        self.assertFalse(tab.dialog_accept)
+        self.assertIsNone(tab.dialog_prompt_text)
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
 
     def test_a_dialog_of_another_session_is_not_handled_by_this_tab(self):
         harness, router, tab = make_tab(self)
@@ -355,6 +393,150 @@ class WebMCP(unittest.TestCase):
         with_tools = tab.state()
         self.assertEqual(with_tools["status"], "ok")
         self.assertIn("webmcp: add_to_cart, remove_item", with_tools["output"])
+
+
+class InputHelpers(unittest.TestCase):
+    def mouse_calls(self, harness):
+        return [c[2] for c in harness.calls if c[0] == "Input.dispatchMouseEvent"]
+
+    def key_calls(self, harness):
+        return [c[2] for c in harness.calls if c[0] == "Input.dispatchKeyEvent"]
+
+    def test_click_default_uses_ax_click_and_options_dispatch_mouse_events(self):
+        harness, _, tab = make_tab(self)
+        res = tab.run("click(3)")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(tab.ax.calls, [("click", 3)])
+        self.assertEqual(self.mouse_calls(harness), [])
+
+        res = tab.run("click(4, button='right')")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn('[1] button "Save"', res["output"])
+        self.assertEqual(self.mouse_calls(harness), [
+            {"type": "mousePressed", "x": 40.0, "y": 80.0, "button": "right", "clickCount": 1},
+            {"type": "mouseReleased", "x": 40.0, "y": 80.0, "button": "right", "clickCount": 1},
+        ])
+
+        harness.calls.clear()
+        res = tab.run("click(5, clicks=2)")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(self.mouse_calls(harness), [
+            {"type": "mousePressed", "x": 50.0, "y": 100.0, "button": "left", "clickCount": 1},
+            {"type": "mouseReleased", "x": 50.0, "y": 100.0, "button": "left", "clickCount": 1},
+            {"type": "mousePressed", "x": 50.0, "y": 100.0, "button": "left", "clickCount": 2},
+            {"type": "mouseReleased", "x": 50.0, "y": 100.0, "button": "left", "clickCount": 2},
+        ])
+
+        harness.calls.clear()
+        res = tab.run("click(2, button='middle', clicks=3)")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(self.mouse_calls(harness)), 6)
+        self.assertEqual(self.mouse_calls(harness)[-1],
+                         {"type": "mouseReleased", "x": 20.0, "y": 40.0, "button": "middle", "clickCount": 3})
+
+    def test_click_rejects_invalid_button_and_clicks_before_any_cdp_call(self):
+        harness, _, tab = make_tab(self)
+        for expr in ["click(1, button='back')", "click(1, button=1)", "click(1, button=[])",
+                     "click(1, clicks=0)", "click(1, clicks=-1)", "click(1, clicks=4)",
+                     "click(1, clicks=True)", "click(1, clicks=1.5)"]:
+            with self.subTest(expr=expr):
+                res = tab.run(expr)
+                self.assertEqual(res["status"], "error")
+                self.assertIn("ValueError", res["error"])
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
+        self.assertEqual(tab.ax.calls, [])
+
+    def test_hover_resolves_point_and_dispatches_mouse_moved(self):
+        harness, _, tab = make_tab(self)
+        tab.ax.points[7] = {"x": 120.5, "y": 240.0, "covered": False}
+        res = tab.run("hover(7)")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn("[ok] hover [7]", res["output"])
+        self.assertIn('[1] button "Save"', res["output"])
+        self.assertEqual(self.mouse_calls(harness), [{"type": "mouseMoved", "x": 120.5, "y": 240.0}])
+
+    def test_hover_error_before_dispatch_keeps_effect_false(self):
+        harness, _, tab = make_tab(self)
+        tab.ax.points[9] = {"x": float("nan"), "y": 10.0, "covered": False}
+        res = tab.run("hover(9)")
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(self.mouse_calls(harness), [])
+
+    def test_drag_dispatches_move_press_stepped_moves_and_release(self):
+        harness, _, tab = make_tab(self)
+        tab.ax.points[1] = {"x": 10.0, "y": 20.0, "covered": False}
+        tab.ax.points[2] = {"x": 110.0, "y": 220.0, "covered": False}
+        res = tab.run("drag(1, 2)")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn("[ok] drag [1] -> [2]", res["output"])
+        self.assertIn('[1] button "Save"', res["output"])
+        events = self.mouse_calls(harness)
+        self.assertEqual(events[0], {"type": "mouseMoved", "x": 10.0, "y": 20.0})
+        self.assertEqual(events[1], {"type": "mousePressed", "x": 10.0, "y": 20.0, "button": "left", "buttons": 1, "clickCount": 1})
+        stepped = events[2:-1]
+        self.assertEqual(len(stepped), repl.DRAG_STEPS)
+        self.assertTrue(all(e["type"] == "mouseMoved" and e["buttons"] == 1 for e in stepped))
+        self.assertEqual((stepped[-1]["x"], stepped[-1]["y"]), (110.0, 220.0))
+        self.assertEqual(events[-1], {"type": "mouseReleased", "x": 110.0, "y": 220.0, "button": "left", "clickCount": 1})
+
+    def test_drag_resolves_both_points_before_mouse_pressed(self):
+        harness, _, tab = make_tab(self)
+        tab.ax.point_errors[2] = RuntimeError("Target covered by [9]; nothing was clicked")
+        res = tab.run("drag(1, 2)")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("Target covered", res["error"])
+        self.assertEqual(self.mouse_calls(harness), [])
+
+    def test_press_supports_single_keys_literal_plus_and_modifier_chords(self):
+        harness, _, tab = make_tab(self)
+        self.assertEqual(tab.run("press('+')")["status"], "ok")
+        self.assertEqual([e["type"] for e in self.key_calls(harness)], ["rawKeyDown", "char", "keyUp"])
+        self.assertEqual(self.key_calls(harness)[0]["key"], "+")
+        self.assertEqual(self.key_calls(harness)[0]["modifiers"], 0)
+
+        harness.calls.clear()
+        self.assertEqual(tab.run("press('Control+a')")["status"], "ok")
+        self.assertEqual([e["type"] for e in self.key_calls(harness)], ["rawKeyDown", "keyUp"])
+        self.assertTrue(all(e["modifiers"] == 2 and e["key"] == "a" for e in self.key_calls(harness)))
+
+        harness.calls.clear()
+        self.assertEqual(tab.run("press('Ctrl+Shift+r')")["status"], "ok")
+        self.assertEqual([e["type"] for e in self.key_calls(harness)], ["rawKeyDown", "keyUp"])
+        self.assertTrue(all(e["modifiers"] == 10 and e["key"] == "r" for e in self.key_calls(harness)))
+
+        harness.calls.clear()
+        self.assertEqual(tab.run("press('Meta+Alt+ArrowLeft')")["status"], "ok")
+        self.assertEqual([e["type"] for e in self.key_calls(harness)], ["rawKeyDown", "keyUp"])
+        self.assertTrue(all(e["modifiers"] == 5 and e["key"] == "ArrowLeft" for e in self.key_calls(harness)))
+
+        harness.calls.clear()
+        self.assertEqual(tab.run("press('Cmd+c')")["status"], "ok")
+        self.assertEqual([e["type"] for e in self.key_calls(harness)], ["rawKeyDown", "keyUp"])
+        self.assertTrue(all(e["modifiers"] == 4 for e in self.key_calls(harness)))
+
+        harness.calls.clear()
+        self.assertEqual(tab.run("press('Command+v')")["status"], "ok")
+        self.assertEqual([e["type"] for e in self.key_calls(harness)], ["rawKeyDown", "keyUp"])
+        self.assertTrue(all(e["modifiers"] == 4 for e in self.key_calls(harness)))
+
+        harness.calls.clear()
+        self.assertEqual(tab.run("press('Shift+a')")["status"], "ok")
+        self.assertEqual([e["type"] for e in self.key_calls(harness)], ["rawKeyDown", "char", "keyUp"])
+        self.assertTrue(all(e["modifiers"] == 8 for e in self.key_calls(harness)))
+
+        harness.calls.clear()
+        self.assertEqual(tab.run("press('Shift+Tab')")["status"], "ok")
+        self.assertEqual([e["type"] for e in self.key_calls(harness)], ["rawKeyDown", "keyUp"])
+        self.assertTrue(all(e["modifiers"] == 8 and e["key"] == "Tab" for e in self.key_calls(harness)))
+
+    def test_press_rejects_invalid_chords_and_keys_before_any_cdp_call(self):
+        harness, _, tab = make_tab(self)
+        for bad in ["''", "123", "'Control+'", "'+a'", "'Control++a'", "'++'", "'Unknown+a'", "'Control+BadKey'", "'Control'"]:
+            with self.subTest(bad=bad):
+                res = tab.run(f"press({bad})")
+                self.assertEqual(res["status"], "error")
+                self.assertIn("ValueError", res["error"])
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
 
 
 if __name__ == "__main__":
