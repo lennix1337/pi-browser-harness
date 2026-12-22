@@ -75,6 +75,29 @@ test('the command prints one JSON line, on stdout when it worked and on stderr w
     const usage = run('restart');
     assert.equal(usage.status, 1);
     assert.equal(usage.stdout, '');
-    assert.match(JSON.parse(usage.stderr).message, /^Usage: npm run browser -- start \[--headless\] \| status \| stop$/);
+    assert.match(JSON.parse(usage.stderr).message, /^Usage: npm run browser -- start \[--headless\] \| status \| stop \| doctor$/);
+  } finally { rmSync(home, { recursive: true, force: true, maxRetries: 5 }); }
+});
+
+test('doctor prints one JSON line, exits 1 when checks fail, and never launches a browser or deletes browser.json', () => {
+  const home = mkdtempSync(join(tmpdir(), 'browser-cli-doctor-'));
+  try {
+    const saved = { endpoint: 'http://127.0.0.1:1', ws: 'ws://127.0.0.1:1/devtools/browser/x', profile: 'p', pid: 1 };
+    writeFileSync(join(home, 'browser.json'), JSON.stringify(saved));
+    const failing = spawnSync(process.execPath, [cli, 'doctor'], {
+      env: { ...env(home), PI_BROWSER_HARNESS_EXECUTABLE: join(home, 'missing-chrome') },
+      encoding: 'utf8',
+      timeout: 20_000,
+      windowsHide: true,
+    });
+    assert.equal(failing.status, 1);
+    assert.equal(failing.stderr, '');
+    const lines = failing.stdout.trim().split('\n');
+    assert.equal(lines.length, 1, 'doctor must print exactly one JSON line');
+    const report = JSON.parse(lines[0]);
+    assert.equal(report.ok, false);
+    assert.equal(report.status, 'error');
+    assert.equal(report.checks.browser.ok, false);
+    assert.equal(existsSync(join(home, 'browser.json')), true, 'doctor must keep browser.json untouched');
   } finally { rmSync(home, { recursive: true, force: true, maxRetries: 5 }); }
 });

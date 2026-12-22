@@ -168,3 +168,45 @@ test('a fixed profile keeps its logins across starts and a stale debugging port 
     assert.notEqual(result.endpoint, 'http://127.0.0.1:1');
   } finally { reap(dir, browser?.pid); }
 });
+
+test('two concurrent start calls wait on the startup lock and share one browser instance', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'browser-start-lock-'));
+  const ready = fileURLToPath(new URL('./fixtures/ready-browser.mjs', import.meta.url));
+  let launches = 0;
+  let browser;
+  try {
+    const launch = async profile => {
+      launches++;
+      await delay(150);
+      return (browser = spawn(process.execPath, [ready, profile], { detached: true, stdio: 'ignore', windowsHide: true }));
+    };
+    const [first, second] = await Promise.all([
+      start(true, { dir, launch }),
+      start(true, { dir, launch }),
+    ]);
+    assert.equal(launches, 1, 'concurrent starts must launch only one isolated browser');
+    assert.equal(first.endpoint, second.endpoint);
+    assert.deepEqual([first.status, second.status].sort(), ['running', 'started']);
+    assert.equal(existsSync(join(dir, 'browser.start.lock')), false, 'startup lock is released after start');
+  } finally { reap(dir, browser?.pid); }
+});
+
+test('aborting start mid-readiness cleans up the unready browser process tree and releases the lock', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'browser-start-abort-'));
+  let launched;
+  const abort = new AbortController();
+  try {
+    const launch = async () => {
+      launched = await launchTree(dir);
+      setTimeout(() => abort.abort(), 50);
+      return launched.root;
+    };
+    const failure = await start(true, { dir, readyMs: 10_000, launch, signal: abort.signal }).catch(error => error);
+    assert.ok(failure instanceof Error);
+    assert.match(failure.message, /^Browser launch aborted; .*was closed; start can be run again\.$/);
+    assert.equal(running(launched.parent), false);
+    assert.equal(running(launched.child), false);
+    assert.equal(existsSync(join(dir, 'browser.json')), false);
+    assert.equal(existsSync(join(dir, 'browser.start.lock')), false);
+  } finally { reap(dir, launched?.parent, launched?.child); }
+});

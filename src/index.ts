@@ -1,15 +1,15 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { Controller, render } from './controller.ts';
+import { Controller, render, type Launcher } from './controller.ts';
 import { BridgeSession, type Options as BridgeOptions } from './bridge-worker.ts';
 import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { root } from './client.ts';
-import { activity, closeIdle, record, touch } from '../scripts/browser.mjs';
+import { activity, closeIdle, record, start, touch } from '../scripts/browser.mjs';
 
 /** The isolated browser closes after this long without a page action; 0 keeps it open. */
 export interface IdleOptions { minutes?: number; everyMs?: number; record?: string; activity?: string }
-export interface ExtensionOptions { bridge?: BridgeOptions; idle?: IdleOptions }
+export interface ExtensionOptions { bridge?: BridgeOptions; idle?: IdleOptions; launch?: Launcher }
 
 // external: Windows paths are case-insensitive and can refer to the same directory through links.
 function canonical(path: string): string {
@@ -39,6 +39,7 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
 
   const bridges = new Map<string, BridgeSession>();
   const idle = { minutes: options.idle?.minutes ?? idleMinutes(), file: options.idle?.record ?? record, used: options.idle?.activity ?? activity };
+  const autoLaunch: Launcher = options.launch ?? (async signal => (await start(false, { dir: dirname(idle.file), signal })).endpoint);
   // external: An idle browser retains multiple processes until it is closed.
   let checking = false;
   const check = async () => {
@@ -81,7 +82,7 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
         if (sessions.size >= 32) throw new Error('32 browser session controllers retained; reload only after finishing/recording existing browser work.');
         const bridge = new BridgeSession(options.bridge);
         bridges.set(session, bridge);
-        sessions.set(session, controller = new Controller((request, signal, progress) => bridge.send(request, signal, progress)));
+        sessions.set(session, controller = new Controller((request, signal, progress) => bridge.send(request, signal, progress), undefined, autoLaunch));
       }
       const busy = params.action !== undefined && !['status', 'read'].includes(params.action);
       if (busy) used();

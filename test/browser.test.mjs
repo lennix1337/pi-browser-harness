@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { existsSync, mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { closeConnection, waitForVersion, waitForClosed, executable, playwrightChromium, headlessExecutable, recordedBrowser, closeIdle, touch, readActivePort } from '../scripts/browser.mjs';
+import { closeConnection, waitForVersion, waitForClosed, executable, playwrightChromium, headlessExecutable, recordedBrowser, closeIdle, touch, readActivePort, doctor } from '../scripts/browser.mjs';
 
 test('a locked or half-written DevToolsActivePort means not ready yet; other read errors still fail', () => {
   const failing = code => () => { throw Object.assign(new Error(code), { code }); };
@@ -129,4 +129,89 @@ test('a Playwright chromium build is the last fallback, newest build first', () 
   const oldBuild = join('/pw', 'chromium-1194', 'chrome-linux', 'chrome');
   assert.equal(executable('', path => path === oldBuild, builds), oldBuild);
   assert.deepEqual(playwrightChromium('/none', () => { throw new Error('ENOENT'); }), []);
+});
+
+test('executable resolves Windows Chrome (Program Files, Program Files (x86), LOCALAPPDATA) and macOS Edge without breaking overrides', () => {
+  const winChrome = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+  const winChromeX86 = 'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe';
+  const winChromeLocal = 'C:/Users/dev/AppData/Local/Google/Chrome/Application/chrome.exe';
+  const macEdge = '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge';
+
+  assert.equal(executable('', p => p === winChrome, [], 'win32', {}), winChrome);
+  assert.equal(executable('', p => p === winChromeX86, [], 'win32', {}), winChromeX86);
+  assert.equal(executable('', p => p === winChromeLocal, [], 'win32', { LOCALAPPDATA: 'C:\\Users\\dev\\AppData\\Local\\' }), winChromeLocal);
+  assert.equal(executable('', p => p === macEdge, [], 'darwin', {}), macEdge);
+  assert.equal(executable('/custom/chrome', p => p === '/custom/chrome', [], 'win32', {}), '/custom/chrome');
+  assert.throws(() => executable('/missing/chrome', () => false, [], 'darwin', {}), /Configured browser executable does not exist/);
+});
+
+test('doctor inspects Node, .venv Python, executables, browser.json identity, CDP reachability, and Linux display without mutating files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'browser-doctor-'));
+  const root = join(dir, 'pkg');
+  const pythonPath = join(root, '.venv', 'bin/python');
+  const recordPath = join(dir, 'browser.json');
+  const chrome = '/usr/bin/google-chrome';
+
+  const ready = await doctor({
+    env: {},
+    platform: 'linux',
+    nodeVersion: '24.2.0',
+    root,
+    dir,
+    available: p => p === pythonPath || p === chrome,
+    extra: [],
+  });
+  assert.equal(ready.ok, true);
+  assert.equal(ready.status, 'ok');
+  assert.equal(ready.checks.node.ok, true);
+  assert.equal(ready.checks.python.ok, true);
+  assert.equal(ready.checks.browser.path, chrome);
+  assert.equal(ready.checks.record.status, 'not_started');
+  assert.equal(ready.checks.display.headlessForced, true);
+
+  const staleRecord = { endpoint: 'http://127.0.0.1:41111', ws: 'ws://127.0.0.1:41111/devtools/browser/abc', profile: 'p', pid: 999 };
+  writeFileSync(recordPath, JSON.stringify(staleRecord));
+  const stale = await doctor({
+    env: { DISPLAY: ':0' },
+    platform: 'linux',
+    nodeVersion: '24.2.0',
+    root,
+    dir,
+    available: p => p === pythonPath || p === chrome || p === recordPath,
+    probe: async () => { throw new Error('fetch failed', { cause: { code: 'ECONNREFUSED' } }); },
+    extra: [],
+  });
+  assert.equal(stale.ok, true);
+  assert.equal(stale.checks.record.status, 'stale');
+  assert.equal(stale.checks.cdp.reachable, false);
+  assert.equal(stale.checks.display.headlessForced, false);
+  assert.equal(existsSync(recordPath), true, 'doctor must never delete a stale browser.json');
+
+  const mismatch = await doctor({
+    env: {},
+    platform: 'linux',
+    nodeVersion: '24.2.0',
+    root,
+    dir,
+    available: p => p === pythonPath || p === chrome || p === recordPath,
+    probe: async () => ({ webSocketDebuggerUrl: 'ws://127.0.0.1:41111/devtools/browser/other' }),
+    extra: [],
+  });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.checks.record.status, 'identity_mismatch');
+  assert.equal(mismatch.checks.cdp.identityMatch, false);
+
+  const missingRuntime = await doctor({
+    env: {},
+    platform: 'linux',
+    nodeVersion: '22.0.0',
+    root,
+    dir: join(dir, 'empty'),
+    available: () => false,
+    extra: [],
+  });
+  assert.equal(missingRuntime.ok, false);
+  assert.equal(missingRuntime.checks.node.ok, false);
+  assert.equal(missingRuntime.checks.python.ok, false);
+  assert.equal(missingRuntime.checks.browser.ok, false);
 });

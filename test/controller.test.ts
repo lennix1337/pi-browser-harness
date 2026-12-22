@@ -323,3 +323,132 @@ test('a cell that dies mid-run returns the output it had printed and reports it 
   assert.equal(result.value.output, 'tab 1\ntab 2\n');
   assert.deepEqual(seen, ['tab 1\n', 'tab 1\ntab 2\n']);
 });
+
+test('open lazily auto-launches before dispatch when no explicit endpoint or CDP URL is set, and status stays read-only', async () => {
+  const savedCdp = process.env.PI_BROWSER_HARNESS_CDP_URL;
+  const savedAuto = process.env.PI_BROWSER_HARNESS_AUTO_LAUNCH;
+  delete process.env.PI_BROWSER_HARNESS_CDP_URL;
+  delete process.env.PI_BROWSER_HARNESS_AUTO_LAUNCH;
+  try {
+    const events: string[] = [];
+    const calls: Request[] = [];
+    const controller = new Controller(
+      async request => {
+        events.push('send:' + request.action);
+        calls.push(request);
+        if (request.action === 'open') return { target: 'auto-tab', session: 's-auto' };
+        return ok('loaded', 'https://example.com');
+      },
+      async () => true,
+      async signal => {
+        events.push('launch:' + Boolean(signal));
+        return 'http://127.0.0.1:41234';
+      },
+    );
+    const status = await controller.execute({ action: 'status' });
+    assert.equal(status.isError, false);
+    assert.deepEqual(events, [], 'status must never invoke auto-launch');
+
+    const abort = new AbortController();
+    const opened = await controller.execute({ action: 'open', url: 'https://example.com' }, abort.signal);
+    assert.equal(opened.isError, false);
+    assert.equal(opened.value.status, 'ok');
+    assert.equal(opened.value.tab, 'auto-tab');
+    assert.equal(opened.value.endpoint, 'http://127.0.0.1:41234');
+    assert.deepEqual(events, ['launch:true', 'send:open', 'send:exec']);
+    assert.equal(calls[0].endpoint, 'http://127.0.0.1:41234');
+  } finally {
+    if (savedCdp !== undefined) process.env.PI_BROWSER_HARNESS_CDP_URL = savedCdp;
+    if (savedAuto !== undefined) process.env.PI_BROWSER_HARNESS_AUTO_LAUNCH = savedAuto;
+  }
+});
+
+test('explicit endpoint, PI_BROWSER_HARNESS_CDP_URL, and PI_BROWSER_HARNESS_AUTO_LAUNCH=0 bypass auto-launch', async () => {
+  const savedCdp = process.env.PI_BROWSER_HARNESS_CDP_URL;
+  const savedAuto = process.env.PI_BROWSER_HARNESS_AUTO_LAUNCH;
+  delete process.env.PI_BROWSER_HARNESS_CDP_URL;
+  delete process.env.PI_BROWSER_HARNESS_AUTO_LAUNCH;
+  try {
+    let launches = 0;
+    const seenEndpoints: string[] = [];
+    const controller = new Controller(
+      async request => {
+        seenEndpoints.push(request.endpoint);
+        return { target: 't-' + seenEndpoints.length, session: 's' };
+      },
+      async () => true,
+      async () => { launches++; return 'http://127.0.0.1:49999'; },
+    );
+
+    const explicit = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9445' });
+    assert.equal(explicit.isError, false);
+    assert.equal(launches, 0, 'explicit endpoint never auto-launches');
+    assert.equal(seenEndpoints.at(-1), 'http://127.0.0.1:9445');
+
+    process.env.PI_BROWSER_HARNESS_CDP_URL = 'http://127.0.0.1:9446';
+    const fromEnv = await controller.execute({ action: 'open' });
+    assert.equal(fromEnv.isError, false);
+    assert.equal(launches, 0, 'PI_BROWSER_HARNESS_CDP_URL never auto-launches');
+    assert.equal(seenEndpoints.at(-1), 'http://127.0.0.1:9446');
+    delete process.env.PI_BROWSER_HARNESS_CDP_URL;
+
+    process.env.PI_BROWSER_HARNESS_AUTO_LAUNCH = '0';
+    const disabled = await controller.execute({ action: 'open' });
+    assert.equal(disabled.isError, false);
+    assert.equal(launches, 0, 'PI_BROWSER_HARNESS_AUTO_LAUNCH=0 disables auto-launch');
+  } finally {
+    if (savedCdp !== undefined) process.env.PI_BROWSER_HARNESS_CDP_URL = savedCdp;
+    else delete process.env.PI_BROWSER_HARNESS_CDP_URL;
+    if (savedAuto !== undefined) process.env.PI_BROWSER_HARNESS_AUTO_LAUNCH = savedAuto;
+    else delete process.env.PI_BROWSER_HARNESS_AUTO_LAUNCH;
+  }
+});
+
+test('failed or aborted auto-launch returns invalid_input before dispatch and never outcome_uncertain', async () => {
+  const savedCdp = process.env.PI_BROWSER_HARNESS_CDP_URL;
+  const savedAuto = process.env.PI_BROWSER_HARNESS_AUTO_LAUNCH;
+  delete process.env.PI_BROWSER_HARNESS_CDP_URL;
+  delete process.env.PI_BROWSER_HARNESS_AUTO_LAUNCH;
+  try {
+    let sent = 0;
+    const failing = new Controller(
+      async () => { sent++; return { target: 't', session: 's' }; },
+      async () => false,
+      async () => { throw new Error('Browser readiness timed out'); },
+    );
+    const failed = await failing.execute({ action: 'open', url: 'https://example.com' });
+    assert.equal(failed.isError, true);
+    assert.equal(failed.value.status, 'invalid_input');
+    assert.match(failed.value.message, /Browser readiness timed out/);
+    assert.equal(failed.value.browser, undefined);
+    assert.equal(sent, 0);
+
+    const abort = new AbortController();
+    const aborting = new Controller(
+      async () => { sent++; return { target: 't', session: 's' }; },
+      async () => false,
+      async signal => {
+        abort.abort();
+        if (signal?.aborted) throw new Error('Browser launch aborted');
+        return 'http://127.0.0.1:41234';
+      },
+    );
+    const aborted = await aborting.execute({ action: 'open' }, abort.signal);
+    assert.equal(aborted.isError, true);
+    assert.equal(aborted.value.status, 'invalid_input');
+    assert.equal(sent, 0);
+
+    const remote = new Controller(
+      async () => { sent++; return { target: 't', session: 's' }; },
+      async () => false,
+      async () => 'http://example.com:9222',
+    );
+    const rejected = await remote.execute({ action: 'open' });
+    assert.equal(rejected.isError, true);
+    assert.equal(rejected.value.status, 'invalid_input');
+    assert.equal(sent, 0);
+  } finally {
+    if (savedCdp !== undefined) process.env.PI_BROWSER_HARNESS_CDP_URL = savedCdp;
+    if (savedAuto !== undefined) process.env.PI_BROWSER_HARNESS_AUTO_LAUNCH = savedAuto;
+  }
+});

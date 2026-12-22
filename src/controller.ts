@@ -6,6 +6,7 @@ export type Args = { action?: string; endpoint?: string; tab?: string; url?: str
 export type Progress = (text: string) => void;
 export type Transport = (request: Request, signal?: AbortSignal, progress?: Progress) => Promise<any>;
 export type Probe = (origin: string) => Promise<boolean>;
+export type Launcher = (signal?: AbortSignal) => Promise<string>;
 export type Outcome = { value: Record<string, any>; image?: string; mimeType?: string; isError: boolean };
 
 const fields: Record<string, string[]> = {
@@ -58,7 +59,7 @@ export class Controller {
   private tabs = new Map<string, { endpoint: string; target: string; session: string }>();
   private receipts = new Map<string, string>();
   private tail: Promise<void> = Promise.resolve();
-  constructor(private send: Transport, private alive: Probe = cdpAlive) {}
+  constructor(private send: Transport, private alive: Probe = cdpAlive, private launch?: Launcher) {}
 
 
   private async browsers() {
@@ -110,7 +111,7 @@ export class Controller {
   async execute(args: Args, signal?: AbortSignal, progress?: Progress): Promise<Outcome> {
     const action = args.action ?? 'status';
     let partial = '';
-    let dispatched = false, release: (() => void) | undefined;
+    let dispatched = false, openedOrigin: string | undefined, release: (() => void) | undefined;
     try {
       if (removed.has(action)) throw new Error(`Action "${action}" was removed; ${MIGRATION}`);
       const accepted = fields[action];
@@ -122,7 +123,7 @@ export class Controller {
       if (signal?.aborted) throw new Error('Aborted before dispatch');
       release = await this.turn(signal);
       if (signal?.aborted) throw new Error('Aborted before dispatch');
-      if (action === 'open') return await this.open(args, signal, () => { dispatched = true; });
+      if (action === 'open') return await this.open(args, signal, origin => { openedOrigin = origin; dispatched = true; });
       const tab = this.tabs.get(args.tab ?? '');
       if (!tab) throw new Error('Tab is not owned by this Pi session. Use open, or status for owned IDs. Never adopt personal tabs.');
       validatePageArgs(action, args);
@@ -152,7 +153,7 @@ export class Controller {
         return { value: { status: 'ok', tab: args.tab, note: 'The browser no longer had this tab; ownership released.' }, isError: false };
       }
       // external: An unreachable browser invalidates its tabs.
-      const origin = dispatched ? this.tabs.get(args.tab ?? '')?.endpoint ?? (action === 'open' ? endpoint(args.endpoint) : undefined) : undefined;
+      const origin = dispatched ? this.tabs.get(args.tab ?? '')?.endpoint ?? (action === 'open' ? openedOrigin ?? endpoint(args.endpoint) : undefined) : undefined;
       const dead = origin !== undefined && !await this.alive(origin);
       const text = error instanceof Error ? error.message.slice(0, 500) : 'Browser request failed.';
       const lost = dispatched && action === 'exec' && WORKER_LOST.test(text) ? ' REPL restarted, variables lost.' : '';
@@ -176,11 +177,16 @@ export class Controller {
     return { value, isError: status !== 'ok' };
   }
 
-  private async open(args: Args, signal: AbortSignal | undefined, dispatch: () => void): Promise<Outcome> {
+  private async open(args: Args, signal: AbortSignal | undefined, dispatch: (origin: string) => void): Promise<Outcome> {
     if (this.tabs.size >= 16) throw new Error('16 owned tabs already open; close an unneeded owned tab first.');
     const url = pageUrl(args.url ?? 'about:blank');
-    const origin = endpoint(args.endpoint);
-    dispatch();
+    const shouldLaunch = this.launch !== undefined
+      && args.endpoint === undefined
+      && !process.env.PI_BROWSER_HARNESS_CDP_URL
+      && process.env.PI_BROWSER_HARNESS_AUTO_LAUNCH !== '0';
+    const origin = endpoint(shouldLaunch ? await this.launch!(signal) : args.endpoint);
+    if (signal?.aborted) throw new Error('Aborted before dispatch');
+    dispatch(origin);
     const result = await this.send({ action: 'open', endpoint: origin }, signal);
     if (typeof result?.target !== 'string' || typeof result?.session !== 'string') throw new Error('Bridge did not return tab identity; outcome uncertain.');
     this.tabs.set(result.target, { endpoint: origin, target: result.target, session: result.session });
