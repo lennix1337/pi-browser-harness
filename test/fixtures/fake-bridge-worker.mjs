@@ -26,6 +26,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     return write({ id: message.id, control: 'ready' });
   }
   if (message.control === 'ping') {
+    if (logFile) appendFileSync(logFile, 'ping\n');
     if (hangPingOnce && !existsSync(hangPingOnce)) { writeFileSync(hangPingOnce, 'hung'); return; }
     return write({ id: message.id, ok: true, control: 'pong' });
   }

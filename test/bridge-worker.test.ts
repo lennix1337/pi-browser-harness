@@ -14,10 +14,14 @@ const FAKE = ['FAKE_LOG', 'FAKE_EXIT_AFTER', 'FAKE_IGNORE_EOF', 'FAKE_HANG_PING_
 const ENDPOINT = 'http://127.0.0.1:9555';
 const OTHER = 'http://127.0.0.1:9556';
 
-function session(options: { deadlineMs?: number; healthMs?: number } = {}) {
+function session(options: { deadlineMs?: number; healthMs?: number; healthCheckIntervalMs?: number } = {}) {
   return new BridgeSession({
     command: { python: process.execPath, args: [fake], passEnv: FAKE },
-    healthMs: options.healthMs ?? 1000, helloMs: 5000, closeGraceMs: 300, deadlineMs: options.deadlineMs,
+    healthMs: options.healthMs ?? 1000,
+    healthCheckIntervalMs: options.healthCheckIntervalMs,
+    helloMs: 5000,
+    closeGraceMs: 300,
+    deadlineMs: options.deadlineMs,
   });
 }
 
@@ -58,6 +62,9 @@ test('a worker that exited between actions is replaced before dispatch, without 
   await withEnv({ FAKE_EXIT_AFTER: '1' }, async () => {
     const s = session();
     const first = (await echo(s, 1)).pid;
+    const deadline = Date.now() + 2000;
+    while (s.liveWorkers > 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(s.liveWorkers, 0, 'the worker exited before the next action');
     const second = (await echo(s, 2)).pid;
     assert.notEqual(first, second, 'the replacement answered; nothing was replayed');
     await s.close();
@@ -68,11 +75,31 @@ test('a worker that does not answer the health check is killed and replaced befo
   const dir = mkdtempSync(join(tmpdir(), 'bridge-worker-health-'));
   try {
     await withEnv({ FAKE_HANG_PING_ONCE: join(dir, 'hung') }, async () => {
-      const s = session({ healthMs: 300 });
+      const s = session({ healthMs: 300, healthCheckIntervalMs: 0 });
       const first = (await echo(s, 1)).pid;
       const second = (await echo(s, 2)).pid;
       assert.notEqual(first, second);
       assert.equal(s.liveWorkers, 1, 'the unresponsive worker is gone');
+      await s.close();
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('an active worker skips redundant pings within healthCheckIntervalMs and pings once idle', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-worker-ping-skip-'));
+  try {
+    const log = join(dir, 'actions.log');
+    await withEnv({ FAKE_LOG: log }, async () => {
+      const s = session({ healthCheckIntervalMs: 120 });
+      const pids = [];
+      for (let i = 0; i < 5; i++) pids.push((await echo(s, i)).pid);
+      assert.equal(new Set(pids).size, 1);
+      const activeLines = readFileSync(log, 'utf8').trim().split('\n');
+      assert.equal(activeLines.filter(line => line === 'ping').length, 0, 'active worker should not be pinged');
+      await new Promise(resolve => setTimeout(resolve, 160));
+      assert.equal((await echo(s, 'after-idle')).pid, pids[0]);
+      const idleLines = readFileSync(log, 'utf8').trim().split('\n');
+      assert.equal(idleLines.filter(line => line === 'ping').length, 1, 'idle worker should be pinged once after interval');
       await s.close();
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }

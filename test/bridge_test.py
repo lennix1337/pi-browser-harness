@@ -7,6 +7,8 @@ import json
 import os
 import socket
 import sys
+import threading
+import time
 import types
 from unittest.mock import patch
 
@@ -39,6 +41,57 @@ class Boundaries(unittest.TestCase):
                     raise RuntimeError("interrupted")
             with bridge.startup_lock(path):
                 pass
+
+    def test_startup_lock_waits_for_contention_and_avoids_redundant_writes(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "startup.lock"
+            entered = threading.Event()
+            release = threading.Event()
+            acquired = []
+
+            def holder():
+                with bridge.startup_lock(path, timeout=2.0, poll=0.01):
+                    entered.set()
+                    release.wait(2.0)
+
+            thread = threading.Thread(target=holder)
+            thread.start()
+            self.assertTrue(entered.wait(2.0))
+            timer = threading.Timer(0.08, release.set)
+            timer.start()
+            try:
+                t0 = time.monotonic()
+                with bridge.startup_lock(path, timeout=2.0, poll=0.01):
+                    acquired.append(time.monotonic() - t0)
+            finally:
+                timer.cancel()
+                release.set()
+                thread.join(2.0)
+            self.assertEqual(len(acquired), 1)
+            self.assertGreaterEqual(acquired[0], 0.05)
+            self.assertEqual(path.stat().st_size, 1)
+
+    def test_startup_lock_times_out_when_contended_past_deadline(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "startup.lock"
+            entered = threading.Event()
+            release = threading.Event()
+
+            def holder():
+                with bridge.startup_lock(path, timeout=2.0, poll=0.01):
+                    entered.set()
+                    release.wait(2.0)
+
+            thread = threading.Thread(target=holder)
+            thread.start()
+            self.assertTrue(entered.wait(2.0))
+            try:
+                with self.assertRaises(TimeoutError):
+                    with bridge.startup_lock(path, timeout=0.05, poll=0.01):
+                        pass
+            finally:
+                release.set()
+                thread.join(2.0)
 
     def test_redirect_is_refused_before_network_follow(self):
         with self.assertRaises(ValueError):
@@ -74,6 +127,7 @@ class Serve(unittest.TestCase):
                 patch("browser_harness.helpers._send", send):
             opener.return_value.open.side_effect = urlopen or (lambda *args, **kwargs: version_response())
             code = bridge.serve(read, outbox.append)
+            self.opener_calls = opener.return_value.open.call_count
         self.progress = [m for m in outbox if "progress" in m]
         outbox[:] = [m for m in outbox if "progress" not in m]
         return code, outbox, calls, ensure
@@ -277,6 +331,77 @@ class Serve(unittest.TestCase):
             self.assertEqual(outbox[1]["result"]["output"], "'int'\n")
             self.assertEqual(outbox[2]["result"]["status"], "ok")
             self.assertEqual(outbox[2]["result"]["output"], "7\n")
+
+    def test_prepare_runs_once_across_multiple_actions_and_non_transport_cell_errors(self):
+        answers = {
+            **self.page,
+            "Target.createTarget": {"targetId": "owned"},
+            "Target.attachToTarget": {"sessionId": "s"},
+            "Target.closeTarget": {"success": True},
+        }
+        messages = [
+            self.hello,
+            {"id": 1, "action": "open", "endpoint": ENDPOINT},
+            self.cell(2, "x = 10"),
+            self.cell(3, "1 / 0"),
+            self.cell(4, "x + 5"),
+            {"id": 5, "action": "close", "endpoint": ENDPOINT, "target": "owned", "session": "s"},
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, _, ensure = self.run_worker(messages, root, answers)
+            self.assertTrue(outbox[1]["ok"])
+            self.assertEqual(outbox[3]["result"]["status"], "error")
+            self.assertEqual(outbox[4]["result"]["output"], "15\n")
+            self.assertEqual(outbox[5]["result"], {"success": True})
+            self.assertEqual(ensure.call_count, 1)
+            self.assertEqual(self.opener_calls, 1)
+
+    def test_prepare_re_runs_after_dispatch_transport_error_without_replaying(self):
+        attempts = []
+
+        def flaky_close(params):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise ConnectionRefusedError("daemon died")
+            return {"success": True}
+
+        answers = {**self.page, "Target.closeTarget": flaky_close}
+        close_req = lambda i: {"id": i, "action": "close", "endpoint": ENDPOINT, "target": "owned", "session": "s"}
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, _, ensure = self.run_worker([self.hello, self.cell(1, "1"), close_req(2), close_req(3)], root, answers)
+            self.assertTrue(outbox[1]["ok"])
+            self.assertFalse(outbox[2]["ok"])
+            self.assertTrue(outbox[3]["ok"])
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(ensure.call_count, 2)
+            self.assertEqual(self.opener_calls, 2)
+
+    def test_prepare_re_runs_after_cell_transport_error_and_shutdown(self):
+        runs = []
+
+        def failing(params):
+            runs.append(1)
+            if len(runs) == 1:
+                raise RuntimeError("socket closed")
+            return {}
+
+        answers = {**self.page, "Input.dispatchMouseEvent": failing}
+        messages = [
+            self.hello,
+            self.cell(1, "cdp('Input.dispatchMouseEvent', type='mousePressed', x=1, y=1)"),
+            self.cell(2, "1 + 1"),
+            {"id": 3, "action": "shutdown", "endpoint": ENDPOINT},
+            self.cell(4, "2 + 2"),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, _, ensure = self.run_worker(messages, root, answers)
+            self.assertEqual(len(runs), 1)
+            self.assertEqual(outbox[1]["result"]["status"], "outcome_uncertain")
+            self.assertEqual(outbox[2]["result"]["output"], "2\n")
+            self.assertTrue(outbox[3]["ok"])
+            self.assertEqual(outbox[4]["result"]["output"], "4\n")
+            self.assertEqual(ensure.call_count, 3)
+            self.assertEqual(self.opener_calls, 3)
 
 
 class TypeDispatch(unittest.TestCase):

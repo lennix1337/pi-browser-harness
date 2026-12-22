@@ -7,7 +7,7 @@ import { bridgeDeadline, python, root, type Request } from './client.ts';
 
 /** `passEnv` names extra variables to hand the worker; tests use it for their protocol double's switches. */
 export type Command = { python: string; args: string[]; passEnv?: string[] };
-export type Options = { command?: Command; healthMs?: number; helloMs?: number; closeGraceMs?: number; deadlineMs?: number };
+export type Options = { command?: Command; healthMs?: number; healthCheckIntervalMs?: number; helloMs?: number; closeGraceMs?: number; deadlineMs?: number };
 
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
 
@@ -28,6 +28,7 @@ type State = 'running' | 'killed' | 'exited';
 
 class Worker {
   state: State = 'running';
+  lastReplyAt = 0;
   private nextId = 1;
   private pending?: Pending;
   private chunks: Buffer[] = [];
@@ -56,7 +57,7 @@ class Worker {
     for (const stream of [child.stdin, child.stdout, child.stderr]) (stream as unknown as { unref?: () => void }).unref?.();
   }
 
-  get alive() { return this.state === 'running'; }
+  get alive() { return this.state === 'running' && this.child.exitCode === null && this.child.signalCode === null; }
 
   static async start(command: Command, endpoint: string, helloMs: number, daemon: string): Promise<Worker> {
     if (!existsSync(command.python)) throw new Error(`Runtime missing. Run npm run setup in ${root}`);
@@ -119,7 +120,11 @@ class Worker {
     this.pending = undefined;
     clearTimeout(pending.timer);
     if (pending.signal && pending.onAbort) pending.signal.removeEventListener('abort', pending.onAbort);
-    if (error) pending.reject(error); else pending.resolve(value);
+    if (error) pending.reject(error);
+    else {
+      this.lastReplyAt = Date.now();
+      pending.resolve(value);
+    }
   }
 
   private onData(chunk: Buffer) {
@@ -156,6 +161,7 @@ class Worker {
 export class BridgeSession {
   readonly command: Command;
   private readonly healthMs: number;
+  private readonly healthCheckIntervalMs: number;
   private readonly helloMs: number;
   private readonly closeGraceMs: number;
   private readonly deadlineMs?: number;
@@ -168,6 +174,7 @@ export class BridgeSession {
   constructor(options: Options = {}) {
     this.command = options.command ?? DEFAULT_COMMAND;
     this.healthMs = options.healthMs ?? 2000;
+    this.healthCheckIntervalMs = options.healthCheckIntervalMs ?? 30000;
     this.helloMs = options.helloMs ?? 15000;
     this.closeGraceMs = options.closeGraceMs ?? 3000;
     this.deadlineMs = options.deadlineMs;
@@ -203,12 +210,16 @@ export class BridgeSession {
 
   private async workerFor(endpoint: string): Promise<Worker> {
     const current = this.workers.get(endpoint);
-    if (current?.alive && await this.healthy(current)) return current;
+    if (current?.alive && (this.recentlyActive(current) || await this.healthy(current))) return current;
     // external: Replacing a worker before sending the next action cannot replay that action.
     current?.kill('Bridge worker unresponsive before dispatch; restarted.');
     const fresh = await Worker.start(this.command, endpoint, this.helloMs, this.daemon);
     this.workers.set(endpoint, fresh);
     return fresh;
+  }
+
+  private recentlyActive(worker: Worker): boolean {
+    return this.healthCheckIntervalMs > 0 && Date.now() - worker.lastReplyAt < this.healthCheckIntervalMs;
   }
 
   private async healthy(worker: Worker): Promise<boolean> {

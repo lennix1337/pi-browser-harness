@@ -5,12 +5,14 @@ self-healing of the upstream daemon under the startup lock. The cell runtime its
 active-tab helpers.
 """
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import re
 from pathlib import Path
 import sys
+import time
 from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
@@ -32,19 +34,36 @@ def local_endpoint(value):
 
 
 @contextlib.contextmanager
-def startup_lock(path):
+def startup_lock(path, timeout=10.0, poll=0.05):
     # OS-released lock: a crashed caller cannot leave an unstealable mkdir lock.
     with open(path, "a+b") as handle:
-        handle.seek(0)
-        handle.write(b"0")
-        handle.flush()
-        handle.seek(0)
-        if sys.platform == "win32":
-            import msvcrt
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"0")
+            handle.flush()
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as error:
+                contended = (
+                    error.errno in (errno.EACCES, errno.EDEADLK)
+                    if sys.platform == "win32"
+                    else isinstance(error, BlockingIOError) or error.errno in (errno.EACCES, errno.EAGAIN)
+                )
+                if not contended:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Timed out waiting for startup lock: {path}") from error
+                time.sleep(min(poll, remaining))
         try:
             yield
         finally:
@@ -119,6 +138,45 @@ def prepare(endpoint):
             ensure_daemon(wait=10)
 
 
+TRANSPORT_ERROR_PREFIXES = (
+    "OSError:",
+    "ConnectionError:",
+    "ConnectionRefusedError:",
+    "ConnectionResetError:",
+    "ConnectionAbortedError:",
+    "BrokenPipeError:",
+    "FileNotFoundError:",
+    "TimeoutError:",
+    "_IPCResponseTimeout:",
+    "EOFError:",
+)
+TRANSPORT_ERROR_TOKENS = ("socket", "closed", "connection", "daemon", "timed out", "broken pipe", "eof")
+
+
+def _is_transport_error(error):
+    if isinstance(error, (OSError, TimeoutError, EOFError)):
+        return True
+    if isinstance(error, RuntimeError):
+        text = str(error).lower()
+        return any(token in text for token in TRANSPORT_ERROR_TOKENS)
+    return False
+
+
+def _result_has_transport_error(result):
+    if not isinstance(result, dict):
+        return False
+    status = result.get("status")
+    if status == "outcome_uncertain":
+        return True
+    if status == "error":
+        err = str(result.get("error") or "")
+        if err.startswith(TRANSPORT_ERROR_PREFIXES):
+            return True
+        if err.startswith("RuntimeError:") and any(token in err.lower() for token in TRANSPORT_ERROR_TOKENS):
+            return True
+    return False
+
+
 REMOVED = {"navigate", "inspect", "click", "type", "evaluate", "network", "intercept_start", "intercept_status", "intercept_stop"}
 DOMAINS = ("Page", "Network", "DOM", "Runtime")
 
@@ -130,6 +188,7 @@ class Worker:
         self.endpoint = endpoint
         self.start_router = start_router
         self.router = None
+        self.prepared = False
 
     def _router(self):
         if self.router is None:
@@ -286,10 +345,19 @@ def serve(read, write, start_router=False):
                     raise ValueError("request endpoint does not match this worker")
                 if request.get("action") in REMOVED:
                     raise ValueError(f"removed action {request['action']}; use exec (click(id), type(id, text), js(expr), goto(url), network(...)) or state")
-                if request.get("action") != "shutdown":
+                action = request.get("action")
+                if action == "shutdown":
+                    worker.prepared = False
+                elif not worker.prepared:
                     prepare(endpoint)
-                write({"id": request.get("id"), "ok": True, "result": worker.dispatch(request, progress_to(write, request.get("id")))})
+                    worker.prepared = True
+                result = worker.dispatch(request, progress_to(write, request.get("id")))
+                if _result_has_transport_error(result):
+                    worker.prepared = False
+                write({"id": request.get("id"), "ok": True, "result": result})
             except Exception as error:
+                if _is_transport_error(error):
+                    worker.prepared = False
                 write({"id": request.get("id") if isinstance(request, dict) else None, "ok": False, "error": str(error)[:500]})
     finally:
         worker.close_all()
