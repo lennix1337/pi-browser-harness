@@ -11,6 +11,9 @@ import { activity, closeIdle, record, touch } from '../scripts/browser.mjs';
 export interface IdleOptions { minutes?: number; everyMs?: number; record?: string; activity?: string }
 export interface ExtensionOptions { bridge?: BridgeOptions; idle?: IdleOptions }
 
+/** A tab without an action for this long rests: only then, so an upload or a page that is still working is not cut. */
+export const REST_AFTER_MS = 10 * 60_000;
+
 // external: Windows paths are case-insensitive and can refer to the same directory through links.
 function canonical(path: string): string {
   let real: string;
@@ -50,8 +53,11 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
     }
     finally { checking = false; }
   };
-  const timer = idle.minutes > 0 ? setInterval(check, options.idle?.everyMs ?? 60_000) : undefined;
-  timer?.unref();
+  const timer = setInterval(() => {
+    if (idle.minutes > 0) void check();
+    for (const controller of sessions.values()) void controller.rest(REST_AFTER_MS);
+  }, options.idle?.everyMs ?? 60_000);
+  timer.unref();
   const used = () => { try { touch(idle.used); } catch {  } };
   pi.on('session_shutdown', async () => {
     clearInterval(timer);
@@ -59,7 +65,7 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
   });
   pi.registerTool({
     name: 'browser_harness', label: 'Browser Harness',
-    description: 'Local browser control (browser-use/browser-harness). open makes an owned background tab on a loopback CDP endpoint (default: launched). exec runs a Python cell on that tab only; variables persist per tab. Helpers: goto(url) state() click(id) type(id,text) press(key) scroll(dy) upload(id,path) js(expr) wait_for(fn) wait_for_network_idle() network() console() errors() intercept() dialog() screenshot(); acting cells print new state. state reads the page as [id] role "name". screenshot returns a JPEG. read pages long output. Never touches user tabs; no cloud, telemetry or recordings. Reload loses tab handles. Read the pi-browser-harness skill first.',
+    description: 'Browser control. open makes an owned background tab on a loopback CDP endpoint (default: launched). exec runs a Python cell on that tab only; variables persist per tab. Helpers: goto(url) state() click(id) type(id,text) press(key) scroll(dy) upload(id,path) js(expr) wait_for(text|fn) wait_for_network_idle() network() console() errors() intercept() dialog() screenshot(); an acting cell prints the new state. Actions and the next read wait for the page: never time.sleep; a slower effect needs wait_for. state reads the page as [id] role "name". read pages long output. Never touches user tabs. Reload loses tab handles. Read the pi-browser-harness skill first.',
     parameters: Type.Object({
       action: Type.Optional(Type.Unsafe<string>({ type: 'string', enum: ['status', 'open', 'exec', 'state', 'screenshot', 'close', 'read'] })),
       endpoint: Type.Optional(Type.String({ description: 'open: loopback CDP origin' })),

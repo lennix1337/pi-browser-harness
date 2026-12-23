@@ -10,6 +10,7 @@ import json
 import os
 import re
 from pathlib import Path
+import signal
 import sys
 from urllib.error import URLError
 from urllib.parse import urlparse
@@ -123,6 +124,29 @@ REMOVED = {"navigate", "inspect", "click", "type", "evaluate", "network", "inter
 DOMAINS = ("Page", "Network", "DOM", "Runtime", "Log")
 
 
+def rest(tab):
+    """Stop a tab nobody acts on. The page and its state stay; `wake` or a person selecting the tab resumes it.
+
+    Focus emulation goes first: while it is on, Chromium shows the tab again and drops the freeze.
+    """
+    from browser_harness.helpers import cdp
+    cdp("Emulation.setFocusEmulationEnabled", session_id=tab.session, enabled=False)
+    # The front tab of a window stays visible. On a desktop a person may be reading it. A Linux host is a server: its
+    # virtual display has no reader, and a front tab there draws at full rate for days.
+    if sys.platform != "linux":
+        # Below the host's 3 s shutdown grace: a hung page must not get this worker killed before it ends its daemon.
+        seen = cdp("Runtime.evaluate", session_id=tab.session, expression="document.visibilityState", _response_timeout=1)
+        if seen["result"].get("value") != "hidden":
+            return
+    cdp("Page.setWebLifecycleState", session_id=tab.session, state="frozen")
+
+
+def wake(tab):
+    from browser_harness.helpers import cdp
+    cdp("Page.setWebLifecycleState", session_id=tab.session, state="active")
+    cdp("Emulation.setFocusEmulationEnabled", session_id=tab.session, enabled=True)
+
+
 class Worker:
     """The tabs of one endpoint and the cell runtime behind them."""
 
@@ -186,11 +210,15 @@ class Worker:
         action = request.get("action")
         if action == "open":
             return self.open()
-        if action not in {"exec", "state", "screenshot", "close"}:
+        if action not in {"exec", "state", "screenshot", "close", "rest"}:
             raise ValueError("Unknown action")
         if action == "close":
             return self.close_tab(request)
         tab = self.tab(request)
+        if action == "rest":
+            return rest(tab)
+        if request.get("wake"):
+            wake(tab)
         if action == "exec":
             if not isinstance(request.get("code"), str):
                 raise ValueError("exec needs code")
@@ -213,6 +241,9 @@ class Worker:
     def close_all(self):
         if self.router is not None:
             for tab in list(self.router.tabs.values()):
+                # After this session no one can act on its tabs: they stay open for a person, at rest.
+                with contextlib.suppress(Exception):
+                    rest(tab)
                 try:
                     tab.close()
                 except Exception:
@@ -294,6 +325,10 @@ def serve(read, write, start_router=False):
 if __name__ == "__main__":
     if "--serve" not in sys.argv[1:]:
         sys.exit("bridge.py runs only as the persistent worker: python bridge.py --serve")
+    if hasattr(signal, "SIGHUP"):
+        # A terminal that closes (tmux kill-session) signals the whole group. Dying here would leave the daemon behind,
+        # holding every tab awake; the host's EOF ends this worker with its cleanup.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     protocol = sys.stdout.buffer
     # The protocol owns the real stdout; anything upstream prints goes to stderr, which the host discards.
     sys.stdout = sys.stderr

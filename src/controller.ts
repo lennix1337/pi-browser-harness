@@ -57,6 +57,8 @@ const WORKER_LOST = /Deadline exceeded|Aborted|worker|Bridge|exited/i;
 export class Controller {
   private tabs = new Map<string, { endpoint: string; target: string; session: string }>();
   private receipts = new Map<string, string>();
+  /** When each running tab last had an action. A resting tab has no entry. */
+  private awake = new Map<string, number>();
   private tail: Promise<void> = Promise.resolve();
   constructor(private send: Transport, private alive: Probe = cdpAlive) {}
 
@@ -91,6 +93,25 @@ export class Controller {
       next: nextOffset === undefined ? undefined : { tool: 'browser_harness', arguments: { action: 'read', receipt: args.receipt, offset: nextOffset } } };
   }
 
+
+  /**
+   * Stops each tab that had no action for `idleMs`: no frames, timers, media or scripts. The page, its form fields and
+   * its login stay as they are, and the next action on the tab wakes it.
+   */
+  async rest(idleMs: number): Promise<void> {
+    const idle = (tab: string) => Date.now() - (this.awake.get(tab) ?? Infinity) >= idleMs;
+    for (const tab of [...this.awake.keys()].filter(idle)) {
+      const release = await this.turn();
+      try {
+        if (!idle(tab)) continue;
+        this.awake.delete(tab);
+        const owned = this.tabs.get(tab);
+        if (owned) await this.send({ action: 'rest', ...owned });
+      } catch {
+        // external: A tab or browser that is already gone has nothing left to stop.
+      } finally { release(); }
+    }
+  }
 
   private async turn(signal?: AbortSignal): Promise<() => void> {
     const before = this.tail;
@@ -130,6 +151,7 @@ export class Controller {
       if (action === 'exec') Object.assign(request, { code: args.code, timeout: args.timeout ?? DEFAULT_TIMEOUT });
       if (action === 'state') request.max = args.max ?? 3000;
       if (action === 'screenshot') Object.assign(request, { full: args.full ?? false, maxWidth: args.maxWidth ?? 1280 });
+      if (action !== 'close' && !this.awake.has(args.tab!)) request.wake = true;
       dispatched = true;
       const onOutput = action === 'exec' ? (text: string) => { if (partial.length < PARTIAL_LIMIT) partial += text; progress?.(partial); } : undefined;
       const result = await this.send(request, signal, onOutput);
@@ -163,7 +185,10 @@ export class Controller {
         tabs: [...this.tabs.keys()], next: { tool: 'browser_harness', arguments: { action: 'status' } },
         recovery: dead ? `The browser at ${origin} does not answer: it closed or crashed, and its tabs went with it. Start the isolated browser again (${installation().start}), open a new tab on the endpoint it prints, and read the page state there; do not replay effects.`
           : dispatched ? 'Do not replay an effect. Read the owned tab state first; closed/stale sessions never retarget.' : 'Correct input before executing.' }, isError: true };
-    } finally { release?.(); }
+    } finally {
+      if (dispatched && this.tabs.has(args.tab ?? '')) this.awake.set(args.tab!, Date.now());
+      release?.();
+    }
   }
 
 
@@ -185,6 +210,7 @@ export class Controller {
     if (typeof result?.target !== 'string' || typeof result?.session !== 'string') throw new Error('Bridge did not return tab identity; outcome uncertain.');
     this.tabs.set(result.target, { endpoint: origin, target: result.target, session: result.session });
     const tab = result.target;
+    this.awake.set(tab, Date.now());
     const opened = { endpoint: origin, exec: 'allowed',
       note: 'exec runs Python cells on this owned tab only (goto, state, click, type, js, network, console, errors, ...); it never reaches other tabs.',
       next: { tool: 'browser_harness', arguments: { action: 'state', tab } } };

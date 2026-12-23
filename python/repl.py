@@ -33,6 +33,7 @@ CONSOLE_TEXT_LIMIT = 4096
 CONSOLE_LEVELS = ("error", "warning", "info", "debug", "log")
 CAPTURE_TIMEOUT = 4.0
 CAPTURE_RETRY_TIMEOUT = 60.0
+SETTLE_MS, ACTION_SETTLE_MS = 3000, 800
 
 BLOCKED_MODULES = {"browser_harness", "websockets", "cdp_use", "socket", "subprocess", "ctypes", "importlib", "multiprocessing"}
 BLOCKED_OS = {"system", "popen", "startfile", "execv", "execve", "execl", "execle", "execlp", "execvp", "spawnv", "spawnl",
@@ -502,6 +503,7 @@ class Tab:
         self.lock = threading.RLock()
         self._ax_factory = ax_factory
         self._ax = None
+        self.awaited = None
         self.namespace = self._namespace()
         router.register(self)
 
@@ -605,6 +607,24 @@ class Tab:
     def _emit(self, text):
         self.buffer.append(str(text) + "\n")
 
+    def _await_action(self):
+        """The first read after an action waits for it: a short while for the page to be quiet, longer only while a request it
+        started has no answer. A page that never stops moving costs no more than the action itself allows."""
+        helpers = self._ax
+        if helpers is None or not helpers.acted or helpers.acted_at == self.awaited:
+            return
+        self.awaited = helpers.acted_at
+        for cap in (ACTION_SETTLE_MS, SETTLE_MS):
+            left = cap - (ax.now() - helpers.acted_at)
+            if left > 0 and (cap == ACTION_SETTLE_MS or self._requesting()):
+                helpers.settle(cap_ms=left, since=helpers.acted_at)
+
+    def _requesting(self):
+        """Whether a request is in flight; one older than 1.5 s is a long poll."""
+        self.router.pump()
+        with self.lock:
+            return any(time.monotonic() - t < 1.5 for t in self.inflight.values())
+
     def _acted(self):
         self.effect = True
         self.ax.acted = True
@@ -620,7 +640,7 @@ class Tab:
                 print(repr(value))
             return None
 
-        def goto(url, settle_ms=3000):
+        def goto(url, settle_ms=SETTLE_MS):
             page_url(url)
             started = ax.now()
             result = tab.cdp("Page.navigate", url=url)
@@ -676,6 +696,7 @@ class Tab:
             return ax.Printed("upload")
 
         def js(expression):
+            tab._await_action()
             result = tab.cdp("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True, userGesture=True)
             if result.get("exceptionDetails"):
                 details = result["exceptionDetails"]
@@ -706,11 +727,8 @@ class Tab:
         def wait_for_network_idle(timeout=10.0, idle_ms=500):
             deadline = time.monotonic() + timeout
             while True:
-                tab.router.pump()
-                with tab.lock:
-                    busy = any(time.monotonic() - t < 1.5 for t in tab.inflight.values())
-                    quiet = (time.monotonic() - tab.last_net) * 1000 >= idle_ms
-                if not busy and quiet:
+                busy = tab._requesting()
+                if not busy and (time.monotonic() - tab.last_net) * 1000 >= idle_ms:
                     return True
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"network still busy after {timeout}s")
