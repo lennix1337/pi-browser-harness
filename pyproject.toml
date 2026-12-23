@@ -3,3 +3,18 @@ name = "pi-browser-harness-runtime"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = ["browser-harness==0.1.13", "websockets==15.0.1"]
+
+[dependency-groups]
+dev = ["ruff==0.17.6"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+include = ["*.py", "*.pyi"]
+extend-exclude = ["python/ax.py"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.format]
+quote-style = "preserve"

@@ -4,6 +4,7 @@ compact accessibility state, dialog policy and per-session event routing.
 This is a mistake guard, not a sandbox: it stops a cell from driving another tab or the browser by accident. Tab
 ownership itself stays in the TypeScript controller, which only ever sends this worker the target/session it owns.
 """
+
 import ast
 import base64
 import builtins
@@ -22,7 +23,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ax  # noqa: E402  vendored from browser-use 1.0.0, never edited
+import ax  # vendored from browser-use 1.0.0, never edited
 
 OUTPUT_LIMIT = 1_000_000
 PAGE_TIMEOUT = 40.0
@@ -31,13 +32,44 @@ CAPTURE_TIMEOUT = 4.0
 CAPTURE_RETRY_TIMEOUT = 60.0
 SETTLE_MS, ACTION_SETTLE_MS = 3000, 800
 # A script that clicks, submits or navigates is an action too: a quarter of the real cells act this way.
-JS_ACTION = re.compile(r"\.click\(|\.(?:requestS|s)ubmit\(|dispatchEvent\(|\blocation(?:\.href)?\s*=(?!=)|\blocation\.(?:assign|replace|reload)\(|\bhistory\.(?:back|forward|go)\(")
+JS_ACTION = re.compile(
+    r"\.click\(|\.(?:requestS|s)ubmit\(|dispatchEvent\(|\blocation(?:\.href)?\s*=(?!=)|\blocation\.(?:assign|replace|reload)\(|\bhistory\.(?:back|forward|go)\("
+)
 
-BLOCKED_MODULES = {"browser_harness", "websockets", "cdp_use", "socket", "subprocess", "ctypes", "importlib", "multiprocessing"}
-BLOCKED_OS = {"system", "popen", "startfile", "execv", "execve", "execl", "execle", "execlp", "execvp", "spawnv", "spawnl",
-              "spawnve", "spawnvp", "fork", "forkpty", "kill", "killpg", "posix_spawn"}
+BLOCKED_MODULES = {
+    "browser_harness",
+    "websockets",
+    "cdp_use",
+    "socket",
+    "subprocess",
+    "ctypes",
+    "importlib",
+    "multiprocessing",
+}
+BLOCKED_OS = {
+    "system",
+    "popen",
+    "startfile",
+    "execv",
+    "execve",
+    "execl",
+    "execle",
+    "execlp",
+    "execvp",
+    "spawnv",
+    "spawnl",
+    "spawnve",
+    "spawnvp",
+    "fork",
+    "forkpty",
+    "kill",
+    "killpg",
+    "posix_spawn",
+}
 BLOCKED_NAMES = {"_send", "__import__"}
-READ_METHOD = re.compile(r"^[A-Za-z]+\.(get\w*|query\w*|describe\w*|resolve\w*|search\w*|captureScreenshot|enable|disable)$")
+READ_METHOD = re.compile(
+    r"^[A-Za-z]+\.(get\w*|query\w*|describe\w*|resolve\w*|search\w*|captureScreenshot|enable|disable)$"
+)
 
 
 class Refused(Exception):
@@ -62,10 +94,15 @@ def check_code(code):
                     raise Refused(f"refused: cell imports os.{blocked[0]}; cells cannot start processes")
         for name in names:
             if name.split(".")[0] in BLOCKED_MODULES:
-                raise Refused(f"refused: cell imports {name}; cells reach the browser only through the helpers and cdp()")
+                raise Refused(
+                    f"refused: cell imports {name}; cells reach the browser only through the helpers and cdp()"
+                )
         if isinstance(node, ast.Name) and node.id in BLOCKED_NAMES:
             raise Refused(f"refused: cell uses {node.id}; cells reach the browser only through the helpers and cdp()")
-        if isinstance(node, ast.Attribute) and (node.attr in BLOCKED_NAMES or (node.attr in BLOCKED_OS and isinstance(node.value, ast.Name) and node.value.id == "os")):
+        if isinstance(node, ast.Attribute) and (
+            node.attr in BLOCKED_NAMES
+            or (node.attr in BLOCKED_OS and isinstance(node.value, ast.Name) and node.value.id == "os")
+        ):
             raise Refused(f"refused: cell uses {node.attr}; cells reach the browser only through the helpers and cdp()")
 
 
@@ -99,7 +136,9 @@ def apply_network_event(entries, event):
             entry["postData"] = req["postData"][:4096]
     elif method == "Network.responseReceived":
         resp = params.get("response") or {}
-        entry.update(url=entry["url"] or resp.get("url", ""), status=resp.get("status"), mimeType=resp.get("mimeType", ""))
+        entry.update(
+            url=entry["url"] or resp.get("url", ""), status=resp.get("status"), mimeType=resp.get("mimeType", "")
+        )
     elif method == "Network.loadingFailed":
         entry["errorText"] = params.get("errorText", "loadingFailed")
     while len(entries) > NETWORK_LIMIT:
@@ -127,9 +166,22 @@ def page_url(value):
 
 
 MODIFIERS = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
-KEYS = {"Enter": (13, "\r"), "Tab": (9, None), "Escape": (27, None), "Backspace": (8, None), "Delete": (46, None),
-        "ArrowUp": (38, None), "ArrowDown": (40, None), "ArrowLeft": (37, None), "ArrowRight": (39, None),
-        "Home": (36, None), "End": (35, None), "PageUp": (33, None), "PageDown": (34, None), "Space": (32, " ")}
+KEYS = {
+    "Enter": (13, "\r"),
+    "Tab": (9, None),
+    "Escape": (27, None),
+    "Backspace": (8, None),
+    "Delete": (46, None),
+    "ArrowUp": (38, None),
+    "ArrowDown": (40, None),
+    "ArrowLeft": (37, None),
+    "ArrowRight": (39, None),
+    "Home": (36, None),
+    "End": (35, None),
+    "PageUp": (33, None),
+    "PageDown": (34, None),
+    "Space": (32, " "),
+}
 
 # Tiny W3C WebMCP shim installed at document start only when navigator.modelContext is absent; never overrides native.
 WEBMCP_SHIM_JS = r"""(() => {
@@ -255,6 +307,7 @@ class Router:
 
     def __init__(self, min_interval=0.025):
         from browser_harness import helpers
+
         self.helpers = helpers
         self.tabs = {}
         self.lock = threading.Lock()
@@ -287,6 +340,7 @@ class Router:
                     time.sleep(self.min_interval)
                 except Exception:  # daemon not up yet or restarting
                     time.sleep(0.5)
+
         self.thread = threading.Thread(target=loop, daemon=True, name="pi-event-router")
         self.thread.start()
 
@@ -348,7 +402,13 @@ class Tab:
             if method.startswith("Network."):
                 apply_network_event(self.network_entries, event)
                 rid = params.get("requestId")
-                if method == "Network.requestWillBeSent" and params.get("type") not in ("WebSocket", "EventSource", "Media", "Ping", "Manifest"):
+                if method == "Network.requestWillBeSent" and params.get("type") not in (
+                    "WebSocket",
+                    "EventSource",
+                    "Media",
+                    "Ping",
+                    "Manifest",
+                ):
                     self.inflight[rid] = time.monotonic()
                 elif method in ("Network.loadingFinished", "Network.loadingFailed"):
                     self.inflight.pop(rid, None)
@@ -362,12 +422,17 @@ class Tab:
     def _dialog(self, params):
         kind = params.get("type")
         accept = kind in ("alert", "beforeunload") or self.dialog_accept
-        self.dialog_reports.append(f"[dialog {kind}] {ax.quote(ax.clip(params.get('message', ''), 300))} ({'accepted' if accept else 'dismissed'})")
-        try:
-            self.helpers.cdp("Page.handleJavaScriptDialog", session_id=self.session, accept=accept,
-                             promptText=params.get("defaultPrompt", ""), _response_timeout=5)
-        except Exception:
-            pass
+        self.dialog_reports.append(
+            f"[dialog {kind}] {ax.quote(ax.clip(params.get('message', ''), 300))} ({'accepted' if accept else 'dismissed'})"
+        )
+        with contextlib.suppress(Exception):
+            self.helpers.cdp(
+                "Page.handleJavaScriptDialog",
+                session_id=self.session,
+                accept=accept,
+                promptText=params.get("defaultPrompt", ""),
+                _response_timeout=5,
+            )
 
     # --- the AX helpers, fed this tab's events only ---
 
@@ -493,11 +558,19 @@ class Tab:
             code, text = KEYS.get(base, (None, None))
             if code is None:
                 if not isinstance(base, str) or len(base) != 1:
-                    raise ValueError(f"press() takes {', '.join(KEYS)} or one character, alone or after modifiers, as in Control+a")
+                    raise ValueError(
+                        f"press() takes {', '.join(KEYS)} or one character, alone or after modifiers, as in Control+a"
+                    )
                 if "Shift" in held:
                     base = base.upper()
                 code, text = ord(base.upper()), base
-            fields = {"key": base if base != "Space" else " ", "code": base, "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code, "modifiers": modifiers}
+            fields = {
+                "key": base if base != "Space" else " ",
+                "code": base,
+                "windowsVirtualKeyCode": code,
+                "nativeVirtualKeyCode": code,
+                "modifiers": modifiers,
+            }
             tab.cdp("Input.dispatchKeyEvent", type="rawKeyDown", **fields)
             if text and not modifiers & ~MODIFIERS["Shift"]:
                 tab.cdp("Input.dispatchKeyEvent", type="char", text=text, unmodifiedText=text, **fields)
@@ -525,10 +598,15 @@ class Tab:
             tab._await_action()
             if JS_ACTION.search(expression):
                 tab.scripted_at = ax.now()
-            result = tab.cdp("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True, userGesture=True)
+            result = tab.cdp(
+                "Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True, userGesture=True
+            )
             if result.get("exceptionDetails"):
                 details = result["exceptionDetails"]
-                raise RuntimeError("JavaScript failed: " + ((details.get("exception") or {}).get("description") or details.get("text", "exception")))
+                raise RuntimeError(
+                    "JavaScript failed: "
+                    + ((details.get("exception") or {}).get("description") or details.get("text", "exception"))
+                )
             remote = result.get("result") or {}
             return remote.get("value", remote.get("unserializableValue", remote.get("description")))
 
@@ -539,7 +617,11 @@ class Tab:
             return tab._webmcp_call(name, args)
 
         def visible(text):
-            found = tab._read("Runtime.evaluate", expression=f"document.body && document.body.innerText.includes({json.dumps(text)})", returnByValue=True)
+            found = tab._read(
+                "Runtime.evaluate",
+                expression=f"document.body && document.body.innerText.includes({json.dumps(text)})",
+                returnByValue=True,
+            )
             return bool((found.get("result") or {}).get("value"))
 
         def wait_for(condition, timeout=10.0):
@@ -567,11 +649,14 @@ class Tab:
             tab.router.pump()
             with tab.lock:
                 entries = list(tab.network_entries.values())
-            return [item for item in entries
-                    if (not criteria.get("method") or item.get("method", "").upper() == criteria["method"].upper())
-                    and (not criteria.get("urlContains") or criteria["urlContains"] in item.get("url", ""))
-                    and (not criteria.get("resourceType") or item.get("resourceType") == criteria["resourceType"])
-                    and (criteria.get("status") is None or item.get("status") == criteria["status"])]
+            return [
+                item
+                for item in entries
+                if (not criteria.get("method") or item.get("method", "").upper() == criteria["method"].upper())
+                and (not criteria.get("urlContains") or criteria["urlContains"] in item.get("url", ""))
+                and (not criteria.get("resourceType") or item.get("resourceType") == criteria["resourceType"])
+                and (criteria.get("status") is None or item.get("status") == criteria["status"])
+            ]
 
         def dialog(accept=True):
             tab.dialog_accept = bool(accept)
@@ -579,9 +664,12 @@ class Tab:
 
         def intercept(rules):
             from interception import Interceptor, validate_rules
+
             validate_rules(rules)
             if tab.interceptor is not None:
-                raise ValueError("an interceptor is already registered; intercept_status() then intercept_stop() before replacing rules")
+                raise ValueError(
+                    "an interceptor is already registered; intercept_status() then intercept_stop() before replacing rules"
+                )
             if tab.ws_url is None:
                 raise RuntimeError("interception needs the browser WebSocket; reopen through the bridge")
             tab.effect = True
@@ -599,18 +687,43 @@ class Tab:
 
         def screenshot(full=False):
             shot = tab.screenshot(full=full, max_width=1280)
-            directory = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness")) / "shots"
+            directory = (
+                Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness")) / "shots"
+            )
             directory.mkdir(parents=True, exist_ok=True)
             path = directory / f"{tab.target[:12]}-{int(time.time() * 1000)}.jpg"
             path.write_bytes(base64.b64decode(shot["data"]))
             print(f"[screenshot] {path}")
             return ax.Printed(str(path))
 
-        return {"__name__": "__cell__", "__builtins__": __builtins__, "__bu_echo": echo, "json": json, "re": re, "time": time,
-                "math": math, "cdp": tab.cdp, "goto": goto, "state": state, "click": click, "type": type_, "press": press,
-                "scroll": scroll, "upload": upload, "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
-                "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network, "dialog": dialog,
-                "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop, "screenshot": screenshot}
+        return {
+            "__name__": "__cell__",
+            "__builtins__": __builtins__,
+            "__bu_echo": echo,
+            "json": json,
+            "re": re,
+            "time": time,
+            "math": math,
+            "cdp": tab.cdp,
+            "goto": goto,
+            "state": state,
+            "click": click,
+            "type": type_,
+            "press": press,
+            "scroll": scroll,
+            "upload": upload,
+            "js": js,
+            "webmcp_tools": webmcp_tools,
+            "webmcp_call": webmcp_call,
+            "wait_for": wait_for,
+            "wait_for_network_idle": wait_for_network_idle,
+            "network": network,
+            "dialog": dialog,
+            "intercept": intercept,
+            "intercept_status": intercept_status,
+            "intercept_stop": intercept_stop,
+            "screenshot": screenshot,
+        }
 
     def _read(self, method, **params):
         return self._raw(method, params)
@@ -626,7 +739,10 @@ class Tab:
             if quiet:
                 return []
             details = result["exceptionDetails"]
-            raise RuntimeError("webmcp_tools failed: " + ((details.get("exception") or {}).get("description") or details.get("text", "exception")))
+            raise RuntimeError(
+                "webmcp_tools failed: "
+                + ((details.get("exception") or {}).get("description") or details.get("text", "exception"))
+            )
         value = (result.get("result") or {}).get("value")
         return value if isinstance(value, list) else []
 
@@ -692,10 +808,10 @@ class Tab:
         return compile(ast.fix_missing_locations(tree), "<cell>", "exec")
 
     def _page_url(self):
-        try:
-            self.url = self.helpers.cdp("Target.getTargetInfo", targetId=self.target, _response_timeout=5)["targetInfo"].get("url", "")
-        except Exception:
-            pass
+        with contextlib.suppress(Exception):
+            self.url = self.helpers.cdp("Target.getTargetInfo", targetId=self.target, _response_timeout=5)[
+                "targetInfo"
+            ].get("url", "")
         return self.url or ""
 
     def _flush_dialogs(self):
@@ -714,7 +830,7 @@ class Tab:
             self._emit(report)
         output = "".join(self.buffer)
         if len(output) > OUTPUT_LIMIT:
-            output = output[:OUTPUT_LIMIT // 2] + "\n... output cut ...\n" + output[-OUTPUT_LIMIT // 2:]
+            output = output[: OUTPUT_LIMIT // 2] + "\n... output cut ...\n" + output[-OUTPUT_LIMIT // 2 :]
         result = {"status": status, "output": output, "url": self._page_url()}
         if error:
             result["error"] = error
@@ -766,13 +882,31 @@ class Tab:
         metrics = self._read("Page.getLayoutMetrics")
         viewport = metrics.get("cssVisualViewport") or {}
         content = metrics.get("cssContentSize") or {}
-        width = float(content.get("width") or viewport.get("clientWidth") or 1280) if full else float(viewport.get("clientWidth") or 1280)
-        height = float(content.get("height") or viewport.get("clientHeight") or 800) if full else float(viewport.get("clientHeight") or 800)
+        width = (
+            float(content.get("width") or viewport.get("clientWidth") or 1280)
+            if full
+            else float(viewport.get("clientWidth") or 1280)
+        )
+        height = (
+            float(content.get("height") or viewport.get("clientHeight") or 800)
+            if full
+            else float(viewport.get("clientHeight") or 800)
+        )
         scale = min(1.0, max_width / max(width, height))
-        params = {"format": "jpeg", "quality": 80, "captureBeyondViewport": bool(full),
-                  "clip": {"x": 0, "y": 0, "width": width, "height": height, "scale": scale}}
+        params = {
+            "format": "jpeg",
+            "quality": 80,
+            "captureBeyondViewport": bool(full),
+            "clip": {"x": 0, "y": 0, "width": width, "height": height, "scale": scale},
+        }
         shot = self._capture(params)
-        return {"data": shot["data"], "format": "jpeg", "width": round(width * scale), "height": round(height * scale), "url": self._page_url()}
+        return {
+            "data": shot["data"],
+            "format": "jpeg",
+            "width": round(width * scale),
+            "height": round(height * scale),
+            "url": self._page_url(),
+        }
 
     def _capture(self, params):
         """Chrome renders no frame for a tab that is not the front tab of its window, so a capture can wait for ever (seen on

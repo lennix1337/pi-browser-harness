@@ -1,5 +1,6 @@
 """The REPL cell runtime: persistent namespace per tab, a guarded cdp(), refusal before running, error vs uncertain,
 dialog policy and event routing. No browser: browser_harness.helpers is replaced by a recording double."""
+
 import gc
 import importlib.util
 import sys
@@ -53,6 +54,7 @@ class Harness:
         self.calls, self.events, self.fail, self.stalls, self.timeouts = [], [], {}, {}, {}
         self.answers = {"Target.getTargetInfo": {"targetInfo": {"url": "http://127.0.0.1:8080/page"}}}
         from browser_harness import helpers
+
         self.helpers = helpers
         for p in (patch.object(helpers, "cdp", self.cdp), patch.object(helpers, "_send", self.send)):
             p.start()
@@ -87,14 +89,31 @@ def make_tab(test, **kwargs):
 
 class Guard(unittest.TestCase):
     def test_refuses_what_would_leave_the_owned_tab_before_running_anything(self):
-        for code in ["import browser_harness", "from browser_harness import helpers", "import websockets", "import cdp_use.client",
-                     "import socket", "import subprocess", "from subprocess import run", "import ctypes", "from os import system",
-                     "_send({'meta': 'x'})", "import os\nos.system('calc')", "__import__('socket')", "import importlib"]:
+        for code in [
+            "import browser_harness",
+            "from browser_harness import helpers",
+            "import websockets",
+            "import cdp_use.client",
+            "import socket",
+            "import subprocess",
+            "from subprocess import run",
+            "import ctypes",
+            "from os import system",
+            "_send({'meta': 'x'})",
+            "import os\nos.system('calc')",
+            "__import__('socket')",
+            "import importlib",
+        ]:
             with self.subTest(code=code), self.assertRaises(repl.Refused):
                 repl.check_code(code)
 
     def test_ordinary_cells_pass(self):
-        for code in ["import json, re, time", "x = 1\nx + 1", "from urllib.parse import quote", "import os\nos.environ.get('A')"]:
+        for code in [
+            "import json, re, time",
+            "x = 1\nx + 1",
+            "from urllib.parse import quote",
+            "import os\nos.environ.get('A')",
+        ]:
             repl.check_code(code)
 
     def test_a_refused_cell_is_an_error_with_no_effect_and_nothing_sent(self):
@@ -110,13 +129,20 @@ class GuardedCdp(unittest.TestCase):
         harness, _, tab = make_tab(self)
         result = tab.run("cdp('Runtime.evaluate', session_id='someone-elses', expression='1')")
         self.assertEqual(result["status"], "ok")
-        call = [c for c in harness.calls if c[0] == "Runtime.evaluate"][0]
+        call = next(c for c in harness.calls if c[0] == "Runtime.evaluate")
         self.assertEqual(call[1], "owned-session")
         self.assertNotIn("session_id", call[2])
 
     def test_target_and_browser_domains_are_refused_except_the_own_target_info(self):
         harness, _, tab = make_tab(self)
-        for method in ["Target.createTarget", "Target.closeTarget", "Target.attachToTarget", "Target.getTargets", "Browser.close", "Browser.getVersion"]:
+        for method in [
+            "Target.createTarget",
+            "Target.closeTarget",
+            "Target.attachToTarget",
+            "Target.getTargets",
+            "Browser.close",
+            "Browser.getVersion",
+        ]:
             with self.subTest(method=method):
                 result = tab.run(f"cdp({method!r})")
                 self.assertEqual(result["status"], "error")
@@ -124,7 +150,7 @@ class GuardedCdp(unittest.TestCase):
         self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
         ok = tab.run("cdp('Target.getTargetInfo', targetId='another-tab')")
         self.assertEqual(ok["status"], "ok")
-        info = [c for c in harness.calls if c[0] == "Target.getTargetInfo"][0]
+        info = next(c for c in harness.calls if c[0] == "Target.getTargetInfo")
         self.assertEqual(info[2], {"targetId": "owned-target"}, "the target is forced to the owned one")
 
     def test_the_tab_url_is_reported_after_every_cell(self):
@@ -163,7 +189,10 @@ class Cells(unittest.TestCase):
         harness, _, tab = make_tab(self)
         harness.answers["Page.getLayoutMetrics"] = {}
         self.assertEqual(tab.run("cdp('Page.getLayoutMetrics')\n1/0")["status"], "error")
-        self.assertEqual(tab.run("cdp('Input.dispatchMouseEvent', type='mousePressed', x=1, y=1)\n1/0")["status"], "outcome_uncertain")
+        self.assertEqual(
+            tab.run("cdp('Input.dispatchMouseEvent', type='mousePressed', x=1, y=1)\n1/0")["status"],
+            "outcome_uncertain",
+        )
 
     def test_a_cell_that_acted_ends_with_the_state_and_one_that_only_read_does_not(self):
         _, _, tab = make_tab(self)
@@ -202,14 +231,23 @@ class Cells(unittest.TestCase):
 
 class Dialogs(unittest.TestCase):
     def dialog(self, kind, message="sure?"):
-        return {"method": "Page.javascriptDialogOpening", "session_id": "owned-session", "params": {"type": kind, "message": message, "defaultPrompt": "d"}}
+        return {
+            "method": "Page.javascriptDialogOpening",
+            "session_id": "owned-session",
+            "params": {"type": kind, "message": message, "defaultPrompt": "d"},
+        }
 
     def handled(self, harness):
         return [c for c in harness.calls if c[0] == "Page.handleJavaScriptDialog"]
 
     def test_alert_and_beforeunload_are_accepted_confirm_and_prompt_are_dismissed_and_reported(self):
         harness, router, tab = make_tab(self)
-        harness.events = [self.dialog("alert", "hi"), self.dialog("beforeunload"), self.dialog("confirm"), self.dialog("prompt")]
+        harness.events = [
+            self.dialog("alert", "hi"),
+            self.dialog("beforeunload"),
+            self.dialog("confirm"),
+            self.dialog("prompt"),
+        ]
         router.pump()
         self.assertEqual([c[2]["accept"] for c in self.handled(harness)], [True, True, False, False])
         self.assertTrue(all(c[1] == "owned-session" for c in self.handled(harness)))
@@ -227,7 +265,7 @@ class Dialogs(unittest.TestCase):
         self.assertIn("(accepted)", tab.run("1")["output"])
 
     def test_a_dialog_of_another_session_is_not_handled_by_this_tab(self):
-        harness, router, tab = make_tab(self)
+        harness, router, _tab = make_tab(self)
         event = self.dialog("confirm")
         event["session_id"] = "not-ours"
         harness.events = [event]
@@ -237,15 +275,32 @@ class Dialogs(unittest.TestCase):
 
 class Network(unittest.TestCase):
     def request(self, session, rid, url, method="GET", kind="Fetch"):
-        return {"method": "Network.requestWillBeSent", "session_id": session, "params": {"requestId": rid, "type": kind, "request": {"method": method, "url": url}}}
+        return {
+            "method": "Network.requestWillBeSent",
+            "session_id": session,
+            "params": {"requestId": rid, "type": kind, "request": {"method": method, "url": url}},
+        }
 
     def test_events_are_routed_by_session_and_filtered_by_the_network_helper(self):
         harness, router, tab = make_tab(self)
-        harness.events = [self.request("owned-session", "r1", "http://x/save", "POST"), self.request("owned-session", "r2", "http://x/list"),
-                          self.request("sentinel-session", "r3", "http://x/sentinel"),
-                          {"method": "Network.responseReceived", "session_id": "owned-session", "params": {"requestId": "r1", "type": "Fetch", "response": {"url": "http://x/save", "status": 200, "mimeType": "application/json"}}}]
+        harness.events = [
+            self.request("owned-session", "r1", "http://x/save", "POST"),
+            self.request("owned-session", "r2", "http://x/list"),
+            self.request("sentinel-session", "r3", "http://x/sentinel"),
+            {
+                "method": "Network.responseReceived",
+                "session_id": "owned-session",
+                "params": {
+                    "requestId": "r1",
+                    "type": "Fetch",
+                    "response": {"url": "http://x/save", "status": 200, "mimeType": "application/json"},
+                },
+            },
+        ]
         router.pump()
-        got = tab.run("[(r['method'], r['url'], r.get('status')) for r in network(method='post', urlContains='/save', status=200)]")["output"]
+        got = tab.run(
+            "[(r['method'], r['url'], r.get('status')) for r in network(method='post', urlContains='/save', status=200)]"
+        )["output"]
         self.assertIn("('POST', 'http://x/save', 200)", got)
         self.assertNotIn("sentinel", tab.run("[r['url'] for r in network()]")["output"])
 
@@ -257,17 +312,20 @@ class Network(unittest.TestCase):
 
 class Output(unittest.TestCase):
     def test_close_drops_the_namespace_and_stops_serving_events(self):
-        harness, router, tab = make_tab(self)
+        _harness, router, tab = make_tab(self)
         tab.close()
         self.assertNotIn("owned-session", router.tabs)
 
     def test_state_and_screenshot_entry_points_do_not_run_cell_code(self):
         harness, _, tab = make_tab(self)
-        harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"clientWidth": 2560, "clientHeight": 1000}, "cssContentSize": {"width": 2560, "height": 4000}}
+        harness.answers["Page.getLayoutMetrics"] = {
+            "cssVisualViewport": {"clientWidth": 2560, "clientHeight": 1000},
+            "cssContentSize": {"width": 2560, "height": 4000},
+        }
         harness.answers["Page.captureScreenshot"] = {"data": "AAAA"}
         shot = tab.screenshot(full=False, max_width=1280)
         self.assertEqual(shot["data"], "AAAA")
-        capture = [c for c in harness.calls if c[0] == "Page.captureScreenshot"][0]
+        capture = next(c for c in harness.calls if c[0] == "Page.captureScreenshot")
         self.assertEqual(capture[2]["format"], "jpeg")
         self.assertAlmostEqual(capture[2]["clip"]["scale"], 0.5)
         full = tab.screenshot(full=True, max_width=1280)
@@ -279,7 +337,10 @@ class Output(unittest.TestCase):
 
     def test_a_capture_that_stalls_on_a_hidden_tab_is_retried_once_after_bringing_the_tab_forward(self):
         harness, _, tab = make_tab(self)
-        harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"clientWidth": 800, "clientHeight": 600}, "cssContentSize": {"width": 800, "height": 600}}
+        harness.answers["Page.getLayoutMetrics"] = {
+            "cssVisualViewport": {"clientWidth": 800, "clientHeight": 600},
+            "cssContentSize": {"width": 800, "height": 600},
+        }
         harness.answers["Page.captureScreenshot"] = {"data": "AAAA"}
         harness.stalls["Page.captureScreenshot"] = 1
         shot = tab.screenshot(full=False, max_width=1280)
@@ -287,19 +348,27 @@ class Output(unittest.TestCase):
         methods = [m for m in harness.methods() if m in ("Page.captureScreenshot", "Page.bringToFront")]
         self.assertEqual(methods, ["Page.captureScreenshot", "Page.bringToFront", "Page.captureScreenshot"])
         first, second = harness.timeouts["Page.captureScreenshot"]
-        self.assertLess(first, 20, "the first attempt fails fast instead of waiting a minute for a frame that never comes")
+        self.assertLess(
+            first, 20, "the first attempt fails fast instead of waiting a minute for a frame that never comes"
+        )
         self.assertGreater(second, first)
 
     def test_a_capture_that_answers_never_moves_the_tab_to_the_front(self):
         harness, _, tab = make_tab(self)
-        harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"clientWidth": 800, "clientHeight": 600}, "cssContentSize": {"width": 800, "height": 600}}
+        harness.answers["Page.getLayoutMetrics"] = {
+            "cssVisualViewport": {"clientWidth": 800, "clientHeight": 600},
+            "cssContentSize": {"width": 800, "height": 600},
+        }
         harness.answers["Page.captureScreenshot"] = {"data": "AAAA"}
         tab.screenshot(full=False, max_width=1280)
         self.assertNotIn("Page.bringToFront", harness.methods())
 
     def test_a_capture_that_stalls_again_after_the_retry_is_reported_not_retried_forever(self):
         harness, _, tab = make_tab(self)
-        harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"clientWidth": 800, "clientHeight": 600}, "cssContentSize": {"width": 800, "height": 600}}
+        harness.answers["Page.getLayoutMetrics"] = {
+            "cssVisualViewport": {"clientWidth": 800, "clientHeight": 600},
+            "cssContentSize": {"width": 800, "height": 600},
+        }
         harness.stalls["Page.captureScreenshot"] = 5
         with self.assertRaises(TimeoutError):
             tab.screenshot(full=False, max_width=1280)
@@ -328,13 +397,17 @@ class WebMCP(unittest.TestCase):
         self.assertEqual(ok["status"], "ok")
         self.assertEqual(ok["output"].strip(), "{'count': 2}")
 
-        harness.answers["Runtime.evaluate"] = {"result": {"value": {"ok": False, "kind": "unknown", "available": ["add_mugs"]}}}
+        harness.answers["Runtime.evaluate"] = {
+            "result": {"value": {"ok": False, "kind": "unknown", "available": ["add_mugs"]}}
+        }
         missing = tab.run("webmcp_call('missing', {})")
         self.assertEqual(missing["status"], "error", "unknown tool never executed, so no uncertain effect")
         self.assertIn("missing", missing["error"])
         self.assertIn("add_mugs", missing["error"])
 
-        harness.answers["Runtime.evaluate"] = {"result": {"value": {"ok": False, "kind": "tool_error", "error": "out of stock"}}}
+        harness.answers["Runtime.evaluate"] = {
+            "result": {"value": {"ok": False, "kind": "tool_error", "error": "out of stock"}}
+        }
         boom = tab.run("webmcp_call('add_mugs', {'count': 99})")
         self.assertEqual(boom["status"], "outcome_uncertain")
         self.assertIn("out of stock", boom["error"])
@@ -353,8 +426,12 @@ class WebMCP(unittest.TestCase):
         self.assertNotIn("webmcp:", plain["output"])
 
         harness.answers["Runtime.evaluate"] = {
-            "result": {"value": [{"name": "add_to_cart", "description": "", "inputSchema": {}},
-                                 {"name": "remove_item", "description": "", "inputSchema": {}}]}
+            "result": {
+                "value": [
+                    {"name": "add_to_cart", "description": "", "inputSchema": {}},
+                    {"name": "remove_item", "description": "", "inputSchema": {}},
+                ]
+            }
         }
         with_tools = tab.state()
         self.assertEqual(with_tools["status"], "ok")

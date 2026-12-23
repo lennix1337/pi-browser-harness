@@ -4,4 +4,6 @@ set -eu
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
-exec node scripts/lint-comments.mjs
+node scripts/lint-comments.mjs
+uv run --frozen --offline ruff check
+uv run --frozen --offline ruff format --check

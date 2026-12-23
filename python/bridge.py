@@ -4,14 +4,15 @@ Every request runs the same checks first: loopback endpoint, no redirects, adver
 self-healing of the upstream daemon under the startup lock. The cell runtime itself is in repl.py. No CLI exec or
 active-tab helpers.
 """
+
 import contextlib
 import hashlib
 import json
 import os
 import re
-from pathlib import Path
 import signal
 import sys
+from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
@@ -26,8 +27,15 @@ class NoRedirect(HTTPRedirectHandler):
 
 def local_endpoint(value):
     u = urlparse(value)
-    if (u.scheme != "http" or u.hostname not in {"127.0.0.1", "localhost", "::1"}
-            or u.username or u.password or u.path not in {"", "/"} or u.query or u.fragment):
+    if (
+        u.scheme != "http"
+        or u.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or u.username
+        or u.password
+        or u.path not in {"", "/"}
+        or u.query
+        or u.fragment
+    ):
         raise ValueError("Use an explicit loopback HTTP CDP endpoint, e.g. http://127.0.0.1:9333")
     return value.rstrip("/")
 
@@ -42,9 +50,11 @@ def startup_lock(path):
         handle.seek(0)
         if sys.platform == "win32":
             import msvcrt
+
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
+
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             yield
@@ -74,10 +84,25 @@ def configure(value):
     endpoint = local_endpoint(value)
     runtime = runtime_for(endpoint)
     runtime.mkdir(parents=True, exist_ok=True)
-    os.environ.update(BH_HOME=str(runtime), BH_RECORD="0", BH_TELEMETRY="0", BH_TAB_MARKER="0",
-                      BH_DOMAIN_SKILLS="0", BU_CDP_URL=endpoint, BU_NAME=daemon_name(), NO_PROXY="localhost,127.0.0.1,::1")
-    for key in ("BU_CDP_WS", "BU_BROWSER_ID", "BROWSER_USE_API_KEY", "BH_AGENT_WORKSPACE",
-                "BH_RUNTIME_DIR", "BH_TMP_DIR", "BROWSER_HARNESS_HOME"):
+    os.environ.update(
+        BH_HOME=str(runtime),
+        BH_RECORD="0",
+        BH_TELEMETRY="0",
+        BH_TAB_MARKER="0",
+        BH_DOMAIN_SKILLS="0",
+        BU_CDP_URL=endpoint,
+        BU_NAME=daemon_name(),
+        NO_PROXY="localhost,127.0.0.1,::1",
+    )
+    for key in (
+        "BU_CDP_WS",
+        "BU_BROWSER_ID",
+        "BROWSER_USE_API_KEY",
+        "BH_AGENT_WORKSPACE",
+        "BH_RUNTIME_DIR",
+        "BH_TMP_DIR",
+        "BROWSER_HARNESS_HOME",
+    ):
         os.environ.pop(key, None)
     return endpoint
 
@@ -113,6 +138,7 @@ def prepare(endpoint):
             raise
         verify_endpoint(endpoint)
     from browser_harness.admin import ensure_daemon
+
     with startup_lock(runtime_for(endpoint) / "startup.lock"):
         try:
             ensure_daemon(wait=10)
@@ -120,7 +146,17 @@ def prepare(endpoint):
             ensure_daemon(wait=10)
 
 
-REMOVED = {"navigate", "inspect", "click", "type", "evaluate", "network", "intercept_start", "intercept_status", "intercept_stop"}
+REMOVED = {
+    "navigate",
+    "inspect",
+    "click",
+    "type",
+    "evaluate",
+    "network",
+    "intercept_start",
+    "intercept_status",
+    "intercept_stop",
+}
 DOMAINS = ("Page", "Network", "DOM", "Runtime")
 
 
@@ -130,12 +166,15 @@ def rest(tab):
     Focus emulation goes first: while it is on, Chromium shows the tab again and drops the freeze.
     """
     from browser_harness.helpers import cdp
+
     cdp("Emulation.setFocusEmulationEnabled", session_id=tab.session, enabled=False)
     # The front tab of a window stays visible. On a desktop a person may be reading it. A Linux host is a server: its
     # virtual display has no reader, and a front tab there draws at full rate for days.
     if sys.platform != "linux":
         # Below the host's 3 s shutdown grace: a hung page must not get this worker killed before it ends its daemon.
-        seen = cdp("Runtime.evaluate", session_id=tab.session, expression="document.visibilityState", _response_timeout=1)
+        seen = cdp(
+            "Runtime.evaluate", session_id=tab.session, expression="document.visibilityState", _response_timeout=1
+        )
         if seen["result"].get("value") != "hidden":
             return
     cdp("Page.setWebLifecycleState", session_id=tab.session, state="frozen")
@@ -143,6 +182,7 @@ def rest(tab):
 
 def wake(tab):
     from browser_harness.helpers import cdp
+
     cdp("Page.setWebLifecycleState", session_id=tab.session, state="active")
     cdp("Emulation.setFocusEmulationEnabled", session_id=tab.session, enabled=True)
 
@@ -158,6 +198,7 @@ class Worker:
     def _router(self):
         if self.router is None:
             from repl import Router
+
             self.router = Router()
             if self.start_router:
                 self.router.start()
@@ -165,6 +206,7 @@ class Worker:
 
     def tab(self, request, fresh=False):
         from repl import Tab
+
         router = self._router()
         target, session = request["target"], request["session"]
         tab = router.tabs.get(session)
@@ -179,16 +221,20 @@ class Worker:
     def require_live(self, target, session):
         """A session lives and dies with the daemon connection that attached it; one that ended with its bridge never comes back."""
         from browser_harness.helpers import cdp
+
         try:
             cdp("Runtime.evaluate", session_id=session, expression="1", _response_timeout=5)
         except Exception as error:
             if "Session with given id not found" in str(error):
-                raise RuntimeError("the tab's CDP session ended with its bridge worker; close this tab and open a new one") from None
+                raise RuntimeError(
+                    "the tab's CDP session ended with its bridge worker; close this tab and open a new one"
+                ) from None
             raise
 
     def open(self):
         from browser_harness.helpers import cdp
         from repl import WEBMCP_SHIM_JS
+
         target = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]
         try:
             session = cdp("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
@@ -231,6 +277,7 @@ class Worker:
     def close_tab(self, request):
         """Closing needs the target, not a live session, so a tab whose session ended can still be closed."""
         from browser_harness.helpers import cdp
+
         tab = self.router.tabs.get(request["session"]) if self.router is not None else None
         if tab is not None:
             if tab.target != request["target"]:
@@ -244,19 +291,15 @@ class Worker:
                 # After this session no one can act on its tabs: they stay open for a person, at rest.
                 with contextlib.suppress(Exception):
                     rest(tab)
-                try:
+                with contextlib.suppress(Exception):
                     tab.close()
-                except Exception:
-                    pass
 
     def release_daemon(self):
         """The session's own daemon ends with its worker; a daemon nobody reads only holds a browser connection open."""
         if self.router is None:
             return
-        try:
+        with contextlib.suppress(Exception):
             self.router.helpers._send({"meta": "shutdown"})
-        except Exception:
-            pass
 
 
 PROGRESS_LIMIT = 200_000
@@ -275,6 +318,7 @@ def progress_to(write, request_id):
             write({"id": request_id, "progress": text})
         except Exception:
             sent[0] = PROGRESS_LIMIT
+
     return emit
 
 
@@ -312,11 +356,25 @@ def serve(read, write, start_router=False):
                 if request.get("endpoint") != endpoint:
                     raise ValueError("request endpoint does not match this worker")
                 if request.get("action") in REMOVED:
-                    raise ValueError(f"removed action {request['action']}; use exec (click(id), type(id, text), js(expr), goto(url), network(...)) or state")
+                    raise ValueError(
+                        f"removed action {request['action']}; use exec (click(id), type(id, text), js(expr), goto(url), network(...)) or state"
+                    )
                 prepare(endpoint)
-                write({"id": request.get("id"), "ok": True, "result": worker.dispatch(request, progress_to(write, request.get("id")))})
+                write(
+                    {
+                        "id": request.get("id"),
+                        "ok": True,
+                        "result": worker.dispatch(request, progress_to(write, request.get("id"))),
+                    }
+                )
             except Exception as error:
-                write({"id": request.get("id") if isinstance(request, dict) else None, "ok": False, "error": str(error)[:500]})
+                write(
+                    {
+                        "id": request.get("id") if isinstance(request, dict) else None,
+                        "ok": False,
+                        "error": str(error)[:500],
+                    }
+                )
     finally:
         worker.close_all()
         worker.release_daemon()
@@ -336,4 +394,5 @@ if __name__ == "__main__":
     def write(message):
         protocol.write((json.dumps(message, ensure_ascii=True) + "\n").encode("ascii"))
         protocol.flush()
+
     sys.exit(serve(sys.stdin.buffer.readline, write, start_router=True))

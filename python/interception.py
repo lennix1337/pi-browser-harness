@@ -1,18 +1,24 @@
 """Bounded request editing on a dedicated, tab-scoped CDP session. No request values in journals."""
+
 import base64
-from collections import deque
-from concurrent.futures import Future
-from fnmatch import fnmatchcase
 import json
 import re
 import threading
+from collections import deque
+from concurrent.futures import Future
+from fnmatch import fnmatchcase
 from urllib.parse import urlsplit, urlunsplit
 
 TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 
 
 def text(value, maximum=2048, empty=False):
-    return isinstance(value, str) and (empty or bool(value)) and len(value) <= maximum and not any(c in value for c in '\r\n\0')
+    return (
+        isinstance(value, str)
+        and (empty or bool(value))
+        and len(value) <= maximum
+        and not any(c in value for c in '\r\n\0')
+    )
 
 
 def http_url(value):
@@ -20,7 +26,13 @@ def http_url(value):
         return False
     try:
         u = urlsplit(value)
-        return u.scheme in {'http', 'https'} and bool(u.hostname) and not u.username and not u.password and (u.port is None or u.port > 0)
+        return (
+            u.scheme in {'http', 'https'}
+            and bool(u.hostname)
+            and not u.username
+            and not u.password
+            and (u.port is None or u.port > 0)
+        )
     except ValueError:
         return False
 
@@ -28,7 +40,12 @@ def http_url(value):
 def validate_rules(rules):
     def fail():
         raise ValueError('Invalid interception rules; use bounded HTTP(S) matches and request edits')
-    if not isinstance(rules, list) or not 1 <= len(rules) <= 16 or len(json.dumps(rules, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > 262144:
+
+    if (
+        not isinstance(rules, list)
+        or not 1 <= len(rules) <= 16
+        or len(json.dumps(rules, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > 262144
+    ):
         fail()
     for rule in rules:
         if not isinstance(rule, dict) or set(rule) - {'match', 'edit', 'maxMatches'}:
@@ -59,9 +76,13 @@ def validate_rules(rules):
             seen = set()
             for name, value in h.items():
                 lower = name.lower()
-                if (not TOKEN.fullmatch(name) or len(name) > 128 or lower in seen
-                        or lower in {'host', 'content-length', 'connection', 'transfer-encoding'}
-                        or (value is not None and not text(value, 8192, empty=True))):
+                if (
+                    not TOKEN.fullmatch(name)
+                    or len(name) > 128
+                    or lower in seen
+                    or lower in {'host', 'content-length', 'connection', 'transfer-encoding'}
+                    or (value is not None and not text(value, 8192, empty=True))
+                ):
                     fail()
                 seen.add(lower)
 
@@ -88,14 +109,22 @@ class RuleSet:
         patch = {'requestId': event['requestId']}
         for index, rule in enumerate(self.rules):
             m, e = rule['match'], rule['edit']
-            if (self.counts[index] >= rule.get('maxMatches', 1)
-                    or not fnmatchcase(req['url'], m['urlPattern'])
-                    or ('urlContains' in m and m['urlContains'] not in req['url'])
-                    or ('method' in m and m['method'].upper() != req['method'].upper())
-                    or ('resourceType' in m and m['resourceType'] != event.get('resourceType'))):
+            if (
+                self.counts[index] >= rule.get('maxMatches', 1)
+                or not fnmatchcase(req['url'], m['urlPattern'])
+                or ('urlContains' in m and m['urlContains'] not in req['url'])
+                or ('method' in m and m['method'].upper() != req['method'].upper())
+                or ('resourceType' in m and m['resourceType'] != event.get('resourceType'))
+            ):
                 continue
             self.counts[index] += 1
-            record = {'rule': index, 'method': req['method'], 'url': safe_url(req['url']), 'fields': sorted(e), 'outcome': 'pending'}
+            record = {
+                'rule': index,
+                'method': req['method'],
+                'url': safe_url(req['url']),
+                'fields': sorted(e),
+                'outcome': 'pending',
+            }
             if 'url' in e and origin(e['url']) != origin(req['url']):
                 record['outcome'] = 'skipped_cross_origin'
                 return patch, record
@@ -121,6 +150,7 @@ class RuleSet:
 class Interceptor:
     def __init__(self, ws_url, target, rules):
         from websockets.sync.client import connect
+
         self.rules = RuleSet(rules)
         self.lock = threading.RLock()
         self.pending = {}
@@ -134,7 +164,9 @@ class Interceptor:
         self.thread = threading.Thread(target=self.receive, daemon=True)
         self.thread.start()
         try:
-            self.session = self.send('Target.attachToTarget', {'targetId': target, 'flatten': True}).result(timeout=5)['sessionId']
+            self.session = self.send('Target.attachToTarget', {'targetId': target, 'flatten': True}).result(timeout=5)[
+                'sessionId'
+            ]
             self.send('Fetch.enable', {'patterns': [{'urlPattern': '*', 'requestStage': 'Request'}]}).result(timeout=5)
         except Exception:
             self.close()
@@ -166,13 +198,17 @@ class Interceptor:
                         future = self.pending.pop(message['id'], None)
                     if future is not None:
                         if 'error' in message:
-                            future.set_exception(RuntimeError('CDP refused request; inspect server state before retrying'))
+                            future.set_exception(
+                                RuntimeError('CDP refused request; inspect server state before retrying')
+                            )
                         else:
                             future.set_result(message.get('result', {}))
                 elif message.get('method') == 'Fetch.requestPaused' and message.get('sessionId') == self.session:
                     self.paused(message['params'])
-                elif ((message.get('method') == 'Target.detachedFromTarget' and message.get('params', {}).get('sessionId') == self.session)
-                      or (message.get('method') == 'Inspector.detached' and message.get('sessionId') == self.session)):
+                elif (
+                    message.get('method') == 'Target.detachedFromTarget'
+                    and message.get('params', {}).get('sessionId') == self.session
+                ) or (message.get('method') == 'Inspector.detached' and message.get('sessionId') == self.session):
                     self.error = 'Owned target detached; interception released'
                     break
         except Exception:
@@ -194,6 +230,7 @@ class Interceptor:
             with self.lock:
                 self.journal.append(record)
         future = self.send('Fetch.continueRequest', patch)
+
         def acknowledged(done):
             try:
                 done.result()
@@ -205,13 +242,20 @@ class Interceptor:
                 if record:
                     record['outcome'] = 'uncertain'
                 self.ws.close()
+
         future.add_done_callback(acknowledged)
 
     def status(self):
         with self.lock:
-            return {'active': self.thread.is_alive() and self.error is None, 'matches': list(self.rules.counts),
-                    'events': [dict(item) for item in self.journal], 'error': self.error, 'observed': self.observed, 'lastResourceType': self.last_type,
-                    'verification': 'CDP continuation only; verify the server response and resulting state separately.'}
+            return {
+                'active': self.thread.is_alive() and self.error is None,
+                'matches': list(self.rules.counts),
+                'events': [dict(item) for item in self.journal],
+                'error': self.error,
+                'observed': self.observed,
+                'lastResourceType': self.last_type,
+                'verification': 'CDP continuation only; verify the server response and resulting state separately.',
+            }
 
     def close(self):
         try:

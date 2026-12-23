@@ -1,13 +1,12 @@
 import importlib.util
-from pathlib import Path
-import tempfile
-import unittest
 import io
 import json
 import os
-import socket
 import sys
+import tempfile
 import types
+import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
@@ -26,7 +25,14 @@ def version_response():
 
 class Boundaries(unittest.TestCase):
     def test_local_endpoint(self):
-        for url in ["https://127.0.0.1:9222", "http://example.com", "http://user:password@127.0.0.1:9222", "http://127.0.0.1:9222/path", "http://127.0.0.1:9222/?q=1", "http://127.0.0.1:9222/#x"]:
+        for url in [
+            "https://127.0.0.1:9222",
+            "http://example.com",
+            "http://user:password@127.0.0.1:9222",
+            "http://127.0.0.1:9222/path",
+            "http://127.0.0.1:9222/?q=1",
+            "http://127.0.0.1:9222/#x",
+        ]:
             with self.subTest(url=url), self.assertRaises(ValueError):
                 bridge.local_endpoint(url)
         self.assertEqual(bridge.local_endpoint("http://127.0.0.1:9222/"), "http://127.0.0.1:9222")
@@ -34,9 +40,8 @@ class Boundaries(unittest.TestCase):
     def test_os_lock_releases_even_on_error(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "lock"
-            with self.assertRaises(RuntimeError):
-                with bridge.startup_lock(path):
-                    raise RuntimeError("interrupted")
+            with self.assertRaises(RuntimeError), bridge.startup_lock(path):
+                raise RuntimeError("interrupted")
             with bridge.startup_lock(path):
                 pass
 
@@ -45,7 +50,9 @@ class Boundaries(unittest.TestCase):
             bridge.NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://example.com/")
 
     def test_the_one_shot_path_is_gone(self):
-        self.assertFalse(hasattr(bridge, "main"), "one request per process was removed; the persistent worker is the only path")
+        self.assertFalse(
+            hasattr(bridge, "main"), "one request per process was removed; the persistent worker is the only path"
+        )
         self.assertFalse(hasattr(bridge, "act"))
 
     def test_shutdown_action_is_rejected_as_unknown(self):
@@ -74,20 +81,34 @@ class Serve(unittest.TestCase):
 
         def read():
             return inbox.pop(0) if inbox else b""
-        with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}), patch.object(bridge, "build_opener") as opener, \
-                patch("browser_harness.admin.ensure_daemon") as ensure, patch("browser_harness.helpers.cdp", cdp), \
-                patch("browser_harness.helpers._send", send):
+
+        with (
+            patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}),
+            patch.object(bridge, "build_opener") as opener,
+            patch("browser_harness.admin.ensure_daemon") as ensure,
+            patch("browser_harness.helpers.cdp", cdp),
+            patch("browser_harness.helpers._send", send),
+        ):
             opener.return_value.open.side_effect = urlopen or (lambda *args, **kwargs: version_response())
             code = bridge.serve(read, outbox.append)
         self.progress = [m for m in outbox if "progress" in m]
         outbox[:] = [m for m in outbox if "progress" not in m]
         return code, outbox, calls, ensure
 
-    hello = {"id": 0, "control": "hello", "endpoint": ENDPOINT}
-    page = {"Target.getTargetInfo": {"targetInfo": {"url": "http://127.0.0.1:8080/p"}}}
+    def setUp(self):
+        self.hello = {"id": 0, "control": "hello", "endpoint": ENDPOINT}
+        self.page = {"Target.getTargetInfo": {"targetInfo": {"url": "http://127.0.0.1:8080/p"}}}
 
     def cell(self, i, code, **extra):
-        return {"id": i, "action": "exec", "endpoint": ENDPOINT, "target": "owned", "session": "s", "code": code, **extra}
+        return {
+            "id": i,
+            "action": "exec",
+            "endpoint": ENDPOINT,
+            "target": "owned",
+            "session": "s",
+            "code": code,
+            **extra,
+        }
 
     def test_hello_configures_the_endpoint_runtime_and_acknowledges_by_id(self):
         with tempfile.TemporaryDirectory() as root:
@@ -100,15 +121,21 @@ class Serve(unittest.TestCase):
 
     def test_ping_answers_without_verifying_or_touching_the_browser(self):
         with tempfile.TemporaryDirectory() as root:
-            code, outbox, calls, ensure = self.run_worker([self.hello, {"id": 7, "control": "ping"}], root)
+            _code, outbox, calls, ensure = self.run_worker([self.hello, {"id": 7, "control": "ping"}], root)
             self.assertEqual(outbox[1], {"id": 7, "ok": True, "control": "pong"})
             self.assertEqual(calls, [])
             self.assertEqual(ensure.call_count, 0)
 
     def test_open_creates_a_background_tab_enables_its_domains_and_returns_identity(self):
-        answers = {**self.page, "Target.createTarget": {"targetId": "owned"}, "Target.attachToTarget": {"sessionId": "s"}}
+        answers = {
+            **self.page,
+            "Target.createTarget": {"targetId": "owned"},
+            "Target.attachToTarget": {"sessionId": "s"},
+        }
         with tempfile.TemporaryDirectory() as root:
-            _, outbox, calls, ensure = self.run_worker([self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT}], root, answers)
+            _, outbox, calls, ensure = self.run_worker(
+                [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT}], root, answers
+            )
             self.assertEqual(outbox[1]["result"], {"target": "owned", "session": "s"})
             methods = [(m, s) for m, s, _ in calls]
             self.assertEqual(methods[:2], [("Target.createTarget", None), ("Target.attachToTarget", None)])
@@ -118,19 +145,35 @@ class Serve(unittest.TestCase):
 
     def test_a_background_tab_is_not_throttled_because_it_is_told_it_has_focus(self):
         # A hidden tab runs chained timers about once a second (10 ms asked, ~1000 ms measured): waits in cells would crawl.
-        answers = {**self.page, "Target.createTarget": {"targetId": "owned"}, "Target.attachToTarget": {"sessionId": "s"}}
+        answers = {
+            **self.page,
+            "Target.createTarget": {"targetId": "owned"},
+            "Target.attachToTarget": {"sessionId": "s"},
+        }
         with tempfile.TemporaryDirectory() as root:
-            _, outbox, calls, _ = self.run_worker([self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT}], root, answers)
+            _, outbox, calls, _ = self.run_worker(
+                [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT}], root, answers
+            )
             self.assertTrue(outbox[1]["ok"])
             self.assertIn(("Emulation.setFocusEmulationEnabled", "s", {"enabled": True}), calls)
             self.assertEqual(calls[0][2].get("background"), True, "the tab still opens in the background")
 
     def test_open_installs_webmcp_shim_on_new_documents_without_overriding_native(self):
-        answers = {**self.page, "Target.createTarget": {"targetId": "owned"}, "Target.attachToTarget": {"sessionId": "s"}}
+        answers = {
+            **self.page,
+            "Target.createTarget": {"targetId": "owned"},
+            "Target.attachToTarget": {"sessionId": "s"},
+        }
         with tempfile.TemporaryDirectory() as root:
-            _, outbox, calls, _ = self.run_worker([self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT}], root, answers)
+            _, outbox, calls, _ = self.run_worker(
+                [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT}], root, answers
+            )
             self.assertTrue(outbox[1]["ok"])
-            shim_calls = [params for method, session, params in calls if method == "Page.addScriptToEvaluateOnNewDocument" and session == "s"]
+            shim_calls = [
+                params
+                for method, session, params in calls
+                if method == "Page.addScriptToEvaluateOnNewDocument" and session == "s"
+            ]
             self.assertEqual(len(shim_calls), 1)
             source = shim_calls[0]["source"]
             self.assertIn("navigator.modelContext", source)
@@ -139,7 +182,9 @@ class Serve(unittest.TestCase):
 
     def test_cells_on_one_tab_share_variables_across_requests_and_each_reply_carries_its_id(self):
         with tempfile.TemporaryDirectory() as root:
-            _, outbox, _, _ = self.run_worker([self.hello, self.cell(1, "n = 20"), self.cell(2, "n + 22")], root, self.page)
+            _, outbox, _, _ = self.run_worker(
+                [self.hello, self.cell(1, "n = 20"), self.cell(2, "n + 22")], root, self.page
+            )
             self.assertEqual([reply["id"] for reply in outbox], [0, 1, 2])
             self.assertEqual(outbox[2]["result"]["output"], "42\n")
             self.assertEqual(outbox[2]["result"]["url"], "http://127.0.0.1:8080/p")
@@ -153,7 +198,9 @@ class Serve(unittest.TestCase):
 
     def test_a_cell_error_is_an_ok_reply_carrying_status_error_and_the_worker_keeps_serving(self):
         with tempfile.TemporaryDirectory() as root:
-            _, outbox, _, _ = self.run_worker([self.hello, self.cell(1, "1/0"), {"id": 2, "control": "ping"}], root, self.page)
+            _, outbox, _, _ = self.run_worker(
+                [self.hello, self.cell(1, "1/0"), {"id": 2, "control": "ping"}], root, self.page
+            )
             self.assertTrue(outbox[1]["ok"])
             self.assertEqual(outbox[1]["result"]["status"], "error")
             self.assertEqual(outbox[2]["control"], "pong")
@@ -162,7 +209,9 @@ class Serve(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             close = {"id": 2, "action": "close", "endpoint": ENDPOINT, "target": "owned", "session": "s"}
             answers = {**self.page, "Target.closeTarget": {"success": True}}
-            _, outbox, calls, _ = self.run_worker([self.hello, self.cell(1, "n = 1"), close, self.cell(3, "n")], root, answers)
+            _, outbox, calls, _ = self.run_worker(
+                [self.hello, self.cell(1, "n = 1"), close, self.cell(3, "n")], root, answers
+            )
             self.assertEqual(outbox[2]["result"], {"success": True})
             self.assertIn(("Target.closeTarget", None, {"targetId": "owned"}), calls)
             self.assertEqual(outbox[3]["result"]["status"], "error", "variables did not survive the close")
@@ -181,18 +230,33 @@ class Serve(unittest.TestCase):
     def test_the_removed_actions_are_refused_by_the_worker_too(self):
         with tempfile.TemporaryDirectory() as root:
             for action in ["evaluate", "navigate", "inspect", "click", "network", "intercept_start"]:
-                _, outbox, calls, _ = self.run_worker([self.hello, {"id": 1, "action": action, "endpoint": ENDPOINT, "target": "owned", "session": "s"}], root)
+                _, outbox, calls, _ = self.run_worker(
+                    [self.hello, {"id": 1, "action": action, "endpoint": ENDPOINT, "target": "owned", "session": "s"}],
+                    root,
+                )
                 self.assertFalse(outbox[1]["ok"], action)
                 self.assertIn("exec", outbox[1]["error"])
                 self.assertEqual(calls, [])
 
     def test_screenshot_returns_a_jpeg_scaled_to_the_longest_side(self):
-        answers = {**self.page, "Page.getLayoutMetrics": {"cssVisualViewport": {"clientWidth": 2000, "clientHeight": 1000}}, "Page.captureScreenshot": {"data": "AAAA"}}
-        request = {"id": 1, "action": "screenshot", "endpoint": ENDPOINT, "target": "owned", "session": "s", "full": False, "maxWidth": 1000}
+        answers = {
+            **self.page,
+            "Page.getLayoutMetrics": {"cssVisualViewport": {"clientWidth": 2000, "clientHeight": 1000}},
+            "Page.captureScreenshot": {"data": "AAAA"},
+        }
+        request = {
+            "id": 1,
+            "action": "screenshot",
+            "endpoint": ENDPOINT,
+            "target": "owned",
+            "session": "s",
+            "full": False,
+            "maxWidth": 1000,
+        }
         with tempfile.TemporaryDirectory() as root:
             _, outbox, calls, _ = self.run_worker([self.hello, request], root, answers)
             self.assertEqual(outbox[1]["result"]["format"], "jpeg")
-            shot = [params for method, session, params in calls if method == "Page.captureScreenshot"][0]
+            shot = next(params for method, session, params in calls if method == "Page.captureScreenshot")
             self.assertEqual(shot["clip"]["scale"], 0.5)
 
     def test_a_request_for_another_endpoint_is_refused_and_the_worker_keeps_serving(self):
@@ -206,7 +270,9 @@ class Serve(unittest.TestCase):
 
     def test_a_non_loopback_endpoint_fails_the_hello_and_exits_nonzero(self):
         with tempfile.TemporaryDirectory() as root:
-            code, outbox, _, _ = self.run_worker([{"id": 0, "control": "hello", "endpoint": "https://example.com"}], root)
+            code, outbox, _, _ = self.run_worker(
+                [{"id": 0, "control": "hello", "endpoint": "https://example.com"}], root
+            )
             self.assertEqual(code, 1)
             self.assertEqual(outbox[0]["control"], "error")
             self.assertIn("loopback", outbox[0]["error"].lower())
@@ -217,8 +283,9 @@ class Serve(unittest.TestCase):
         def flaky(*args, **kwargs):
             attempts.append(1)
             if len(attempts) == 1:
-                raise socket.timeout("timed out")
+                raise TimeoutError("timed out")
             return version_response()
+
         with tempfile.TemporaryDirectory() as root:
             _, outbox, _, _ = self.run_worker([self.hello, self.cell(1, "1")], root, self.page, urlopen=flaky)
             self.assertTrue(outbox[1]["ok"])
@@ -226,7 +293,8 @@ class Serve(unittest.TestCase):
 
     def test_a_second_endpoint_timeout_is_an_error_and_no_cell_ran(self):
         def down(*args, **kwargs):
-            raise socket.timeout("timed out")
+            raise TimeoutError("timed out")
+
         with tempfile.TemporaryDirectory() as root:
             _, outbox, calls, _ = self.run_worker([self.hello, self.cell(1, "1")], root, self.page, urlopen=down)
             self.assertFalse(outbox[1]["ok"])
@@ -235,16 +303,28 @@ class Serve(unittest.TestCase):
     def test_a_cell_is_never_run_twice_even_when_it_fails_with_a_transport_error(self):
         runs = []
         with tempfile.TemporaryDirectory() as root:
+
             def failing(params):
                 runs.append(1)
                 raise RuntimeError("socket closed")
+
             answers = {**self.page, "Input.dispatchMouseEvent": failing}
-            _, outbox, _, _ = self.run_worker([self.hello, self.cell(1, "cdp('Input.dispatchMouseEvent', type='mousePressed', x=1, y=1)")], root, answers)
+            _, outbox, _, _ = self.run_worker(
+                [self.hello, self.cell(1, "cdp('Input.dispatchMouseEvent', type='mousePressed', x=1, y=1)")],
+                root,
+                answers,
+            )
             self.assertEqual(len(runs), 1)
             self.assertEqual(outbox[1]["result"]["status"], "outcome_uncertain")
 
     def test_configure_sets_the_runtime_and_drops_cloud_and_telemetry_settings(self):
-        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root, "BROWSER_USE_API_KEY": "secret", "BU_CDP_WS": "ws://elsewhere"}):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.dict(
+                os.environ,
+                {"PI_BROWSER_HARNESS_HOME": root, "BROWSER_USE_API_KEY": "secret", "BU_CDP_WS": "ws://elsewhere"},
+            ),
+        ):
             bridge.configure(ENDPOINT)
             self.assertNotIn("BROWSER_USE_API_KEY", os.environ)
             self.assertNotIn("BU_CDP_WS", os.environ)
@@ -264,12 +344,18 @@ class Serve(unittest.TestCase):
 
     def test_each_session_talks_to_its_own_daemon(self):
         # A daemon has one event buffer and reading empties it: two sessions on one daemon would steal each other's events.
-        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root, "PI_BROWSER_HARNESS_DAEMON": "pi-1a2b3c4d"}):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root, "PI_BROWSER_HARNESS_DAEMON": "pi-1a2b3c4d"}),
+        ):
             bridge.configure(ENDPOINT)
             self.assertEqual(os.environ["BU_NAME"], "pi-1a2b3c4d")
-        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root, "PI_BROWSER_HARNESS_DAEMON": "../escape"}):
-            with self.assertRaises(ValueError):
-                bridge.configure(ENDPOINT)
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root, "PI_BROWSER_HARNESS_DAEMON": "../escape"}),
+            self.assertRaises(ValueError),
+        ):
+            bridge.configure(ENDPOINT)
 
     def test_type_builtin_works_inside_a_cell(self):
         with tempfile.TemporaryDirectory() as root:
