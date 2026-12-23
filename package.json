@@ -22,6 +22,7 @@
   "scripts": {
     "check": "npm run lint:comments && tsc --noEmit",
     "lint:comments": "node scripts/lint-comments.mjs",
+    "hooks:install": "git config core.hooksPath .githooks",
     "verify": "npm run check && npm test",
     "test": "node --import tsx --test test/*.test.ts test/*.test.mjs",
     "mutations": "node test/mutations.mjs",

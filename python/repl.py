@@ -293,6 +293,24 @@ class Router:
 _SEND_LOCK = threading.Lock()
 
 
+class _TabAxHelpers(ax.AxHelpers):
+    """Tab-scoped AxHelpers: Router already polls events, so skip the per-tab watch loop and shut down the pool on close."""
+
+    def __init__(self, cdp, log=print, on_event=None):
+        self._closed = False
+        super().__init__(cdp, log, on_event)
+
+    def _watch(self):
+        return
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._pool.shutdown(wait=True, cancel_futures=True)
+
+
 class Tab:
     """One owned tab: its namespace, its event record and the guarded CDP handle its cells use."""
 
@@ -334,6 +352,10 @@ class Tab:
                     self.inflight.pop(rid, None)
                 self.last_net = time.monotonic()
             self.ax_queue.append(event)
+            helpers = self._ax
+        pump = getattr(helpers, "_pump", None)
+        if callable(pump):
+            pump()
 
     def _dialog(self, params):
         kind = params.get("type")
@@ -365,7 +387,7 @@ class Tab:
             self._original_send = self.helpers._send
             self.helpers._send = self._ipc
             try:
-                return ax.AxHelpers(cdp, log, on_event)
+                return _TabAxHelpers(cdp, log, on_event)
             finally:
                 self.helpers._send = self._original_send
 
@@ -390,7 +412,6 @@ class Tab:
 
     def _ax_cdp(self, method, session_id=None, **params):
         self._guard(method)
-        self.called = True
         return self._raw(method, params)
 
     def cdp(self, method, session_id=None, **params):
@@ -399,7 +420,6 @@ class Tab:
         params.pop("targetId", None) if method == "Target.getTargetInfo" else None
         if is_effect(method):
             self.effect = True
-        self.called = True
         return self._raw(method, params)
 
     def _emit(self, text):
@@ -628,7 +648,6 @@ class Tab:
                 "intercept_stop": intercept_stop, "screenshot": screenshot}
 
     def _read(self, method, **params):
-        self.called = True
         return self._raw(method, params)
 
     def _webmcp_list(self, quiet=False):
@@ -739,7 +758,6 @@ class Tab:
     def run(self, code, on_output=None):
         """`on_output` is told each piece of text the cell prints as it happens, so a cell that never ends still shows where it was."""
         self.effect = False
-        self.called = False
         self.buffer = []
         stdout = _Writer(self.buffer, on_output)
         try:
@@ -769,7 +787,6 @@ class Tab:
 
     def state(self, max=3000):
         self.effect = False
-        self.called = False
         self.buffer = []
         stdout = _Writer(self.buffer)
         failure = None
@@ -807,7 +824,20 @@ class Tab:
             self.stop_interceptor()
         finally:
             self.router.unregister(self.session)
-            self.namespace.clear()
+            with self.lock:
+                helpers, self._ax = self._ax, None
+                self.ax_queue.clear()
+            try:
+                if helpers is not None:
+                    close = getattr(helpers, "close", None)
+                    if callable(close):
+                        close()
+                    else:
+                        pool = getattr(helpers, "_pool", None)
+                        if pool is not None:
+                            pool.shutdown(wait=True, cancel_futures=True)
+            finally:
+                self.namespace.clear()
 
 
 class _Writer(io.TextIOBase):

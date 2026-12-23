@@ -48,6 +48,11 @@ class Boundaries(unittest.TestCase):
         self.assertFalse(hasattr(bridge, "main"), "one request per process was removed; the persistent worker is the only path")
         self.assertFalse(hasattr(bridge, "act"))
 
+    def test_shutdown_action_is_rejected_as_unknown(self):
+        worker = bridge.Worker(ENDPOINT)
+        with self.assertRaisesRegex(ValueError, "Unknown action"):
+            worker.dispatch({"action": "shutdown"})
+
 
 class Serve(unittest.TestCase):
     """Persistent worker: one hello, then JSON-line requests answered by id on the same channel."""

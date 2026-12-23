@@ -11,6 +11,9 @@ import { activity, closeIdle, record, touch } from '../scripts/browser.mjs';
 export interface IdleOptions { minutes?: number; everyMs?: number; record?: string; activity?: string }
 export interface ExtensionOptions { bridge?: BridgeOptions; idle?: IdleOptions }
 
+/** A tab without an action for this long rests: only then, so an upload or a page that is still working is not cut. */
+export const REST_AFTER_MS = 10 * 60_000;
+
 // external: Windows paths are case-insensitive and can refer to the same directory through links.
 function canonical(path: string): string {
   let real: string;
@@ -50,8 +53,11 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
     }
     finally { checking = false; }
   };
-  const timer = idle.minutes > 0 ? setInterval(check, options.idle?.everyMs ?? 60_000) : undefined;
-  timer?.unref();
+  const timer = setInterval(() => {
+    if (idle.minutes > 0) void check();
+    for (const controller of sessions.values()) void controller.rest(REST_AFTER_MS);
+  }, options.idle?.everyMs ?? 60_000);
+  timer.unref();
   const used = () => { try { touch(idle.used); } catch {  } };
   pi.on('session_shutdown', async () => {
     clearInterval(timer);
