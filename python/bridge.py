@@ -124,24 +124,24 @@ REMOVED = {"navigate", "inspect", "click", "type", "evaluate", "network", "inter
 DOMAINS = ("Page", "Network", "DOM", "Runtime")
 
 
-def rest(session):
+def rest(tab):
     """Stop a tab nobody acts on. The page and its state stay; `wake` or a person selecting the tab resumes it.
 
     Focus emulation goes first: while it is on, Chromium shows the tab again and drops the freeze.
     """
     from browser_harness.helpers import cdp
-    cdp("Emulation.setFocusEmulationEnabled", session_id=session, enabled=False)
-    seen = cdp("Runtime.evaluate", session_id=session, expression="document.visibilityState", _response_timeout=5)
+    cdp("Emulation.setFocusEmulationEnabled", session_id=tab.session, enabled=False)
+    seen = cdp("Runtime.evaluate", session_id=tab.session, expression="document.visibilityState", _response_timeout=5)
     # The front tab of a window stays visible. On a desktop a person may be reading it. A Linux host is a server: its
     # virtual display has no reader, and a front tab there draws at full rate for days.
     if sys.platform == "linux" or seen["result"].get("value") == "hidden":
-        cdp("Page.setWebLifecycleState", session_id=session, state="frozen")
+        cdp("Page.setWebLifecycleState", session_id=tab.session, state="frozen")
 
 
-def wake(session):
+def wake(tab):
     from browser_harness.helpers import cdp
-    cdp("Page.setWebLifecycleState", session_id=session, state="active")
-    cdp("Emulation.setFocusEmulationEnabled", session_id=session, enabled=True)
+    cdp("Page.setWebLifecycleState", session_id=tab.session, state="active")
+    cdp("Emulation.setFocusEmulationEnabled", session_id=tab.session, enabled=True)
 
 
 class Worker:
@@ -213,9 +213,9 @@ class Worker:
             return self.close_tab(request)
         tab = self.tab(request)
         if action == "rest":
-            return rest(tab.session)
+            return rest(tab)
         if request.get("wake"):
-            wake(tab.session)
+            wake(tab)
         if action == "exec":
             if not isinstance(request.get("code"), str):
                 raise ValueError("exec needs code")
@@ -240,7 +240,7 @@ class Worker:
             for tab in list(self.router.tabs.values()):
                 # After this session no one can act on its tabs: they stay open for a person, at rest.
                 with contextlib.suppress(Exception):
-                    rest(tab.session)
+                    rest(tab)
                 try:
                     tab.close()
                 except Exception:
