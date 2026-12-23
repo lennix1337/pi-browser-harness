@@ -1,8 +1,9 @@
 """REPL cells on one owned tab: a namespace per tab that survives between cells, a CDP handle that cannot leave the tab,
 compact accessibility state, dialog policy and per-session event routing.
 
-This is a mistake guard, not a sandbox: it stops a cell from driving another tab or the browser by accident. Tab
-ownership itself stays in the TypeScript controller, which only ever sends this worker the target/session it owns.
+This is a mistake guard (in-process AST checks and guarded CDP helpers), not an OS sandbox: it stops a cell from driving
+another tab or the browser by accident. Tab ownership itself stays in the TypeScript controller, which only ever sends
+this worker the target/session it owns.
 """
 import ast
 import base64
@@ -33,10 +34,12 @@ SETTLE_MS, ACTION_SETTLE_MS = 3000, 800
 # A script that clicks, submits or navigates is an action too: a quarter of the real cells act this way.
 JS_ACTION = re.compile(r"\.click\(|\.(?:requestS|s)ubmit\(|dispatchEvent\(|\blocation(?:\.href)?\s*=(?!=)|\blocation\.(?:assign|replace|reload)\(|\bhistory\.(?:back|forward|go)\(")
 
-BLOCKED_MODULES = {"browser_harness", "websockets", "cdp_use", "socket", "subprocess", "ctypes", "importlib", "multiprocessing"}
-BLOCKED_OS = {"system", "popen", "startfile", "execv", "execve", "execl", "execle", "execlp", "execvp", "spawnv", "spawnl",
-              "spawnve", "spawnvp", "fork", "forkpty", "kill", "killpg", "posix_spawn"}
+BLOCKED_MODULES = {"browser_harness", "websockets", "cdp_use", "socket", "subprocess", "ctypes", "importlib", "multiprocessing", "sys", "pty"}
+BLOCKED_OS = {"system", "popen", "startfile", "execv", "execve", "execl", "execle", "execlp", "execlpe", "execvp", "execvpe",
+              "spawnv", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnve", "spawnvp", "spawnvpe", "fork", "forkpty", "kill", "killpg",
+              "posix_spawn", "posix_spawnp"}
 BLOCKED_NAMES = {"_send", "__import__"}
+BLOCKED_METHODS = {"Storage.getCookies", "Network.getAllCookies"}
 READ_METHOD = re.compile(r"^[A-Za-z]+\.(get\w*|query\w*|describe\w*|resolve\w*|search\w*|captureScreenshot|enable|disable)$")
 
 
@@ -44,19 +47,63 @@ class Refused(Exception):
     """A cell the guard stops before it runs."""
 
 
-def check_code(code):
+def _called_from_cell():
+    frame = sys._getframe(2)
+    while frame is not None:
+        filename = frame.f_code.co_filename
+        if filename == __file__:
+            return False
+        if filename == "<cell>":
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _guard_helper(fn, label):
+    raw = getattr(fn, "_pi_raw_helper", fn)
+
+    def guarded(*args, **kwargs):
+        if _called_from_cell():
+            raise Refused(f"refused: cell calls {label} directly; cells reach the browser only through the helpers and cdp()")
+        return raw(*args, **kwargs)
+
+    guarded._pi_raw_helper = raw
+    return guarded
+
+
+def check_code(code, namespace=None):
     """Refuse cells that import the transport or processes, or reach the daemon directly. Syntax errors pass: compiling reports them."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
         return
-    for node in ast.walk(tree):
+    nodes = list(ast.walk(tree))
+    os_aliases = {"os"}
+    if namespace:
+        os_aliases.update(k for k, v in namespace.items() if v is os)
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os" and alias.asname:
+                    os_aliases.add(alias.asname)
+    changed = True
+    while changed:
+        changed = False
+        for node in nodes:
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in os_aliases:
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id not in os_aliases:
+                        os_aliases.add(target.id)
+                        changed = True
+    for node in nodes:
         names = []
         if isinstance(node, ast.Import):
             names = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             names = [node.module or ""]
             if (node.module or "").split(".")[0] == "os":
+                if any(alias.name == "*" for alias in node.names):
+                    raise Refused("refused: cell imports os.*; cells cannot start processes")
                 blocked = [alias.name for alias in node.names if alias.name in BLOCKED_OS]
                 if blocked:
                     raise Refused(f"refused: cell imports os.{blocked[0]}; cells cannot start processes")
@@ -65,7 +112,7 @@ def check_code(code):
                 raise Refused(f"refused: cell imports {name}; cells reach the browser only through the helpers and cdp()")
         if isinstance(node, ast.Name) and node.id in BLOCKED_NAMES:
             raise Refused(f"refused: cell uses {node.id}; cells reach the browser only through the helpers and cdp()")
-        if isinstance(node, ast.Attribute) and (node.attr in BLOCKED_NAMES or (node.attr in BLOCKED_OS and isinstance(node.value, ast.Name) and node.value.id == "os")):
+        if isinstance(node, ast.Attribute) and (node.attr in BLOCKED_NAMES or (node.attr in BLOCKED_OS and isinstance(node.value, ast.Name) and node.value.id in os_aliases)):
             raise Refused(f"refused: cell uses {node.attr}; cells reach the browser only through the helpers and cdp()")
 
 
@@ -255,6 +302,8 @@ class Router:
 
     def __init__(self, min_interval=0.025):
         from browser_harness import helpers
+        helpers.cdp = _guard_helper(helpers.cdp, "browser_harness.helpers.cdp")
+        helpers._send = _guard_helper(helpers._send, "browser_harness.helpers._send")
         self.helpers = helpers
         self.tabs = {}
         self.lock = threading.Lock()
@@ -410,6 +459,8 @@ class Tab:
     def _guard(self, method):
         if method.split(".")[0] in ("Target", "Browser") and method != "Target.getTargetInfo":
             raise Refused(f"refused: {method} would act outside the owned tab (new tabs only through the open action)")
+        if method in BLOCKED_METHODS:
+            raise Refused(f"refused: {method} reads profile-wide cookies outside the owned tab")
 
     def _ax_cdp(self, method, session_id=None, **params):
         self._guard(method)
@@ -418,6 +469,8 @@ class Tab:
     def cdp(self, method, session_id=None, **params):
         """The cell's CDP handle. The session is always the owned tab's, whatever the cell passes."""
         self._guard(method)
+        if method == "Page.navigate":
+            page_url(params.get("url"))
         params.pop("targetId", None) if method == "Target.getTargetInfo" else None
         if is_effect(method):
             self.effect = True
@@ -606,8 +659,11 @@ class Tab:
             print(f"[screenshot] {path}")
             return ax.Printed(str(path))
 
+        def cdp(method, session_id=None, **params):
+            return tab.cdp(method, session_id=session_id, **params)
+
         return {"__name__": "__cell__", "__builtins__": __builtins__, "__bu_echo": echo, "json": json, "re": re, "time": time,
-                "math": math, "cdp": tab.cdp, "goto": goto, "state": state, "click": click, "type": type_, "press": press,
+                "math": math, "cdp": cdp, "goto": goto, "state": state, "click": click, "type": type_, "press": press,
                 "scroll": scroll, "upload": upload, "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
                 "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network, "dialog": dialog,
                 "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop, "screenshot": screenshot}
@@ -726,7 +782,7 @@ class Tab:
         self.buffer = []
         stdout = _Writer(self.buffer, on_output)
         try:
-            check_code(code)
+            check_code(code, self.namespace)
             compiled = self._compile(code)
         except Refused as refusal:
             return self._finish("error", str(refusal))
