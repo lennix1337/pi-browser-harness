@@ -30,6 +30,8 @@ NETWORK_LIMIT = 256
 CAPTURE_TIMEOUT = 4.0
 CAPTURE_RETRY_TIMEOUT = 60.0
 SETTLE_MS, ACTION_SETTLE_MS = 3000, 800
+# A script that clicks, submits or navigates is an action too: a quarter of the real cells act this way.
+JS_ACTION = re.compile(r"\.click\(|\.(?:requestS|s)ubmit\(|dispatchEvent\(|\blocation(?:\.href)?\s*=(?!=)|\blocation\.(?:assign|replace|reload)\(|\bhistory\.(?:back|forward|go)\(")
 
 BLOCKED_MODULES = {"browser_harness", "websockets", "cdp_use", "socket", "subprocess", "ctypes", "importlib", "multiprocessing"}
 BLOCKED_OS = {"system", "popen", "startfile", "execv", "execve", "execl", "execle", "execlp", "execvp", "spawnv", "spawnl",
@@ -329,7 +331,8 @@ class Tab:
         self.lock = threading.RLock()
         self._ax_factory = ax_factory
         self._ax = None
-        self.awaited = None
+        self.scripted_at = 0.0
+        self.awaited = 0.0
         self.namespace = self._namespace()
         router.register(self)
 
@@ -426,13 +429,14 @@ class Tab:
         """The first read after an action waits for it: a short while for the page to be quiet, longer only while a request it
         started has no answer. A page that never stops moving costs no more than the action itself allows."""
         helpers = self._ax
-        if helpers is None or not helpers.acted or helpers.acted_at == self.awaited:
+        acted_at = max(self.scripted_at, helpers.acted_at if helpers is not None and helpers.acted else 0)
+        if acted_at <= self.awaited:
             return
-        self.awaited = helpers.acted_at
+        self.awaited = acted_at
         for cap in (ACTION_SETTLE_MS, SETTLE_MS):
-            left = cap - (ax.now() - helpers.acted_at)
+            left = cap - (ax.now() - acted_at)
             if left > 0 and (cap == ACTION_SETTLE_MS or self._requesting()):
-                helpers.settle(cap_ms=left, since=helpers.acted_at)
+                self.ax.settle(cap_ms=left, since=acted_at)
 
     def _requesting(self):
         """Whether a request is in flight; one older than 1.5 s is a long poll."""
@@ -512,6 +516,8 @@ class Tab:
 
         def js(expression):
             tab._await_action()
+            if JS_ACTION.search(expression):
+                tab.scripted_at = ax.now()
             result = tab.cdp("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True, userGesture=True)
             if result.get("exceptionDetails"):
                 details = result["exceptionDetails"]
