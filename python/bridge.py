@@ -131,11 +131,14 @@ def rest(tab):
     """
     from browser_harness.helpers import cdp
     cdp("Emulation.setFocusEmulationEnabled", session_id=tab.session, enabled=False)
-    seen = cdp("Runtime.evaluate", session_id=tab.session, expression="document.visibilityState", _response_timeout=5)
     # The front tab of a window stays visible. On a desktop a person may be reading it. A Linux host is a server: its
     # virtual display has no reader, and a front tab there draws at full rate for days.
-    if sys.platform == "linux" or seen["result"].get("value") == "hidden":
-        cdp("Page.setWebLifecycleState", session_id=tab.session, state="frozen")
+    if sys.platform != "linux":
+        # Below the host's 3 s shutdown grace: a hung page must not get this worker killed before it ends its daemon.
+        seen = cdp("Runtime.evaluate", session_id=tab.session, expression="document.visibilityState", _response_timeout=1)
+        if seen["result"].get("value") != "hidden":
+            return
+    cdp("Page.setWebLifecycleState", session_id=tab.session, state="frozen")
 
 
 def wake(tab):
