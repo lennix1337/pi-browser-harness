@@ -54,7 +54,8 @@ test('removed actions answer with the replacement instead of a bare unknown-acti
     assert.ok(response.value.message.includes(`"${action}"`), action);
   }
   const network = await controller.execute({ action: 'network' } as any);
-  assert.match(network.value.message, /network\(filter\)/);
+  assert.match(network.value.message, /network\(urlContains=\.\.\.\)/);
+  assert.doesNotMatch(network.value.message, /network\(filter\)/);
   const intercept = await controller.execute({ action: 'intercept_start' } as any);
   assert.match(intercept.value.message, /intercept\(rules\)/);
   assert.equal(calls.length, 1, 'only the open reached the transport');

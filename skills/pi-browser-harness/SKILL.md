@@ -12,13 +12,13 @@ The tool has seven actions: `status`, `open`, `exec`, `state`, `screenshot`, `cl
 ## Connect
 
 1. `browser_harness({action:"status"})` reports installation and owned tabs without attaching or launching anything; with owned tabs, `browsers` says whether each tab's browser still answers (`up` or `unreachable`). If runtime is missing, run `npm run setup` in the package directory reported there. It installs the locked Python runtime locally, not globally.
-2. For an isolated browser, run `npm run browser -- start` there (`start --headless` for disposable tests). The launcher starts Edge/Chrome with a fresh dedicated profile and an OS-assigned CDP port, and prints `endpoint`. Use that endpoint explicitly in `open`. `npm run browser -- status` reads the launch record; `stop` closes only a matching recorded browser instance. After 30 minutes without a page action the extension closes that recorded browser by itself (`PI_BROWSER_HARNESS_IDLE_MINUTES`, 0 = never). Profiles remain in the user cache, outside Git. No personal browser is restarted or repurposed.
+2. For an isolated browser, run `npm run browser -- start` there (`start --headless` for disposable tests). The launcher starts Edge/Chrome with a fresh dedicated profile and an OS-assigned CDP port, records it in `browser.json`, and prints `endpoint`. `browser_harness` `open` uses that recorded endpoint by default (pass `endpoint` or set `PI_BROWSER_HARNESS_CDP_URL` only to override). `npm run browser -- status` probes the recorded browser via `/json/version` (removing a stale record if closed); `stop` closes only a matching recorded browser instance. After 30 minutes without a page action the extension closes that recorded browser by itself (`PI_BROWSER_HARNESS_IDLE_MINUTES`, 0 = never). Profiles remain in the user cache, outside Git. No personal browser is restarted or repurposed.
 3. An existing approved browser (for example a dedicated Brave or Chrome profile) also works with `exec`, on the tool's own tabs only. Pass its loopback HTTP CDP endpoint to `open`; enabling remote debugging and choosing an account/profile still need the user's authority. A listening port alone is not profile proof. Verify the profile path in `brave://version` (or the browser's equivalent) and the signed-in account before any account action. Stop on mismatch.
 
 ## Work and verify
 
 ```js
-browser_harness({action:"open", endpoint:"http://127.0.0.1:PORT", url:"https://example.com"})
+browser_harness({action:"open", url:"https://example.com"})      // uses recorded browser.json endpoint; pass endpoint to override
 // Keep the returned tab ID. Every following page action requires it.
 browser_harness({action:"state", tab:"ID"})                      // read-only: [id] role "name" lines
 browser_harness({action:"exec", tab:"ID", code:'click(12)\ntype(15, "Example", enter=True)'})

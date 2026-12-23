@@ -65,20 +65,20 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
   });
   pi.registerTool({
     name: 'browser_harness', label: 'Browser Harness',
-    description: 'Browser control. open makes an owned background tab on a loopback CDP endpoint (default: launched). exec runs a Python cell on that tab only; variables persist per tab. Helpers: goto(url) state() click(id) type(id,text) press(key) scroll(dy) upload(id,path) js(expr) wait_for(text|fn) wait_for_network_idle() network(filter) intercept(rules) dialog(accept=True) screenshot(); an acting cell prints the new state. Actions and the next read wait for the page: never time.sleep; a slower effect needs wait_for. state reads the page as [id] role "name". read pages long output. Never touches user tabs. Reload loses tab handles. Read the pi-browser-harness skill first.',
+    description: 'Browser control. open: owned tab (default browser.json). exec: Python cell (vars persist/tab). Helpers: goto(url) state() click(id) type(id,text) press(key) scroll(dy) upload(id,path) js(expr) webmcp_tools() webmcp_call(name, args) wait_for(x) wait_for_network_idle() network(**criteria) intercept(rules) intercept_status() intercept_stop() dialog(accept) screenshot() cdp(m,**p). Actions wait (no time.sleep) & print [id] role "name" state. read pages output. Owned tabs only. See pi-browser-harness skill.',
     parameters: Type.Object({
-      action: Type.Optional(Type.Unsafe<string>({ type: 'string', enum: ['status', 'open', 'exec', 'state', 'screenshot', 'close', 'read'] })),
-      endpoint: Type.Optional(Type.String({ description: 'open: loopback CDP origin' })),
-      tab: Type.Optional(Type.String({ description: 'owned tab ID from open' })),
-      url: Type.Optional(Type.String({ maxLength: 8192, description: 'open: HTTP(S) URL' })),
-      code: Type.Optional(Type.String({ minLength: 1, maxLength: 65536, description: 'exec: Python cell' })),
-      timeout: Type.Optional(Type.Number({ minimum: 1, maximum: 300, description: 'exec: seconds, default 30' })),
-      max: Type.Optional(Type.Integer({ minimum: 100, maximum: 20000, description: 'state: characters' })),
-      full: Type.Optional(Type.Boolean({ description: 'screenshot: whole page' })),
-      maxWidth: Type.Optional(Type.Integer({ minimum: 100, maximum: 4096 })),
-      receipt: Type.Optional(Type.String({ description: 'read: receipt of a cut output' })),
-      offset: Type.Optional(Type.Integer({ minimum: 0 })),
-      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 12000 })),
+      action: Type.Optional(Type.Unsafe<string>({ type: 'string', enum: ['status', 'open', 'exec', 'state', 'screenshot', 'close', 'read'], default: 'status', description: 'action' })),
+      endpoint: Type.Optional(Type.String({ description: 'open: loopback CDP, default browser.json' })),
+      tab: Type.Optional(Type.String({ description: 'tab ID' })),
+      url: Type.Optional(Type.String({ maxLength: 8192, description: 'open: URL' })),
+      code: Type.Optional(Type.String({ minLength: 1, maxLength: 65536, description: 'exec: Python' })),
+      timeout: Type.Optional(Type.Number({ minimum: 1, maximum: 300, default: 30, description: 'exec: s' })),
+      max: Type.Optional(Type.Integer({ minimum: 100, maximum: 20000, default: 3000, description: 'state: chars' })),
+      full: Type.Optional(Type.Boolean({ description: 'shot: full' })),
+      maxWidth: Type.Optional(Type.Integer({ minimum: 100, maximum: 4096, default: 1280, description: 'shot: px' })),
+      receipt: Type.Optional(Type.String({ description: 'read: id' })),
+      offset: Type.Optional(Type.Integer({ minimum: 0, default: 0, description: 'read: off' })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 12000, default: 12000, description: 'read: max' })),
     }, { additionalProperties: false }),
     async execute(_id, params, signal, update, ctx) {
       const session = ctx.sessionManager.getSessionId();
