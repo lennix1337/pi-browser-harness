@@ -29,6 +29,9 @@ PAGE_TIMEOUT = 40.0
 NETWORK_LIMIT = 256
 CAPTURE_TIMEOUT = 4.0
 CAPTURE_RETRY_TIMEOUT = 60.0
+SETTLE_MS, ACTION_SETTLE_MS = 3000, 800
+# A script that clicks, submits or navigates is an action too: a quarter of the real cells act this way.
+JS_ACTION = re.compile(r"\.click\(|\.(?:requestS|s)ubmit\(|dispatchEvent\(|\blocation(?:\.href)?\s*=(?!=)|\blocation\.(?:assign|replace|reload)\(|\bhistory\.(?:back|forward|go)\(")
 
 BLOCKED_MODULES = {"browser_harness", "websockets", "cdp_use", "socket", "subprocess", "ctypes", "importlib", "multiprocessing"}
 BLOCKED_OS = {"system", "popen", "startfile", "execv", "execve", "execl", "execle", "execlp", "execvp", "spawnv", "spawnl",
@@ -332,6 +335,8 @@ class Tab:
         self.lock = threading.RLock()
         self._ax_factory = ax_factory
         self._ax = None
+        self.scripted_at = 0.0
+        self.awaited = 0.0
         self.namespace = self._namespace()
         router.register(self)
 
@@ -425,6 +430,25 @@ class Tab:
     def _emit(self, text):
         self.buffer.append(str(text) + "\n")
 
+    def _await_action(self):
+        """The first read after an action waits for it: a short while for the page to be quiet, longer only while a request it
+        started has no answer. A page that never stops moving costs no more than the action itself allows."""
+        helpers = self._ax
+        acted_at = max(self.scripted_at, helpers.acted_at if helpers is not None and helpers.acted else 0)
+        if acted_at <= self.awaited:
+            return
+        self.awaited = acted_at
+        for cap in (ACTION_SETTLE_MS, SETTLE_MS):
+            left = cap - (ax.now() - acted_at)
+            if left > 0 and (cap == ACTION_SETTLE_MS or self._requesting()):
+                self.ax.settle(cap_ms=left, since=acted_at)
+
+    def _requesting(self):
+        """Whether a request is in flight; one older than 1.5 s is a long poll."""
+        self.router.pump()
+        with self.lock:
+            return any(time.monotonic() - t < 1.5 for t in self.inflight.values())
+
     def _acted(self):
         self.effect = True
         self.ax.acted = True
@@ -440,7 +464,7 @@ class Tab:
                 print(repr(value))
             return None
 
-        def goto(url, settle_ms=3000):
+        def goto(url, settle_ms=SETTLE_MS):
             page_url(url)
             started = ax.now()
             result = tab.cdp("Page.navigate", url=url)
@@ -525,11 +549,13 @@ class Tab:
             if code is None:
                 if len(base_key) != 1:
                     raise ValueError(f"press() takes {', '.join(KEYS)}, one character, or Modifier+key chord")
+                if modifiers == MODIFIERS["Shift"]:
+                    base_key = base_key.upper()
                 code, text = ord(base_key.upper()), base_key
             fields = {"key": base_key if base_key != "Space" else " ", "code": base_key,
                       "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code, "modifiers": modifiers}
             tab.cdp("Input.dispatchKeyEvent", type="rawKeyDown", **fields)
-            if text and not (modifiers & (1 | 2 | 4)):
+            if text and not modifiers & ~MODIFIERS["Shift"]:
                 tab.cdp("Input.dispatchKeyEvent", type="char", text=text, unmodifiedText=text, **fields)
             tab.cdp("Input.dispatchKeyEvent", type="keyUp", **fields)
             tab._acted()
@@ -552,6 +578,9 @@ class Tab:
             return ax.Printed("upload")
 
         def js(expression):
+            tab._await_action()
+            if JS_ACTION.search(expression):
+                tab.scripted_at = ax.now()
             result = tab.cdp("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True, userGesture=True)
             if result.get("exceptionDetails"):
                 details = result["exceptionDetails"]
@@ -582,11 +611,8 @@ class Tab:
         def wait_for_network_idle(timeout=10.0, idle_ms=500):
             deadline = time.monotonic() + timeout
             while True:
-                tab.router.pump()
-                with tab.lock:
-                    busy = any(time.monotonic() - t < 1.5 for t in tab.inflight.values())
-                    quiet = (time.monotonic() - tab.last_net) * 1000 >= idle_ms
-                if not busy and quiet:
+                busy = tab._requesting()
+                if not busy and (time.monotonic() - tab.last_net) * 1000 >= idle_ms:
                     return True
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"network still busy after {timeout}s")
