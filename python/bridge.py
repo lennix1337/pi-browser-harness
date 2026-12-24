@@ -138,14 +138,16 @@ def rest(tab):
         # Below the host's 3 s shutdown grace: a hung page must not get this worker killed before it ends its daemon.
         seen = cdp("Runtime.evaluate", session_id=tab.session, expression="document.visibilityState", _response_timeout=1)
         if seen["result"].get("value") != "hidden":
-            return
+            return False
     cdp("Page.setWebLifecycleState", session_id=tab.session, state="frozen")
+    return True
 
 
 def wake(tab):
     from browser_harness.helpers import cdp
     cdp("Page.setWebLifecycleState", session_id=tab.session, state="active")
     cdp("Emulation.setFocusEmulationEnabled", session_id=tab.session, enabled=True)
+    tab.router.set_resting(tab.session, False)
 
 
 class Worker:
@@ -168,7 +170,7 @@ class Worker:
         from repl import Tab
         router = self._router()
         target, session = request["target"], request["session"]
-        tab = router.tabs.get(session)
+        tab = router.get(session)
         if tab is None:
             if not fresh:
                 self.require_live(target, session)
@@ -217,22 +219,26 @@ class Worker:
             return self.close_tab(request)
         tab = self.tab(request)
         if action == "rest":
-            return rest(tab)
+            frozen = rest(tab)
+            if frozen:
+                tab.router.set_resting(tab.session, True)
+            return frozen
         if request.get("wake"):
             wake(tab)
-        if action == "exec":
-            if not isinstance(request.get("code"), str):
-                raise ValueError("exec needs code")
-            return tab.run(request["code"], on_output)
-        if action == "state":
-            return tab.state(max=request.get("max", 3000))
-        if action == "screenshot":
-            return tab.screenshot(full=bool(request.get("full")), max_width=request.get("maxWidth", 1280))
+        with tab.router.request_active():
+            if action == "exec":
+                if not isinstance(request.get("code"), str):
+                    raise ValueError("exec needs code")
+                return tab.run(request["code"], on_output)
+            if action == "state":
+                return tab.state(max=request.get("max", 3000))
+            if action == "screenshot":
+                return tab.screenshot(full=bool(request.get("full")), max_width=request.get("maxWidth", 1280))
 
     def close_tab(self, request):
         """Closing needs the target, not a live session, so a tab whose session ended can still be closed."""
         from browser_harness.helpers import cdp
-        tab = self.router.tabs.get(request["session"]) if self.router is not None else None
+        tab = self.router.get(request["session"]) if self.router is not None else None
         if tab is not None:
             if tab.target != request["target"]:
                 raise ValueError("session belongs to another tab")
@@ -241,14 +247,17 @@ class Worker:
 
     def close_all(self):
         if self.router is not None:
-            for tab in list(self.router.tabs.values()):
-                # After this session no one can act on its tabs: they stay open for a person, at rest.
-                with contextlib.suppress(Exception):
-                    rest(tab)
-                try:
-                    tab.close()
-                except Exception:
-                    pass
+            try:
+                for tab in self.router.snapshot():
+                    # After this session no one can act on its tabs: they stay open for a person, at rest.
+                    with contextlib.suppress(Exception):
+                        rest(tab)
+                    try:
+                        tab.close()
+                    except Exception:
+                        pass
+            finally:
+                self.router.stop()
 
     def release_daemon(self):
         """The session's own daemon ends with its worker; a daemon nobody reads only holds a browser connection open."""
