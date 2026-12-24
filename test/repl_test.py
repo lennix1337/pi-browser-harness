@@ -848,5 +848,84 @@ class RouterLifecycleAndConcurrency(unittest.TestCase):
         self.assertIsNone(tab_ref())
 
 
+class Interception(unittest.TestCase):
+    def _mock_socket(self, refuse_enable=False, error_code=None, error_message="secret cdp text"):
+        import json
+        import queue
+
+        class MockSocket:
+            def __init__(self):
+                self.incoming = queue.Queue()
+                self.closed = False
+
+            def send(self, raw):
+                msg = json.loads(raw)
+                if msg["method"] == "Target.attachToTarget":
+                    reply = {"id": msg["id"], "result": {"sessionId": "owned-session"}}
+                elif msg["method"] == "Fetch.enable" and refuse_enable:
+                    err = {"message": error_message, "data": "secret data"}
+                    if error_code is not None:
+                        err["code"] = error_code
+                    reply = {"id": msg["id"], "error": err}
+                else:
+                    reply = {"id": msg["id"], "result": {}}
+                self.incoming.put(json.dumps(reply))
+
+            def __iter__(self):
+                while True:
+                    value = self.incoming.get()
+                    if value is None:
+                        return
+                    yield value
+
+            def close(self):
+                self.closed = True
+                self.incoming.put(None)
+
+        return MockSocket()
+
+    def test_intercept_invalid_rules_returns_error_with_field_details(self):
+        _, _, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+        self.addCleanup(tab.close)
+        result = tab.run(
+            "valid = {'match': {'urlPattern': 'http://localhost:1234/*'}, 'edit': {'method': 'PUT'}}\n"
+            "intercept([valid, {'match': {'urlPattern': 'http://localhost:1234'}, 'edit': {'method': 'PUT'}}])"
+        )
+        self.assertEqual(result["status"], "error")
+        self.assertIn("ValueError", result["error"])
+        self.assertIn("rules[1].match.urlPattern", result["error"])
+        self.assertIsNone(tab.interceptor)
+
+    def test_intercept_failed_setup_returns_error_not_outcome_uncertain(self):
+        _, _, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+        self.addCleanup(tab.close)
+        socket = self._mock_socket(refuse_enable=True, error_code=-32602, error_message="sensitive enable failure")
+        with patch("websockets.sync.client.connect", return_value=socket):
+            result = tab.run(
+                "intercept([{'match': {'urlPattern': 'http://localhost:1234/*'}, 'edit': {'method': 'PUT'}}])"
+            )
+        self.assertEqual(result["status"], "error")
+        self.assertIn("RuntimeError", result["error"])
+        self.assertIn("Fetch.enable", result["error"])
+        self.assertIn("-32602", result["error"])
+        self.assertNotIn("sensitive", result["error"])
+        self.assertNotIn("secret", result["error"])
+        self.assertTrue(socket.closed)
+        self.assertIsNone(tab.interceptor)
+
+    def test_intercept_success_sets_effect_so_later_error_is_outcome_uncertain(self):
+        _, _, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+        self.addCleanup(tab.close)
+        socket = self._mock_socket()
+        with patch("websockets.sync.client.connect", return_value=socket):
+            result = tab.run(
+                "intercept([{'match': {'urlPattern': 'http://localhost:1234/*'}, 'edit': {'method': 'PUT'}}])\n"
+                "raise RuntimeError('after setup')"
+            )
+        self.assertEqual(result["status"], "outcome_uncertain")
+        self.assertIn("after setup", result["error"])
+        self.assertIsNotNone(tab.interceptor)
+
+
 if __name__ == "__main__":
     unittest.main()
