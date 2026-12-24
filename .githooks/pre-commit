@@ -4,4 +4,5 @@ set -eu
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
-exec node scripts/lint-comments.mjs
+node scripts/lint-comments.mjs
+npx --no-install tsc --noEmit
