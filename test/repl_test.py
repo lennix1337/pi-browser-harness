@@ -90,14 +90,14 @@ class Guard(unittest.TestCase):
         for code in ["import browser_harness", "from browser_harness import helpers", "import websockets", "import cdp_use.client",
                      "import socket", "import subprocess", "from subprocess import run", "import ctypes", "from os import system",
                      "_send({'meta': 'x'})", "import os\nos.system('calc')", "__import__('socket')", "import importlib",
-                     "import sys", "from sys import modules", "import pty", "import os as o\nref = o.system",
+                     "import pty", "import os as o\nref = o.system",
                      "import os\no = os\no.system('id')", "from os import *", "from os import posix_spawnp",
                      "import os\nos.execvpe('sh', ['sh'], {})"]:
             with self.subTest(code=code), self.assertRaises(repl.Refused):
                 repl.check_code(code)
 
     def test_ordinary_cells_pass(self):
-        for code in ["import json, re, time", "x = 1\nx + 1", "from urllib.parse import quote", "import os\nos.environ.get('A')",
+        for code in ["import json, re, time", "import contextlib, io, sys\nsys.stdout", "x = 1\nx + 1", "from urllib.parse import quote", "import os\nos.environ.get('A')",
                      "import os as o\no.environ.get('A')", "import os as o\no.path.join('a', 'b')"]:
             repl.check_code(code)
 
@@ -108,10 +108,10 @@ class Guard(unittest.TestCase):
         self.assertIn("subprocess", result["error"])
         self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set(), "only the tab's url is read")
 
-    def test_sys_modules_and_cross_cell_os_aliases_are_refused(self):
+    def test_helpers_through_sys_modules_and_cross_cell_os_aliases_are_refused(self):
         harness, _, tab = make_tab(self)
         res = tab.run('import sys\nh = sys.modules["browser_harness.helpers"]\nh.cdp("Target.getTargets")\n')
-        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["status"], "error", "sys itself is ordinary; the browser helper it reaches is guarded")
         self.assertIn("refused", res["error"])
         self.assertEqual(tab.run("import os as o\no.environ.get('PATH')")["status"], "ok")
         alias_res = tab.run("o.system('id')")
