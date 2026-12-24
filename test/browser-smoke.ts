@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BridgeSession } from '../src/bridge-worker.ts';
+import { installation } from '../src/client.ts';
 import { Controller } from '../src/controller.ts';
 import { load } from './loader.ts';
 
@@ -41,7 +42,7 @@ const { tool, shutdown, cleanup } = await load();
 let endpoint: string, mainTab: string | undefined, sentinel: string | undefined, crashTab: string | undefined;
 const crashBridge = new BridgeSession();
 const crashController = new Controller((request, signal) => crashBridge.send(request, signal));
-const observations: Record<string, unknown> = { upstream: 'browser-harness 0.1.16', externalInference: 0 };
+const observations: Record<string, unknown> = { upstream: installation().version, externalInference: 0 };
 async function call(who: string, args: any) {
   const result = await tool.execute('smoke-' + who, args, undefined, undefined, owner(who));
   assert.equal(result.isError, false, JSON.stringify(result.details));
@@ -179,11 +180,12 @@ try {
   assert.equal((await crashFetch()).body, 'original', 'worker death releases interception without replay or hung requests');
   assert.match(await crashCell('print(intercept_status()["active"])'), /False/);
   assert.equal(received.length, 9, 'every fixture fetch reaches the server exactly once, never replayed');
-  // external: Ending the worker daemon also ends its CDP session.
+  // external: Ending the worker daemon also ends its CDP session; the tab and its page stay.
+  await crashCell('js("window.kept = 7")');
   assert.deepEqual(await crashBridge.close(), { ended: 1, killed: 0 });
-  const ended = await crashController.execute({ action: 'exec', tab: crashTab, code: '1' });
-  assert.equal(ended.isError, true);
-  assert.match(JSON.stringify(ended.value), /ended with its bridge worker/);
+  const joined = await crashController.execute({ action: 'exec', tab: crashTab, code: 'js("window.kept")' });
+  assert.equal(joined.value.output, '7\n', JSON.stringify(joined.value));
+  assert.match(joined.value.note, /made again: same tab and page, variables lost/);
   assert.equal((await crashController.execute({ action: 'close', tab: crashTab })).isError, false);
   crashTab = undefined;
 

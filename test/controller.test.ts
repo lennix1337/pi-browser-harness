@@ -29,6 +29,7 @@ test('status is read-only; rejects unowned tabs and invalid actions before trans
     const response = await controller.execute({ action, tab: 'personal', ...(action === 'exec' ? { code: '1' } : {}) });
     assert.equal(response.isError, true);
     assert.equal(response.value.status, 'invalid_input');
+    assert.match(response.value.message, /not owned by this Pi session/);
   }
   for (const args of [{ action: 'unknown' }, { action: 'status', tab: 'personal' }]) assert.equal((await controller.execute(args)).isError, true);
   assert.deepEqual(calls, []);
@@ -149,7 +150,7 @@ test('failed open+goto preserves the created identity', async () => {
   });
   const result = await controller.execute({ action: 'open', url: 'https://example.com' });
   assert.equal(result.isError, true); assert.equal(result.value.status, 'outcome_uncertain');
-  assert.deepEqual(result.value.tabs, ['new-owned']); assert.equal(calls, 2);
+  assert.equal(result.value.tab, 'new-owned'); assert.equal(calls, 2);
 });
 
 test('failed close retains ownership; undefined close response cannot pretend success', async () => {

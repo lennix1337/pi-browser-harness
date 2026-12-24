@@ -14,6 +14,8 @@ Severity: P1 wrong behaviour with real impact, P2 wrong behaviour in a reachable
 | `open` returns `{target, session}` | unknown | owned | identity recorded **before** the follow-up navigate, so a failed navigate still leaves an owned tab (tested) |
 | `close` returns `{success: true}` | owned | unknown | any other reply throws and the tab stays owned |
 | `close` fails with CDP "No target with given id" | owned | unknown | **new**: the browser no longer has the tab |
+| page action finds the target gone (closed by a person, by its page or by section 6) | owned | unknown | the reply says so |
+| page action finds the session gone (daemon or tunnel ended) | owned | owned | attached again by the same target ID, with a new session; `note` in the reply |
 | page action on a tab not in the map | unknown | unknown | rejected before transport ("never adopt personal tabs") |
 
 - **Invariants:** at most 16 owned tabs; every page action carries the endpoint, target and session recorded at open; one controller per Pi session id (`src/index.ts` `sessions`, at most 32).
@@ -52,6 +54,11 @@ Severity: P1 wrong behaviour with real impact, P2 wrong behaviour in a reachable
 ## 5. Result receipts (`Controller.receipts`)
 
 FIFO of 8 results; unknown or expired receipts and bad offsets are errors, not empty reads. Explicit and tested. No findings.
+
+## 6. Tab record (`src/tabs.ts`, `tabs/<target>.json` in the state folder)
+
+- **States per tab:** absent -> recorded by `open` (endpoint or ssh host; the file's mtime is the last action) -> absent when `close` succeeds or the tab went 24 hours without an action.
+- **Transitions:** the extension's minute check asks the browser to close each tab past the window (`/json/close/<target>`); on another PC, only one still at the address the last action left it at, because a person may have gone on with it. Closed, unknown there, or a loopback browser that refuses connections: the record goes. Any other answer, such as another PC that is off: the record stays and is looked at again a day later. Tabs without a record are never closed.
 
 ## Summary
 

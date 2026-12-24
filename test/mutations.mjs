@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, cpSync, symlinkSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync, cpSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -37,7 +37,9 @@ const mutants = [
   ['daemon-name', 'python/bridge.py', 'BU_NAME=daemon_name(),', 'BU_NAME="pi",', 'test/bridge_test.py'],
   ['redirect', 'python/bridge.py', 'raise ValueError("CDP redirects refused before following")', 'return None', 'test/bridge_test.py'],
   ['background-focus', 'python/bridge.py', 'cdp("Emulation.setFocusEmulationEnabled", session_id=session, enabled=True)', 'pass', 'test/bridge_test.py'],
-  ['stale-session', 'python/bridge.py', 'self.require_live(target, session)', 'pass', 'test/bridge_test.py'],
+  ['stale-session', 'python/bridge.py', 'if not fresh and not self.live(session):', 'if False:', 'test/bridge_test.py'],
+  ['unused-tab-window', 'src/tabs.ts', 'if (now - statSync(this.file(tab)).mtimeMs < CLOSE_AFTER_MS) continue;', '', 'test/tabs.test.ts'],
+  ['ssh-name', 'src/tunnel.ts', 'if (!/^[A-Za-z0-9][\\w.@-]*$/.test(host))', 'if (false)', 'test/tabs.test.ts'],
   ['vendored-ax-pin', 'python/ax.py', 'Same names, defaults, waits and printed text as Pi.', 'Same names, defaults, waits and printed text as Pi!', 'test/vendor_test.py'],
   ['intercept-limit', 'python/interception.py', "self.counts[index] >= rule.get('maxMatches', 1)", 'False', 'test/interception_test.py'],
   ['intercept-origin', 'python/interception.py', "if 'url' in e and origin(e['url']) != origin(req['url']):", 'if False:', 'test/interception_test.py'],
@@ -45,22 +47,31 @@ const mutants = [
   ['intercept-resource-type', 'python/interception.py', "('resourceType' in m and m['resourceType'] != event.get('resourceType'))", 'False', 'test/interception_test.py'],
   ['intercept-session', 'python/interception.py', "message.get('method') == 'Fetch.requestPaused' and message.get('sessionId') == self.session", "message.get('method') == 'Fetch.requestPaused'", 'test/interception_test.py'],
 ];
-for (const [name, file, before, after, testFile = 'test/controller.test.ts'] of mutants) {
-  const home = mkdtempSync(join(tmpdir(), 'pi-browser-mutant-'));
+function run(testFile, change = () => {}) {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'pi-browser-mutant-')));
   try {
-    for (const dir of ['src', 'test', 'scripts', 'python']) cpSync(join(root, dir), join(home, dir), { recursive: true });
+    for (const path of ['src', 'test', 'scripts', 'python', 'pyproject.toml']) cpSync(join(root, path), join(home, path), { recursive: true });
     writeFileSync(join(home, 'package.json'), '{"type":"module"}');
     symlinkSync(join(root, 'node_modules'), join(home, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+    change(home);
+    const result = testFile.endsWith('.py')
+      ? spawnSync(join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'), [testFile], { cwd: home, encoding: 'utf8', timeout: 30000 })
+      : spawnSync(process.execPath, ['--import', 'tsx', '--test', testFile], { cwd: home, encoding: 'utf8', timeout: 30000 });
+    return { status: result.status, output: result.stdout + result.stderr };
+  } finally { rmSync(home, { recursive: true, force: true }); }
+}
+function assertPassesWithoutMutation(testFile) {
+  const { status, output } = run(testFile);
+  if (status !== 0) throw new Error(testFile + ': fails without a mutation, so its mutants would all look killed; ' + output.slice(-2000));
+}
+new Set(mutants.map(([, , , , testFile = 'test/controller.test.ts']) => testFile)).forEach(assertPassesWithoutMutation);
+for (const [name, file, before, after, testFile = 'test/controller.test.ts'] of mutants) {
+  const { status, output } = run(testFile, home => {
     const path = join(home, file), source = readFileSync(path, 'utf8');
     if (source.split(before).length !== 2) throw new Error(name + ': ambiguous mutation anchor');
     writeFileSync(path, source.replace(before, after));
-    const pythonTest = testFile.endsWith('.py');
-    const result = pythonTest
-      ? spawnSync(join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'), [testFile], { cwd: home, encoding: 'utf8', timeout: 30000 })
-      : spawnSync(process.execPath, ['--import', 'tsx', '--test', testFile], { cwd: home, encoding: 'utf8', timeout: 30000 });
-    const output = result.stdout + result.stderr;
-    if (result.status !== 1 || !/AssertionError|ERR_ASSERTION/.test(output)) throw new Error(name + ': not killed by assertion; ' + output.slice(-2000));
-    console.log(name + ': killed by assertion');
-  } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+  if (status !== 1 || !/AssertionError|ERR_ASSERTION/.test(output)) throw new Error(name + ': not killed by assertion; ' + output.slice(-2000));
+  console.log(name + ': killed by assertion');
 }
 console.log(`${mutants.length}/${mutants.length} boundary mutants killed`);

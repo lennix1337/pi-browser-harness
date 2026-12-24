@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -45,9 +45,18 @@ function head(): string | undefined {
   catch { return undefined; }
 }
 
+/** The browser-harness in .venv. A pull moves the pin in pyproject.toml, never what is installed: `outdated` says so until the setup runs. */
+export function runtime(home = root): { version?: string; outdated?: string } {
+  const pin = readFileSync(join(home, 'pyproject.toml'), 'utf8').match(/"browser-harness==([^"]+)"/)?.[1];
+  const packages = join(home, '.venv', process.platform === 'win32' ? 'Lib' : 'lib/python3.12', 'site-packages');
+  const found = existsSync(packages) ? readdirSync(packages).map(name => name.match(/^browser_harness-(.+)\.dist-info$/)?.[1]).find(Boolean) : undefined;
+  return { ...(found ? { version: `browser-harness ${found}` } : {}),
+    ...(found && found !== pin ? { outdated: `browser-harness ${pin} is pinned but ${found} is installed: run cd ${home} && npm run setup` } : {}) };
+}
+
 export function installation() {
   const sha = head();
-  return { root: realpathSync.native(root), ...(sha ? { head: sha } : {}), installed: existsSync(python), version: 'browser-harness 0.1.16',
+  return { root: realpathSync.native(root), ...(sha ? { head: sha } : {}), installed: existsSync(python), ...runtime(),
     defaultEndpoint: endpoint(), runtimeHome: runtimeHome(),
     setup: `cd ${root} && npm run setup`, start: `cd ${root} && npm run browser -- start`,
     scope: 'Owned tabs only; status never attaches or launches (it only asks each owned tab\'s browser /json/version). Local CDP. No cloud, telemetry or recordings.' };

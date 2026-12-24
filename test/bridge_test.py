@@ -167,14 +167,14 @@ class Serve(unittest.TestCase):
             self.assertIn(("Target.closeTarget", None, {"targetId": "owned"}), calls)
             self.assertEqual(outbox[3]["result"]["status"], "error", "variables did not survive the close")
 
-    def test_a_session_that_ended_with_its_bridge_is_named_as_such_and_its_tab_can_still_be_closed(self):
+    def test_a_tab_whose_connection_ended_is_joined_again_by_its_own_id_and_can_still_be_closed(self):
         gone = RuntimeError("{'code': -32001, 'message': 'Session with given id not found.'}")
         with tempfile.TemporaryDirectory() as root:
             close = {"id": 2, "action": "close", "endpoint": ENDPOINT, "target": "owned", "session": "s"}
-            answers = {**self.page, "Runtime.evaluate": gone, "Target.closeTarget": {"success": True}}
+            answers = {**self.page, "Runtime.evaluate": gone, "Target.attachToTarget": {"sessionId": "s2"}, "Target.closeTarget": {"success": True}}
             _, outbox, calls, _ = self.run_worker([self.hello, self.cell(1, "n = 1"), close], root, answers)
-            self.assertFalse(outbox[1]["ok"])
-            self.assertIn("ended with its bridge worker", outbox[1]["error"])
+            self.assertEqual((outbox[1]["result"]["status"], outbox[1]["result"]["session"], outbox[1]["result"]["kept"]), ("ok", "s2", False))
+            self.assertIn(("Target.attachToTarget", None, {"targetId": "owned", "flatten": True}), calls, "never another tab")
             self.assertEqual(outbox[2]["result"], {"success": True})
             self.assertIn(("Target.closeTarget", None, {"targetId": "owned"}), calls)
 

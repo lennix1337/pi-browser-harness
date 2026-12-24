@@ -10,7 +10,7 @@ test('fresh Pi settings discover the packaged tool/skill and execute native read
     const result = await tool.execute('status', {}, undefined, undefined, { sessionManager: { getSessionId: () => 'fresh-browser' } } as any);
     assert.equal(result.isError, false);
     assert.deepEqual((result.details as any).tabs, []);
-    assert.equal((result.details as any).version, 'browser-harness 0.1.16');
+    assert.match((result.details as any).version, /^browser-harness \d+\.\d+/);
   } finally { cleanup(); }
 });
 
@@ -50,7 +50,7 @@ test('tool description, schema defaults, and migration hints stay aligned with p
     const controllerSource = read('../src/controller.ts');
     const namespaceBlock = replSource.match(/return\s*\{"__name__":\s*"__cell__"[\s\S]*?\}/);
     assert.ok(namespaceBlock, 'python/repl.py should return the __cell__ namespace dict');
-    const nonHelpers = new Set(['__name__', '__builtins__', '__bu_echo', 'json', 're', 'time', 'math']);
+    const nonHelpers = new Set(['__name__', '__builtins__', '__bu_echo', '__bu_state', 'json', 're', 'time', 'math']);
     const exposedHelpers = [...namespaceBlock[0].matchAll(/"([a-zA-Z0-9_]+)":/g)]
       .map(match => match[1])
       .filter(name => !nonHelpers.has(name));
