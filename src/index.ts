@@ -5,10 +5,11 @@ import { BridgeSession, type Options as BridgeOptions } from './bridge-worker.ts
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { root } from './client.ts';
-import { activity, closeIdle, record, startShared, touch } from '../scripts/browser.mjs';
+import { activity, closeIdle, record, startShared, tabs, touch } from '../scripts/browser.mjs';
+import { TabRecord } from './tabs.ts';
 
 /** The isolated browser closes after this long without a page action; 0 keeps it open. */
-export interface IdleOptions { minutes?: number; everyMs?: number; record?: string; activity?: string }
+export interface IdleOptions { minutes?: number; everyMs?: number; record?: string; activity?: string; tabs?: string }
 export interface ExtensionOptions { bridge?: BridgeOptions; idle?: IdleOptions }
 
 /** A tab without an action for this long rests: only then, so an upload or a page that is still working is not cut. */
@@ -45,19 +46,23 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
 
   const bridges = new Map<string, BridgeSession>();
   const idle = { minutes: options.idle?.minutes ?? idleMinutes(), file: options.idle?.record ?? record, used: options.idle?.activity ?? activity };
+  const opened = new TabRecord(options.idle?.tabs ?? tabs);
   // external: An idle browser retains multiple processes until it is closed.
   let checking = false;
   const check = async () => {
     if (checking) return;
     checking = true;
-    try { await closeIdle(idle.file, idle.used, idle.minutes * 60_000); }
+    try {
+      await opened.closeUnused();
+      if (idle.minutes > 0) await closeIdle(idle.file, idle.used, idle.minutes * 60_000);
+    }
     catch {
       // external: An unclassified probe failure does not prove that the browser is idle.
     }
     finally { checking = false; }
   };
   const timer = setInterval(() => {
-    if (idle.minutes > 0) void check();
+    void check();
     for (const controller of sessions.values()) void controller.rest(REST_AFTER_MS);
   }, options.idle?.everyMs ?? 60_000);
   timer.unref();
@@ -68,13 +73,14 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
   });
   pi.registerTool({
     name: 'browser_harness', label: 'Browser Harness',
-    description: 'Browser control. open: owned tab (default browser.json). exec: Python cell (vars persist/tab). Helpers: goto(url) state() click(id) type(id,text) press(key) scroll(dy) upload(id,path) js(expr) webmcp_tools() webmcp_call(name, args) wait_for(x) wait_for_network_idle() network(**criteria) network_detail(id) network_body(id) intercept(rules) intercept_status() intercept_stop() dialog(accept) screenshot() cdp(m,**p). Actions wait (no time.sleep) & print [id] role "name" state. read pages output. Owned tabs only. See pi-browser-harness skill.',
+    description: 'Browser control. open: owned tab, here or on another PC (host). exec: Python cell (vars persist/tab). Helpers: goto(url) state() click(id) type(id,text) press(key) scroll(dy) upload(id,path) js(expr) webmcp_tools() webmcp_call(name, args) wait_for(x) wait_for_network_idle() network(**criteria) network_detail(id) network_body(id) intercept(rules) intercept_status() intercept_stop() dialog(accept) screenshot() cdp(m,**p). Actions wait (no time.sleep) & print state: [id] role "name". read pages output. See its skill.',
     parameters: Type.Object({
       action: Type.Optional(Type.Unsafe<string>({ type: 'string', enum: ['status', 'open', 'exec', 'state', 'screenshot', 'close', 'read'], default: 'status', description: 'action' })),
       endpoint: Type.Optional(Type.String({ description: 'open: loopback CDP, default browser.json' })),
+      host: Type.Optional(Type.String({ description: 'open: ssh name' })),
       tab: Type.Optional(Type.String({ description: 'tab ID' })),
-      url: Type.Optional(Type.String({ maxLength: 8192, description: 'open: URL' })),
-      code: Type.Optional(Type.String({ minLength: 1, maxLength: 65536, description: 'exec: Python' })),
+      url: Type.Optional(Type.String({ description: 'open: URL' })),
+      code: Type.Optional(Type.String({ maxLength: 65536, description: 'exec: Python' })),
       timeout: Type.Optional(Type.Number({ minimum: 1, maximum: 300, default: 30, description: 'exec: s' })),
       max: Type.Optional(Type.Integer({ minimum: 100, maximum: 20000, default: 3000, description: 'state: chars' })),
       full: Type.Optional(Type.Boolean({ description: 'shot: full' })),
@@ -96,6 +102,10 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
       if (busy) used();
       const result = await controller.execute(params, signal, text => update?.({ content: [{ type: 'text', text: text.length > 1500 ? `...${text.slice(-1500)}` : text }], details: { status: 'running' } }));
       if (busy) used();
+      const { tab, endpoint, host } = result.value;
+      if (params.action === 'open' && tab) opened.opened(tab, { endpoint, ...(host ? { host } : {}) });
+      else if (params.action === 'close' && !result.isError) opened.closed(params.tab!);
+      else if (busy && params.tab) opened.used(params.tab);
       const content: ({ type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string })[] = [{ type: 'text', text: render(result.value) }];
       if (result.image) content.push({ type: 'image', mimeType: result.mimeType ?? 'image/jpeg', data: result.image });
       return { content, details: result.value, isError: result.isError };

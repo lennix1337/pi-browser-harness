@@ -10,6 +10,8 @@ const home = process.env.PI_BROWSER_HARNESS_HOME ?? join(homedir(), '.cache', 'p
 export const record = join(home, 'browser.json');
 /** Touched by every browser_harness page action; its mtime is the browser's last use. */
 export const activity = join(home, 'last-used');
+/** One file per tab `browser_harness` opened and did not close yet. */
+export const tabs = join(home, 'tabs');
 export async function version(endpoint) {
   const res = await fetch(endpoint + '/json/version', { signal: AbortSignal.timeout(1500), redirect: 'error' });
   if (!res.ok) throw new Error('CDP version HTTP ' + res.status);

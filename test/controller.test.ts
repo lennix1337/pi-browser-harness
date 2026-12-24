@@ -149,7 +149,7 @@ test('failed open+goto preserves the created identity', async () => {
   });
   const result = await controller.execute({ action: 'open', url: 'https://example.com' });
   assert.equal(result.isError, true); assert.equal(result.value.status, 'outcome_uncertain');
-  assert.deepEqual(result.value.tabs, ['new-owned']); assert.equal(calls, 2);
+  assert.equal(result.value.tab, 'new-owned'); assert.equal(calls, 2);
 });
 
 test('failed close retains ownership; undefined close response cannot pretend success', async () => {

@@ -180,11 +180,12 @@ try {
   assert.equal((await crashFetch()).body, 'original', 'worker death releases interception without replay or hung requests');
   assert.match(await crashCell('print(intercept_status()["active"])'), /False/);
   assert.equal(received.length, 9, 'every fixture fetch reaches the server exactly once, never replayed');
-  // external: Ending the worker daemon also ends its CDP session.
+  // external: Ending the worker daemon also ends its CDP session; the tab and its page stay.
+  await crashCell('js("window.kept = 7")');
   assert.deepEqual(await crashBridge.close(), { ended: 1, killed: 0 });
-  const ended = await crashController.execute({ action: 'exec', tab: crashTab, code: '1' });
-  assert.equal(ended.isError, true);
-  assert.match(JSON.stringify(ended.value), /ended with its bridge worker/);
+  const joined = await crashController.execute({ action: 'exec', tab: crashTab, code: 'js("window.kept")' });
+  assert.equal(joined.value.output, '7\n', JSON.stringify(joined.value));
+  assert.match(joined.value.note, /made again: same tab and page, variables lost/);
   assert.equal((await crashController.execute({ action: 'close', tab: crashTab })).isError, false);
   crashTab = undefined;
 

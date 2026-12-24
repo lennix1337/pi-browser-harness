@@ -50,7 +50,7 @@ test('tool description, schema defaults, and migration hints stay aligned with p
     const controllerSource = read('../src/controller.ts');
     const namespaceBlock = replSource.match(/return\s*\{"__name__":\s*"__cell__"[\s\S]*?\}/);
     assert.ok(namespaceBlock, 'python/repl.py should return the __cell__ namespace dict');
-    const nonHelpers = new Set(['__name__', '__builtins__', '__bu_echo', 'json', 're', 'time', 'math']);
+    const nonHelpers = new Set(['__name__', '__builtins__', '__bu_echo', '__bu_state', 'json', 're', 'time', 'math']);
     const exposedHelpers = [...namespaceBlock[0].matchAll(/"([a-zA-Z0-9_]+)":/g)]
       .map(match => match[1])
       .filter(name => !nonHelpers.has(name));

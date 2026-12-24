@@ -126,6 +126,23 @@ REMOVED = {"navigate", "inspect", "click", "type", "evaluate", "network", "inter
 DOMAINS = ("Page", "Network", "DOM", "Runtime")
 
 
+PROFILE_JS = "document.querySelector('#profile_path')?.textContent"
+
+
+def profile_of(target, session):
+    """The folder name of the browser profile a new tab is in, such as "Profile 1": CDP opens tabs in the one whose window was
+    used last, and only chrome://version names it. None when the browser does not say."""
+    from browser_harness.helpers import cdp
+    cdp("Page.navigate", session_id=session, url="chrome://version")
+    deadline, path = time.monotonic() + 2, ""
+    while not path and time.monotonic() < deadline:
+        with contextlib.suppress(RuntimeError):  # the page is changing
+            path = cdp("Runtime.evaluate", session_id=session, expression=PROFILE_JS, returnByValue=True)["result"].get("value") or ""
+        time.sleep(0.02)
+    cdp("Page.navigate", session_id=session, url="about:blank")
+    return re.split(r"[\\/]", path.strip())[-1] or None
+
+
 def rest(tab):
     """Stop a tab nobody acts on. The page and its state stay; `wake` or a person selecting the tab resumes it.
 
@@ -135,7 +152,7 @@ def rest(tab):
     cdp("Emulation.setFocusEmulationEnabled", session_id=tab.session, enabled=False)
     # The front tab of a window stays visible. On a desktop a person may be reading it. A Linux host is a server: its
     # virtual display has no reader, and a front tab there draws at full rate for days.
-    if sys.platform != "linux":
+    if sys.platform != "linux" or tab.away:
         # Below the host's 3 s shutdown grace: a hung page must not get this worker killed before it ends its daemon.
         seen = cdp("Runtime.evaluate", session_id=tab.session, expression="document.visibilityState", _response_timeout=1)
         if seen["result"].get("value") != "hidden":
@@ -158,6 +175,7 @@ class Worker:
         self.endpoint = endpoint
         self.start_router = start_router
         self.router = None
+        self.daemon = None
 
     def _router(self):
         if self.router is None:
@@ -171,78 +189,105 @@ class Worker:
         from repl import Tab
         router = self._router()
         target, session = request["target"], request["session"]
-        tab = router.get(session)
-        if tab is None:
-            if not fresh:
-                self.require_live(target, session)
-            tab = Tab(router, self.endpoint, target, session, ws_url=lambda: verify_endpoint(self.endpoint))
-        elif tab.target != target:
+        if (known := router.get(session)) is not None and known.target != target:
             raise ValueError("session belongs to another tab")
+        tab = self.held(target)
+        if tab is not None and tab.ended:
+            tab.join(self.attach(target))
+        if tab is None:
+            if not fresh and not self.live(session):
+                session = self.attach(target)
+            tab = Tab(router, self.endpoint, target, session, ws_url=lambda: verify_endpoint(self.endpoint), away=bool(request.get("host")))
         return tab
 
-    def require_live(self, target, session):
-        """A session lives and dies with the daemon connection that attached it; one that ended with its bridge never comes back."""
+    def renew(self):
+        """A daemon that ended with its browser connection took every session with it; the tabs stay in the browser."""
+        from browser_harness import _ipc
+        daemon = _ipc.identify(daemon_name())
+        if self.daemon not in (None, daemon) and self.router is not None:
+            for tab in self.router.snapshot():
+                tab.ended = True
+        self.daemon = daemon
+
+    def held(self, target):
+        return next((tab for tab in self.router.snapshot() if tab.target == target), None) if self.router is not None else None
+
+    def live(self, session):
+        """A session lives and dies with the daemon connection that attached it: a lost browser connection ends it, not the tab."""
         from browser_harness.helpers import cdp
+        from repl import FREED, SESSION_ENDED, free_tab
         try:
             cdp("Runtime.evaluate", session_id=session, expression="1", _response_timeout=5)
+        except TimeoutError:
+            if free_tab(cdp, session) == "hung":
+                raise RuntimeError(FREED["hung"]) from None
         except Exception as error:
-            if "Session with given id not found" in str(error):
-                raise RuntimeError("the tab's CDP session ended with its bridge worker; close this tab and open a new one") from None
+            if SESSION_ENDED in str(error):
+                return False
             raise
+        return True
 
-    def open(self):
+    def attach(self, target):
+        """A new session on one exact tab of this tool, never on another one."""
         from browser_harness.helpers import cdp
         from repl import WEBMCP_SHIM_JS
+        session = cdp("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
+        for domain in DOMAINS:
+            cdp(domain + ".enable", session_id=session)
+        # A hidden tab runs chained timers about once a second; telling the page it has focus keeps it a background
+        # tab (never brought to the front) whose timers, waits and visibility behave like a foreground one.
+        cdp("Emulation.setFocusEmulationEnabled", session_id=session, enabled=True)
+        cdp("Page.addScriptToEvaluateOnNewDocument", session_id=session, source=WEBMCP_SHIM_JS)
+        return session
+
+    def open(self, host=None):
+        from browser_harness.helpers import cdp
         target = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]
         try:
-            session = cdp("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
-            for domain in DOMAINS:
-                cdp(domain + ".enable", session_id=session)
-            # A hidden tab runs chained timers about once a second; telling the page it has focus keeps it a background
-            # tab (never brought to the front) whose timers, waits and visibility behave like a foreground one.
-            cdp("Emulation.setFocusEmulationEnabled", session_id=session, enabled=True)
-            cdp("Page.addScriptToEvaluateOnNewDocument", session_id=session, source=WEBMCP_SHIM_JS)
+            session = self.attach(target)
+            profile = profile_of(target, session) if host else None
         except Exception:
             try:
                 cdp("Target.closeTarget", targetId=target)
             finally:
                 raise
-        self.tab({"target": target, "session": session}, fresh=True)
-        return {"target": target, "session": session}
+        self.tab({"target": target, "session": session, "host": host}, fresh=True)
+        return {"target": target, "session": session, **({"profile": profile} if profile else {})}
 
     def dispatch(self, request, on_output=None):
         action = request.get("action")
         if action == "open":
-            return self.open()
+            return self.open(request.get("host"))
         if action not in {"exec", "state", "screenshot", "close", "rest"}:
             raise ValueError("Unknown action")
         if action == "close":
             return self.close_tab(request)
+        kept = self.held(request["target"]) is not None
         tab = self.tab(request)
         if action == "rest":
             frozen = rest(tab)
             if frozen:
                 tab.router.set_resting(tab.session, True)
             return frozen
+        tab.deadline = time.monotonic() + request.get("timeout", {"state": 30, "screenshot": 80}.get(action, 30))
         if request.get("wake"):
             wake(tab)
         with tab.router.request_active():
             if action == "exec":
                 if not isinstance(request.get("code"), str):
                     raise ValueError("exec needs code")
-                return tab.run(request["code"], on_output)
-            if action == "state":
-                return tab.state(max=request.get("max", 3000))
-            if action == "screenshot":
-                return tab.screenshot(full=bool(request.get("full")), max_width=request.get("maxWidth", 1280))
+                result = tab.run(request["code"], on_output)
+            elif action == "state":
+                result = tab.state(max=request.get("max", 3000))
+            else:
+                result = tab.screenshot(full=bool(request.get("full")), max_width=request.get("maxWidth", 1280))
+        return {**result, "session": tab.session, "kept": kept}  # another session than asked: the tab was attached again
 
     def close_tab(self, request):
         """Closing needs the target, not a live session, so a tab whose session ended can still be closed."""
         from browser_harness.helpers import cdp
-        tab = self.router.get(request["session"]) if self.router is not None else None
+        tab = self.held(request["target"])
         if tab is not None:
-            if tab.target != request["target"]:
-                raise ValueError("session belongs to another tab")
             tab.close()
         return cdp("Target.closeTarget", targetId=request["target"])
 
@@ -345,6 +390,7 @@ def serve(read, write, start_router=False):
                 if request.get("action") in REMOVED:
                     raise ValueError(f"removed action {request['action']}; use exec (click(id), type(id, text), js(expr), goto(url), network(...)) or state")
                 prepare(endpoint)
+                worker.renew()
                 write({"id": request.get("id"), "ok": True, "result": worker.dispatch(request, progress_to(write, request.get("id")))})
             except Exception as error:
                 write({"id": request.get("id") if isinstance(request, dict) else None, "ok": False, "error": str(error)[:500]})

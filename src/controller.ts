@@ -1,16 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { cdpAlive, endpoint, installation, type Request } from './client.ts';
+import { OutOfReach, tunnel } from './tunnel.ts';
 
-export type Args = { action?: string; endpoint?: string; tab?: string; url?: string; code?: string; timeout?: number;
+export type Args = { action?: string; endpoint?: string; host?: string; tab?: string; url?: string; code?: string; timeout?: number;
   max?: number; full?: boolean; maxWidth?: number; receipt?: string; offset?: number; limit?: number };
 export type Progress = (text: string) => void;
 export type Transport = (request: Request, signal?: AbortSignal, progress?: Progress) => Promise<any>;
 export type Probe = (origin: string) => Promise<boolean>;
 export type Start = () => Promise<{ endpoint: string }>;
+/** The loopback endpoint of the browser on another PC, by ssh name. Throws, with what to do, when there is none. */
+export type Link = (host: string) => Promise<string>;
 export type Outcome = { value: Record<string, any>; image?: string; mimeType?: string; isError: boolean };
 
 const fields: Record<string, string[]> = {
-  status: ['action'], open: ['action', 'endpoint', 'url'], exec: ['action', 'tab', 'code', 'timeout'],
+  status: ['action'], open: ['action', 'endpoint', 'host', 'url'], exec: ['action', 'tab', 'code', 'timeout'],
   state: ['action', 'tab', 'max'], screenshot: ['action', 'tab', 'full', 'maxWidth'], close: ['action', 'tab'],
   read: ['action', 'receipt', 'offset', 'limit'],
 };
@@ -57,13 +60,13 @@ const BROWSER_GONE = /Connection refused|WinError 10061/i;
 // external: A lost worker destroys its tab cell namespaces.
 const WORKER_LOST = /Deadline exceeded|Aborted|worker|Bridge|exited/i;
 export class Controller {
-  private tabs = new Map<string, { endpoint: string; target: string; session: string }>();
+  private tabs = new Map<string, { endpoint: string; target: string; session: string; host?: string }>();
   private receipts = new Map<string, string>();
   /** When each running tab last had an action. A resting tab has no entry. */
   private awake = new Map<string, number>();
   private tail: Promise<void> = Promise.resolve();
   /** `start` launches the isolated browser when an `open` without endpoint finds none; without it, that open fails. */
-  constructor(private send: Transport, private alive: Probe = cdpAlive, private start?: Start) {}
+  constructor(private send: Transport, private alive: Probe = cdpAlive, private start?: Start, private link: Link = tunnel) {}
 
 
   private async browsers() {
@@ -134,7 +137,7 @@ export class Controller {
   async execute(args: Args, signal?: AbortSignal, progress?: Progress): Promise<Outcome> {
     const action = args.action ?? 'status';
     let partial = '';
-    let dispatched = false, release: (() => void) | undefined;
+    let dispatched = false, opening: string | undefined, release: (() => void) | undefined;
     try {
       if (removed.has(action)) throw new Error(`Action "${action}" was removed; ${MIGRATION}`);
       const accepted = fields[action];
@@ -146,10 +149,11 @@ export class Controller {
       if (signal?.aborted) throw new Error('Aborted before dispatch');
       release = await this.turn(signal);
       if (signal?.aborted) throw new Error('Aborted before dispatch');
-      if (action === 'open') return await this.open(args, signal, () => { dispatched = true; });
+      if (action === 'open') return await this.open(args, signal, origin => { dispatched = true; opening = origin; });
       const tab = this.tabs.get(args.tab ?? '');
       if (!tab) throw new Error('Tab is not owned by this Pi session. Use open, or status for owned IDs. Never adopt personal tabs.');
       validatePageArgs(action, args);
+      if (tab.host) await this.link(tab.host);
       const request: Request = { action, ...tab };
       if (action === 'exec') Object.assign(request, { code: args.code, timeout: args.timeout ?? DEFAULT_TIMEOUT });
       if (action === 'state') request.max = args.max ?? 3000;
@@ -164,11 +168,14 @@ export class Controller {
         return { value: { status: 'ok', tab: args.tab }, isError: false };
       }
       if (action === 'screenshot') {
+        this.joined(args.tab!, result);
         if (typeof result?.data !== 'string' || result.data.length > 6 * 1024 * 1024) throw new Error('Screenshot missing or exceeds 6 MiB.');
         return { value: { status: 'ok', tab: args.tab, ...(result.url ? { url: result.url } : {}), format: 'jpeg', width: result.width, height: result.height },
           image: result.data, mimeType: 'image/jpeg', isError: false };
       }
-      return this.cell(args.tab!, result);
+      const outcome = this.cell(args.tab!, result);
+      if (this.joined(args.tab!, result)) outcome.value.note = `The connection to this tab had ended and was made again: same tab and page, variables ${result.kept ? 'kept' : 'lost'}.`;
+      return outcome;
     } catch (error) {
       // external: A tab already closed in Chromium must be released locally to avoid a stale ownership slot.
 
@@ -179,23 +186,41 @@ export class Controller {
           : 'The browser no longer had this tab; ownership released.' }, isError: false };
       }
       // external: An unreachable browser invalidates its tabs.
-      const origin = dispatched ? this.tabs.get(args.tab ?? '')?.endpoint ?? (action === 'open' ? endpoint(args.endpoint) : undefined) : undefined;
+      const owned = this.tabs.get(args.tab ?? ''), host = owned?.host ?? args.host;
+      if (error instanceof OutOfReach) {
+        return { value: { status: 'error', ...(args.tab ? { tab: args.tab } : {}), message: error.message,
+          ...(owned ? { recovery: 'Nothing was sent. The tab may still be open there: use the same tab when the PC answers again.' } : {}) }, isError: true };
+      }
+      const origin = dispatched ? owned?.endpoint ?? opening : undefined;
       const dead = origin !== undefined && !await this.alive(origin);
       const text = error instanceof Error ? error.message.slice(0, 500) : 'Browser request failed.';
+      if (dispatched && owned && TAB_GONE.test(text)) {
+        this.tabs.delete(args.tab!);
+        return { value: { status: 'error', tab: args.tab, message: 'This tab is closed: by a person, by its page, or by this tool after a day without use. Open a new one.' }, isError: true };
+      }
       const lost = dispatched && action === 'exec' && WORKER_LOST.test(text) ? ' REPL restarted, variables lost.' : '';
       return { value: { status: dispatched ? 'outcome_uncertain' : 'invalid_input', ...(args.tab ? { tab: args.tab } : {}),
         message: text + lost,
         ...(partial ? this.view(partial) : {}),
         ...(dead ? { browser: 'unreachable' } : {}),
         tabs: [...this.tabs.keys()], next: { tool: 'browser_harness', arguments: { action: 'status' } },
-        recovery: dead ? `The browser at ${origin} does not answer: it closed or crashed, and its tabs went with it. ${this.start ? 'Open a new tab without endpoint: that starts the isolated browser again' : `Start the isolated browser again (${installation().start}), open a new tab on the endpoint it prints`}, and read the page state there; do not replay effects.`
-          : dispatched ? 'Do not replay an effect. Read the owned tab state first; closed/stale sessions never retarget.' : 'Nothing reached a page. Correct the input, or the cause the message names, before executing.' }, isError: true };
+        recovery: dead && host ? `The connection to ${host} ended during this step, and its tabs may still be open. Read the state of the same tab: that connects again. Do not replay effects.`
+          : dead ? `The browser at ${origin} does not answer: it closed or crashed, and its tabs went with it. ${this.start ? 'Open a new tab without endpoint: that starts the isolated browser again' : `Start the isolated browser again (${installation().start}), open a new tab on the endpoint it prints`}, and read the page state there; do not replay effects.`
+          : dispatched ? 'Do not replay an effect. Read the owned tab state first.' : 'Nothing reached a page. Correct the input, or the cause the message names, before executing.' }, isError: true };
     } finally {
       if (dispatched && this.tabs.has(args.tab ?? '')) this.awake.set(args.tab!, Date.now());
       release?.();
     }
   }
 
+
+  /** Whether the bridge had to attach to the tab again, because its connection to the browser had ended. */
+  private joined(tab: string, result: any): boolean {
+    const owned = this.tabs.get(tab);
+    if (!owned || typeof result?.session !== 'string' || result.session === owned.session) return false;
+    owned.session = result.session;
+    return true;
+  }
 
   private cell(tab: string, result: any): Outcome {
     if (typeof result?.status !== 'string' || typeof result?.output !== 'string') throw new Error('Bridge returned a malformed cell result; outcome uncertain.');
@@ -206,26 +231,30 @@ export class Controller {
     return { value, isError: status !== 'ok' };
   }
 
-  private async open(args: Args, signal: AbortSignal | undefined, dispatch: () => void): Promise<Outcome> {
+  private async open(args: Args, signal: AbortSignal | undefined, dispatch: (origin: string) => void): Promise<Outcome> {
     if (this.tabs.size >= 16) throw new Error('16 owned tabs already open; close an unneeded owned tab first.');
-    const url = pageUrl(args.url ?? 'about:blank');
-    let origin = endpoint(args.endpoint);
-    if (this.start && args.endpoint === undefined && !await this.alive(origin)) {
+    const { host } = args, url = pageUrl(args.url ?? 'about:blank');
+    if (host !== undefined && args.endpoint !== undefined) throw new Error('Use host (another PC) or endpoint (this machine), not both.');
+    let origin = host !== undefined ? await this.link(host) : endpoint(args.endpoint);
+    if (this.start && host === undefined && args.endpoint === undefined && !await this.alive(origin)) {
       const started = await this.start().catch(error => { throw new Error(`The isolated browser did not start or answer: ${error.message}`, { cause: error }); });
       origin = endpoint(started.endpoint);
-      if (signal?.aborted) throw new Error('Aborted before dispatch');
     }
-    dispatch();
-    const result = await this.send({ action: 'open', endpoint: origin }, signal);
+    if (signal?.aborted) throw new Error('Aborted before dispatch');
+    dispatch(origin);
+    const away = host !== undefined ? { host } : {};
+    const result = await this.send({ action: 'open', endpoint: origin, ...away }, signal);
     if (typeof result?.target !== 'string' || typeof result?.session !== 'string') throw new Error('Bridge did not return tab identity; outcome uncertain.');
-    this.tabs.set(result.target, { endpoint: origin, target: result.target, session: result.session });
+    this.tabs.set(result.target, { endpoint: origin, target: result.target, session: result.session, ...away });
     const tab = result.target;
     this.awake.set(tab, Date.now());
-    const opened = { endpoint: origin, exec: 'allowed',
-      note: 'exec runs Python cells on this owned tab only (goto, state, click, type, js, network, ...); it never reaches other tabs.',
+    const opened = { endpoint: origin, ...away, ...(host !== undefined ? { profile: result.profile ?? 'unknown' } : {}), exec: 'allowed',
+      note: 'exec runs Python cells on this owned tab only (goto, state, click, type, js, network, ...); it never reaches other tabs.'
+        + (host === undefined ? '' : ` It is the everyday browser of ${host}, with the logins of that profile: check the account before acting.`),
       next: { tool: 'browser_harness', arguments: { action: 'state', tab } } };
     if (url === 'about:blank') return { value: { status: 'ok', tab, ...opened }, isError: false };
-    const loaded = this.cell(tab, await this.send({ action: 'exec', ...this.tabs.get(tab)!, code: `goto(${JSON.stringify(url)})`, timeout: DEFAULT_TIMEOUT }, signal));
+    const loaded = await this.send({ action: 'exec', ...this.tabs.get(tab)!, code: `goto(${JSON.stringify(url)})`, timeout: DEFAULT_TIMEOUT }, signal)
+      .then(reply => this.cell(tab, reply), (error: Error): Outcome => ({ value: { status: 'outcome_uncertain', tab, message: `The tab is open, its page did not load: ${error.message.slice(0, 500)}` }, isError: true }));
     return { value: { ...loaded.value, ...opened, status: loaded.value.status }, isError: loaded.isError };
   }
 }
