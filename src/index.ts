@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { Controller, render } from './controller.ts';
+import { Controller, render, type ColorScheme, type Viewport } from './controller.ts';
 import { BridgeSession, type Options as BridgeOptions } from './bridge-worker.ts';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -73,21 +73,23 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
   });
   pi.registerTool({
     name: 'browser_harness', label: 'Browser Harness',
-    description: 'Browser control. open: owned tab, here or on another PC (host). exec: Python cell (vars persist/tab). Helpers: goto(url) state() click(id) type(id,text) press(key) scroll(dy) upload(id,path) js(expr) webmcp_tools() webmcp_call(name, args) wait_for(x) wait_for_network_idle() network(**criteria) network_detail(id) network_body(id) intercept(rules) intercept_status() intercept_stop() dialog(accept) screenshot() cdp(m,**p). Actions wait (no time.sleep) & print state: [id] role "name". read pages output. See its skill.',
+    description: 'Browser control. open: tab (host/viewport/colorScheme). exec: Python cell (vars/tab). Helpers: goto(url) state() click(id) type(id,text) press(key) scroll(dy) upload(id,path) js(expr) webmcp_tools() webmcp_call(name, args) wait_for(x) wait_for_network_idle() network(**criteria) network_detail(id) network_body(id) intercept(rules) intercept_status() intercept_stop() dialog(accept) resize(w,h) emulate(**o) screenshot() cdp(m,**p). Actions print state. read pages output. See skill.',
     parameters: Type.Object({
       action: Type.Optional(Type.Unsafe<string>({ type: 'string', enum: ['status', 'open', 'exec', 'state', 'screenshot', 'close', 'read'], default: 'status', description: 'action' })),
-      endpoint: Type.Optional(Type.String({ description: 'open: loopback CDP, default browser.json' })),
+      endpoint: Type.Optional(Type.String({ description: 'open: CDP, default browser.json' })),
       host: Type.Optional(Type.String({ description: 'open: ssh name' })),
       tab: Type.Optional(Type.String({ description: 'tab ID' })),
       url: Type.Optional(Type.String({ description: 'open: URL' })),
-      code: Type.Optional(Type.String({ maxLength: 65536, description: 'exec: Python' })),
-      timeout: Type.Optional(Type.Number({ minimum: 1, maximum: 300, default: 30, description: 'exec: s' })),
-      max: Type.Optional(Type.Integer({ minimum: 100, maximum: 20000, default: 3000, description: 'state: chars' })),
+      viewport: Type.Optional(Type.Unsafe<Viewport>({ type: 'object', description: 'open: {width,height,mobile?}' })),
+      colorScheme: Type.Optional(Type.Unsafe<ColorScheme>({ type: 'string', enum: ['light', 'dark', 'no-preference'], description: 'open: color' })),
+      code: Type.Optional(Type.String({ description: 'exec: Python' })),
+      timeout: Type.Optional(Type.Number({ default: 30, description: 'exec: s' })),
+      max: Type.Optional(Type.Integer({ default: 3000, description: 'state: chars' })),
       full: Type.Optional(Type.Boolean({ description: 'shot: full' })),
-      maxWidth: Type.Optional(Type.Integer({ minimum: 100, maximum: 4096, default: 1280, description: 'shot: px' })),
+      maxWidth: Type.Optional(Type.Integer({ default: 1280, description: 'shot: px' })),
       receipt: Type.Optional(Type.String({ description: 'read: id' })),
-      offset: Type.Optional(Type.Integer({ minimum: 0, default: 0, description: 'read: off' })),
-      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 12000, default: 12000, description: 'read: max' })),
+      offset: Type.Optional(Type.Integer({ default: 0, description: 'read: off' })),
+      limit: Type.Optional(Type.Integer({ default: 12000, description: 'read: max' })),
     }, { additionalProperties: false }),
     async execute(_id, params, signal, update, ctx) {
       const session = ctx.sessionManager.getSessionId();

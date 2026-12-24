@@ -231,6 +231,186 @@ def page_url(value):
     return value
 
 
+VIEWPORT_MAX = 16384
+SCALE_FACTOR_MAX = 10.0
+USER_AGENT_MAX = 2048
+COLOR_SCHEMES = frozenset({"light", "dark", "no-preference"})
+REDUCED_MOTIONS = frozenset({"reduce", "no-preference"})
+FORCED_COLORS = frozenset({"active", "none"})
+CONTRASTS = frozenset({"more", "less", "custom", "no-preference"})
+MEDIA_TYPES = frozenset({"screen", "print", ""})
+CONNECTION_TYPES = frozenset({"none", "cellular2g", "cellular3g", "cellular4g", "bluetooth", "ethernet", "wifi", "wimax", "other"})
+NETWORK_PRESETS = {
+    "online": {"offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1},
+    "offline": {"offline": True, "latency": 0, "downloadThroughput": 0, "uploadThroughput": 0},
+    "slow-3g": {"offline": False, "latency": 2000, "downloadThroughput": 500 * 1024 / 8, "uploadThroughput": 500 * 1024 / 8},
+    "fast-3g": {"offline": False, "latency": 562.5, "downloadThroughput": 1.6 * 1024 * 1024 / 8, "uploadThroughput": 750 * 1024 / 8},
+    "4g": {"offline": False, "latency": 170, "downloadThroughput": 9 * 1024 * 1024 / 8, "uploadThroughput": 9 * 1024 * 1024 / 8},
+}
+_MEDIA_KEYS = ("media", "color_scheme", "reduced_motion", "forced_colors", "contrast")
+_MEDIA_FEATURES = (
+    ("color_scheme", "prefers-color-scheme"),
+    ("reduced_motion", "prefers-reduced-motion"),
+    ("forced_colors", "forced-colors"),
+    ("contrast", "prefers-contrast"),
+)
+
+
+def _finite_number(value):
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _positive_int(value, limit=VIEWPORT_MAX):
+    return not isinstance(value, bool) and isinstance(value, int) and 1 <= value <= limit
+
+
+def validate_viewport(width=None, height=None, device_scale_factor=1, mobile=False, reset=False):
+    if not isinstance(reset, bool):
+        raise ValueError("resize(reset=...) must be a boolean")
+    if reset:
+        if width is not None or height is not None:
+            raise ValueError("resize(reset=True) cannot be combined with width or height")
+        return None
+    if not _positive_int(width) or not _positive_int(height):
+        raise ValueError(f"resize(width, height, ...) requires positive integer width and height (1..{VIEWPORT_MAX}), or reset=True")
+    if not _finite_number(device_scale_factor) or not 0 < device_scale_factor <= SCALE_FACTOR_MAX:
+        raise ValueError(f"resize(device_scale_factor=...) must be a finite number in (0, {int(SCALE_FACTOR_MAX)}]")
+    if not isinstance(mobile, bool):
+        raise ValueError("resize(mobile=...) must be a boolean")
+    return {"width": width, "height": height, "deviceScaleFactor": device_scale_factor, "mobile": mobile}
+
+
+def validate_viewport_dict(value):
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("viewport must be an object with width and height")
+    unknown = set(value) - {"width", "height", "deviceScaleFactor", "mobile"}
+    if unknown:
+        raise ValueError(f"viewport has unknown field {sorted(unknown)[0]!r}")
+    return validate_viewport(
+        width=value.get("width"),
+        height=value.get("height"),
+        device_scale_factor=value.get("deviceScaleFactor", 1),
+        mobile=value.get("mobile", False),
+    )
+
+
+def _validate_network(value):
+    if isinstance(value, str):
+        if value not in NETWORK_PRESETS:
+            raise ValueError(f"emulate(network=...) preset must be one of {', '.join(NETWORK_PRESETS)}, or a dict")
+        return value, dict(NETWORK_PRESETS[value])
+    if not isinstance(value, dict):
+        raise ValueError(f"emulate(network=...) must be one of {', '.join(NETWORK_PRESETS)}, or a dict")
+    unknown = set(value) - {"offline", "latency", "downloadThroughput", "uploadThroughput", "connectionType"}
+    if unknown:
+        raise ValueError(f"emulate(network=...) has unknown key {sorted(unknown)[0]!r}")
+    offline = value.get("offline", False)
+    if not isinstance(offline, bool):
+        raise ValueError("emulate(network={'offline': ...}) must be a boolean")
+    latency = value.get("latency", 0)
+    if not _finite_number(latency) or latency < 0:
+        raise ValueError("emulate(network={'latency': ...}) must be a non-negative finite number")
+    down = value.get("downloadThroughput", -1)
+    if not _finite_number(down) or down < -1:
+        raise ValueError("emulate(network={'downloadThroughput': ...}) must be a finite number >= -1")
+    up = value.get("uploadThroughput", -1)
+    if not _finite_number(up) or up < -1:
+        raise ValueError("emulate(network={'uploadThroughput': ...}) must be a finite number >= -1")
+    params = {"offline": offline, "latency": latency, "downloadThroughput": down, "uploadThroughput": up}
+    if "connectionType" in value:
+        conn = value["connectionType"]
+        if not isinstance(conn, str) or conn not in CONNECTION_TYPES:
+            raise ValueError(f"emulate(network={{'connectionType': ...}}) must be one of {', '.join(sorted(CONNECTION_TYPES))}")
+        params["connectionType"] = conn
+    return dict(params), params
+
+
+def _validate_geolocation(value):
+    if value is False:
+        return False
+    if not isinstance(value, dict):
+        raise ValueError("emulate(geolocation=...) must be a dict with latitude and longitude (or False to clear)")
+    unknown = set(value) - {"latitude", "longitude", "accuracy"}
+    if unknown:
+        raise ValueError(f"emulate(geolocation=...) has unknown key {sorted(unknown)[0]!r}")
+    lat, lon = value.get("latitude"), value.get("longitude")
+    if not _finite_number(lat) or not -90 <= lat <= 90:
+        raise ValueError("emulate(geolocation={'latitude': ...}) must be a finite number in [-90, 90]")
+    if not _finite_number(lon) or not -180 <= lon <= 180:
+        raise ValueError("emulate(geolocation={'longitude': ...}) must be a finite number in [-180, 180]")
+    accuracy = value.get("accuracy", 1.0)
+    if not _finite_number(accuracy) or accuracy <= 0:
+        raise ValueError("emulate(geolocation={'accuracy': ...}) must be a positive finite number")
+    return {"latitude": float(lat), "longitude": float(lon), "accuracy": float(accuracy)}
+
+
+def validate_emulate_args(
+    color_scheme=None,
+    reduced_motion=None,
+    forced_colors=None,
+    contrast=None,
+    media=None,
+    network=None,
+    cpu_throttling_rate=None,
+    geolocation=None,
+    user_agent=None,
+    has_touch=None,
+    reset=False,
+):
+    if not isinstance(reset, bool):
+        raise ValueError("emulate(reset=...) must be a boolean")
+    supplied = any(v is not None for v in (
+        color_scheme, reduced_motion, forced_colors, contrast, media,
+        network, cpu_throttling_rate, geolocation, user_agent, has_touch,
+    ))
+    if reset:
+        if supplied:
+            raise ValueError("emulate(reset=True) cannot be combined with other emulation options")
+        return {"reset": True}
+    if not supplied:
+        return {}
+    plan = {}
+    if color_scheme is not None:
+        if not isinstance(color_scheme, str) or color_scheme not in COLOR_SCHEMES:
+            raise ValueError(f"emulate(color_scheme=...) must be one of {', '.join(sorted(COLOR_SCHEMES))}")
+        plan["color_scheme"] = color_scheme
+    if reduced_motion is not None:
+        if not isinstance(reduced_motion, str) or reduced_motion not in REDUCED_MOTIONS:
+            raise ValueError(f"emulate(reduced_motion=...) must be one of {', '.join(sorted(REDUCED_MOTIONS))}")
+        plan["reduced_motion"] = reduced_motion
+    if forced_colors is not None:
+        if not isinstance(forced_colors, str) or forced_colors not in FORCED_COLORS:
+            raise ValueError(f"emulate(forced_colors=...) must be one of {', '.join(sorted(FORCED_COLORS))}")
+        plan["forced_colors"] = forced_colors
+    if contrast is not None:
+        if not isinstance(contrast, str) or contrast not in CONTRASTS:
+            raise ValueError(f"emulate(contrast=...) must be one of {', '.join(sorted(CONTRASTS))}")
+        plan["contrast"] = contrast
+    if media is not None:
+        if not isinstance(media, str) or media not in MEDIA_TYPES:
+            raise ValueError("emulate(media=...) must be 'screen', 'print', or ''")
+        plan["media"] = media
+    if network is not None:
+        plan["network"] = _validate_network(network)
+    if cpu_throttling_rate is not None:
+        if not _finite_number(cpu_throttling_rate) or cpu_throttling_rate < 1:
+            raise ValueError("emulate(cpu_throttling_rate=...) must be a finite number >= 1")
+        plan["cpu_throttling_rate"] = cpu_throttling_rate
+    if geolocation is not None:
+        plan["geolocation"] = _validate_geolocation(geolocation)
+    if user_agent is not None:
+        if not isinstance(user_agent, str) or len(user_agent) > USER_AGENT_MAX:
+            raise ValueError(f"emulate(user_agent=...) must be a string up to {USER_AGENT_MAX} characters")
+        plan["user_agent"] = user_agent
+    if has_touch is not None:
+        if not isinstance(has_touch, bool):
+            raise ValueError("emulate(has_touch=...) must be a boolean")
+        plan["has_touch"] = has_touch
+    return plan
+
+
 MODIFIERS = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
 KEYS = {"Enter": (13, "\r"), "Tab": (9, None), "Escape": (27, None), "Backspace": (8, None), "Delete": (46, None),
         "ArrowUp": (38, None), "ArrowDown": (40, None), "ArrowLeft": (37, None), "ArrowRight": (39, None),
@@ -612,6 +792,8 @@ class Tab:
         self.dialog_accept = False
         self.dialog_reports = []
         self.interceptor = None
+        self._viewport = None
+        self._emulation = {}
         self.url = None
         self.effect = False
         self.buffer = []
@@ -627,6 +809,8 @@ class Tab:
     def join(self, session):
         """The same tab on a new session, with the cells' variables."""
         self.stop_interceptor()
+        self._viewport = None
+        self._emulation.clear()
         self.router.unregister(self.session)
         self.session, self.ended, self.inflight = session, False, {}
         self.router.register(self)
@@ -980,6 +1164,36 @@ class Tab:
             snapshot["active"] = False
             return snapshot
 
+        def resize(width=None, height=None, device_scale_factor=1, mobile=False, reset=False):
+            return tab.apply_viewport(width=width, height=height, device_scale_factor=device_scale_factor, mobile=mobile, reset=reset)
+
+        def emulate(
+            color_scheme=None,
+            reduced_motion=None,
+            forced_colors=None,
+            contrast=None,
+            media=None,
+            network=None,
+            cpu_throttling_rate=None,
+            geolocation=None,
+            user_agent=None,
+            has_touch=None,
+            reset=False,
+        ):
+            return tab.apply_emulation(
+                color_scheme=color_scheme,
+                reduced_motion=reduced_motion,
+                forced_colors=forced_colors,
+                contrast=contrast,
+                media=media,
+                network=network,
+                cpu_throttling_rate=cpu_throttling_rate,
+                geolocation=geolocation,
+                user_agent=user_agent,
+                has_touch=has_touch,
+                reset=reset,
+            )
+
         def screenshot(full=False):
             shot = tab.screenshot(full=full, max_width=1280)
             directory = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness")) / "shots"
@@ -997,7 +1211,8 @@ class Tab:
                 "scroll": scroll, "upload": upload, "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
                 "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
-                "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop, "screenshot": screenshot}
+                "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop,
+                "resize": resize, "emulate": emulate, "screenshot": screenshot}
 
     def _read(self, method, **params):
         return self._raw(method, params)
@@ -1185,25 +1400,173 @@ class Tab:
             with contextlib.suppress(Exception):
                 self._read("Page.stopScreencast", _response_timeout=2)
 
+    def apply_viewport(self, width=None, height=None, device_scale_factor=1, mobile=False, reset=False):
+        spec = validate_viewport(width=width, height=height, device_scale_factor=device_scale_factor, mobile=mobile, reset=reset)
+        if spec is None:
+            self.cdp("Emulation.clearDeviceMetricsOverride")
+            self._viewport = None
+            return {"viewport": None}
+        self.cdp(
+            "Emulation.setDeviceMetricsOverride",
+            width=spec["width"],
+            height=spec["height"],
+            deviceScaleFactor=float(spec["deviceScaleFactor"]),
+            mobile=spec["mobile"],
+        )
+        self._viewport = dict(spec)
+        return dict(spec)
+
+    def _emulation_summary(self):
+        return {k: dict(v) if isinstance(v, dict) else v for k, v in self._emulation.items()}
+
+    def _emulated_media_params(self, state):
+        features = [{"name": css_name, "value": state[key]} for key, css_name in _MEDIA_FEATURES if key in state]
+        return {"media": state.get("media", ""), "features": features}
+
+    def apply_emulation(
+        self,
+        color_scheme=None,
+        reduced_motion=None,
+        forced_colors=None,
+        contrast=None,
+        media=None,
+        network=None,
+        cpu_throttling_rate=None,
+        geolocation=None,
+        user_agent=None,
+        has_touch=None,
+        reset=False,
+    ):
+        plan = validate_emulate_args(
+            color_scheme=color_scheme,
+            reduced_motion=reduced_motion,
+            forced_colors=forced_colors,
+            contrast=contrast,
+            media=media,
+            network=network,
+            cpu_throttling_rate=cpu_throttling_rate,
+            geolocation=geolocation,
+            user_agent=user_agent,
+            has_touch=has_touch,
+            reset=reset,
+        )
+        if not plan:
+            return self._emulation_summary()
+        if plan.get("reset"):
+            self._reset_emulation(via_cdp=self.cdp, suppress_errors=False)
+            return {}
+        if any(key in plan for key in _MEDIA_KEYS):
+            next_state = dict(self._emulation)
+            if "color_scheme" in plan:
+                if plan["color_scheme"] == "no-preference":
+                    next_state.pop("color_scheme", None)
+                else:
+                    next_state["color_scheme"] = plan["color_scheme"]
+            for key in ("reduced_motion", "forced_colors", "contrast"):
+                if key in plan:
+                    next_state[key] = plan[key]
+            if "media" in plan:
+                if plan["media"] == "":
+                    next_state.pop("media", None)
+                else:
+                    next_state["media"] = plan["media"]
+            self.cdp("Emulation.setEmulatedMedia", **self._emulated_media_params(next_state))
+            for key in _MEDIA_KEYS:
+                if key in next_state:
+                    self._emulation[key] = next_state[key]
+                else:
+                    self._emulation.pop(key, None)
+        if "network" in plan:
+            stored, params = plan["network"]
+            self.cdp("Network.emulateNetworkConditions", **params)
+            if stored == "online":
+                self._emulation.pop("network", None)
+            else:
+                self._emulation["network"] = stored
+        if "cpu_throttling_rate" in plan:
+            rate = plan["cpu_throttling_rate"]
+            self.cdp("Emulation.setCPUThrottlingRate", rate=float(rate))
+            if rate == 1:
+                self._emulation.pop("cpu_throttling_rate", None)
+            else:
+                self._emulation["cpu_throttling_rate"] = rate
+        if "geolocation" in plan:
+            geo = plan["geolocation"]
+            if geo is False:
+                self.cdp("Emulation.clearGeolocationOverride")
+                self._emulation.pop("geolocation", None)
+            else:
+                self.cdp("Emulation.setGeolocationOverride", **geo)
+                self._emulation["geolocation"] = dict(geo)
+        if "user_agent" in plan:
+            ua = plan["user_agent"]
+            self.cdp("Emulation.setUserAgentOverride", userAgent=ua)
+            if ua == "":
+                self._emulation.pop("user_agent", None)
+            else:
+                self._emulation["user_agent"] = ua
+        if "has_touch" in plan:
+            enabled = plan["has_touch"]
+            self.cdp("Emulation.setTouchEmulationEnabled", enabled=enabled)
+            if enabled:
+                self._emulation["has_touch"] = True
+            else:
+                self._emulation.pop("has_touch", None)
+        return self._emulation_summary()
+
+    def _reset_emulation(self, via_cdp, suppress_errors=True, include_viewport=False):
+        def call(method, **params):
+            if suppress_errors:
+                with contextlib.suppress(Exception):
+                    via_cdp(method, **params)
+            else:
+                via_cdp(method, **params)
+        if include_viewport and self._viewport is not None:
+            call("Emulation.clearDeviceMetricsOverride")
+            self._viewport = None
+        if any(key in self._emulation for key in _MEDIA_KEYS):
+            call("Emulation.setEmulatedMedia", media="", features=[])
+        if "network" in self._emulation:
+            call("Network.emulateNetworkConditions", **NETWORK_PRESETS["online"])
+        if "cpu_throttling_rate" in self._emulation:
+            call("Emulation.setCPUThrottlingRate", rate=1)
+        if "geolocation" in self._emulation:
+            call("Emulation.clearGeolocationOverride")
+        if "user_agent" in self._emulation:
+            call("Emulation.setUserAgentOverride", userAgent="")
+        if "has_touch" in self._emulation:
+            call("Emulation.setTouchEmulationEnabled", enabled=False)
+        self._emulation.clear()
+
+    def clear_emulation(self):
+        self._reset_emulation(
+            via_cdp=lambda method, **params: self.helpers.cdp(method, session_id=self.session, _response_timeout=2, **params),
+            suppress_errors=True,
+            include_viewport=True,
+        )
+
     def close(self):
         try:
             self.stop_interceptor()
         finally:
-            self.router.unregister(self.session)
-            with self.lock:
-                helpers, self._ax = self._ax, None
-                self.ax_queue.clear()
             try:
-                if helpers is not None:
-                    close = getattr(helpers, "close", None)
-                    if callable(close):
-                        close()
-                    else:
-                        pool = getattr(helpers, "_pool", None)
-                        if pool is not None:
-                            pool.shutdown(wait=True, cancel_futures=True)
+                self.clear_emulation()
             finally:
-                self.namespace.clear()
+                self.router.unregister(self.session)
+                with self.lock:
+                    helpers, self._ax = self._ax, None
+                    self.ax_queue.clear()
+                try:
+                    if helpers is not None:
+                        close = getattr(helpers, "close", None)
+                        if callable(close):
+                            close()
+                        else:
+                            pool = getattr(helpers, "_pool", None)
+                            if pool is not None:
+                                pool.shutdown(wait=True, cancel_futures=True)
+                finally:
+                    self.namespace.clear()
 
 
 class _Writer(io.TextIOBase):

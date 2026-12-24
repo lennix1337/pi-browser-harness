@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { cdpAlive, endpoint, installation, runtime, type Request } from './client.ts';
 import { OutOfReach, tunnel } from './tunnel.ts';
 
-export type Args = { action?: string; endpoint?: string; host?: string; tab?: string; url?: string; code?: string; timeout?: number;
-  max?: number; full?: boolean; maxWidth?: number; receipt?: string; offset?: number; limit?: number };
+export type Viewport = { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean };
+export type ColorScheme = 'light' | 'dark' | 'no-preference';
+export type Args = { action?: string; endpoint?: string; host?: string; tab?: string; url?: string; viewport?: Viewport; colorScheme?: ColorScheme;
+  code?: string; timeout?: number; max?: number; full?: boolean; maxWidth?: number; receipt?: string; offset?: number; limit?: number };
 export type Progress = (text: string) => void;
 export type Transport = (request: Request, signal?: AbortSignal, progress?: Progress) => Promise<any>;
 export type Probe = (origin: string) => Promise<boolean>;
@@ -13,7 +15,7 @@ export type Link = (host: string) => Promise<string>;
 export type Outcome = { value: Record<string, any>; image?: string; mimeType?: string; isError: boolean };
 
 const fields: Record<string, string[]> = {
-  status: ['action'], open: ['action', 'endpoint', 'host', 'url'], exec: ['action', 'tab', 'code', 'timeout'],
+  status: ['action'], open: ['action', 'endpoint', 'host', 'url', 'viewport', 'colorScheme'], exec: ['action', 'tab', 'code', 'timeout'],
   state: ['action', 'tab', 'max'], screenshot: ['action', 'tab', 'full', 'maxWidth'], close: ['action', 'tab'],
   read: ['action', 'receipt', 'offset', 'limit'],
 };
@@ -34,6 +36,34 @@ function pageUrl(value: unknown): string {
   return value;
 }
 const integer = (value: unknown, min: number, max: number) => Number.isInteger(value) && (value as number) >= min && (value as number) <= max;
+const COLOR_SCHEMES = new Set(['light', 'dark', 'no-preference']);
+const VIEWPORT_KEYS = new Set(['width', 'height', 'deviceScaleFactor', 'mobile']);
+
+function validateViewport(value: unknown): Viewport | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('viewport must be an object with width and height.');
+  const raw = value as Record<string, unknown>;
+  const unknown = Object.keys(raw).find(key => !VIEWPORT_KEYS.has(key));
+  if (unknown !== undefined) throw new Error(`Unknown viewport field "${unknown}"; accepts: width, height, deviceScaleFactor, mobile.`);
+  if (!integer(raw.width, 1, 16384) || !integer(raw.height, 1, 16384)) throw new Error('viewport.width and viewport.height must be positive integers (1..16384).');
+  if (raw.deviceScaleFactor !== undefined && !(typeof raw.deviceScaleFactor === 'number' && Number.isFinite(raw.deviceScaleFactor) && raw.deviceScaleFactor > 0 && raw.deviceScaleFactor <= 10)) {
+    throw new Error('viewport.deviceScaleFactor must be a finite number in (0, 10].');
+  }
+  if (raw.mobile !== undefined && typeof raw.mobile !== 'boolean') throw new Error('viewport.mobile must be true or false.');
+  return {
+    width: raw.width as number,
+    height: raw.height as number,
+    ...(raw.deviceScaleFactor !== undefined ? { deviceScaleFactor: raw.deviceScaleFactor as number } : {}),
+    ...(raw.mobile !== undefined ? { mobile: raw.mobile as boolean } : {}),
+  };
+}
+
+function validateColorScheme(value: unknown): ColorScheme | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !COLOR_SCHEMES.has(value)) throw new Error('colorScheme must be "light", "dark", or "no-preference".');
+  return value as ColorScheme;
+}
+
 function validatePageArgs(action: string, args: Args) {
   if (action === 'exec') {
     if (typeof args.code !== 'string' || !args.code.trim() || args.code.length > MAX_CODE) throw new Error(`Supply code (1..${MAX_CODE} characters) for the cell.`);
@@ -234,6 +264,8 @@ export class Controller {
   private async open(args: Args, signal: AbortSignal | undefined, dispatch: (origin: string) => void): Promise<Outcome> {
     if (this.tabs.size >= 16) throw new Error('16 owned tabs already open; close an unneeded owned tab first.');
     const { host } = args, url = pageUrl(args.url ?? 'about:blank');
+    const viewport = validateViewport(args.viewport);
+    const colorScheme = validateColorScheme(args.colorScheme);
     if (host !== undefined && args.endpoint !== undefined) throw new Error('Use host (another PC) or endpoint (this machine), not both.');
     let origin = host !== undefined ? await this.link(host) : endpoint(args.endpoint);
     if (this.start && host === undefined && args.endpoint === undefined && !await this.alive(origin)) {
@@ -244,7 +276,7 @@ export class Controller {
     dispatch(origin);
     const away = host !== undefined ? { host } : {};
     const { outdated } = runtime();
-    const result = await this.send({ action: 'open', endpoint: origin, ...away }, signal);
+    const result = await this.send({ action: 'open', endpoint: origin, ...away, ...(viewport ? { viewport } : {}), ...(colorScheme ? { colorScheme } : {}) }, signal);
     if (typeof result?.target !== 'string' || typeof result?.session !== 'string') throw new Error('Bridge did not return tab identity; outcome uncertain.');
     this.tabs.set(result.target, { endpoint: origin, target: result.target, session: result.session, ...away });
     const tab = result.target;

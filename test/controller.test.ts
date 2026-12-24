@@ -363,3 +363,39 @@ test('cdpAlive rejects HTTP redirects without contacting the Location target', a
     ]);
   }
 });
+
+test('open validates viewport and colorScheme before dispatch and forwards them before goto', async () => {
+  const { controller, calls } = fixture();
+  const invalid: unknown[] = [
+    { action: 'open', viewport: '375x812' },
+    { action: 'open', viewport: { width: 0, height: 800 } },
+    { action: 'open', viewport: { width: 375, height: -10 } },
+    { action: 'open', viewport: { width: 375, height: 812, deviceScaleFactor: 0 } },
+    { action: 'open', viewport: { width: 375, height: 812, deviceScaleFactor: 11 } },
+    { action: 'open', viewport: { width: 375, height: 812, mobile: 'yes' } },
+    { action: 'open', viewport: { width: 375, height: 812, extra: true } },
+    { action: 'open', colorScheme: 'sepia' },
+  ];
+  for (const args of invalid) {
+    const res = await controller.execute(args as Args);
+    assert.equal(res.isError, true, JSON.stringify(args));
+    assert.equal(res.value.status, 'invalid_input', JSON.stringify(args));
+  }
+  assert.equal(calls.length, 0);
+
+  const valid = fixture();
+  const opened = await valid.controller.execute({
+    action: 'open',
+    endpoint: 'http://127.0.0.1:9444',
+    url: 'https://example.com',
+    viewport: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
+    colorScheme: 'dark',
+  });
+  assert.equal(opened.isError, false);
+  assert.equal(valid.calls.length, 2);
+  assert.equal(valid.calls[0].action, 'open');
+  assert.deepEqual(valid.calls[0].viewport, { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  assert.equal(valid.calls[0].colorScheme, 'dark');
+  assert.equal(valid.calls[1].action, 'exec');
+  assert.equal(valid.calls[1].code, 'goto("https://example.com")');
+});
