@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, cpSync, symlinkSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync, cpSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -48,7 +48,7 @@ const mutants = [
   ['intercept-session', 'python/interception.py', "message.get('method') == 'Fetch.requestPaused' and message.get('sessionId') == self.session", "message.get('method') == 'Fetch.requestPaused'", 'test/interception_test.py'],
 ];
 function run(testFile, change = () => {}) {
-  const home = mkdtempSync(join(tmpdir(), 'pi-browser-mutant-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'pi-browser-mutant-')));
   try {
     for (const path of ['src', 'test', 'scripts', 'python', 'pyproject.toml']) cpSync(join(root, path), join(home, path), { recursive: true });
     writeFileSync(join(home, 'package.json'), '{"type":"module"}');
