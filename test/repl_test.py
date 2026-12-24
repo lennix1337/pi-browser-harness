@@ -1,5 +1,6 @@
 """The REPL cell runtime: persistent namespace per tab, a guarded cdp(), refusal before running, error vs uncertain,
 dialog policy and event routing. No browser: browser_harness.helpers is replaced by a recording double."""
+import contextlib
 import gc
 import importlib.util
 import sys
@@ -463,12 +464,17 @@ class Output(unittest.TestCase):
         self.assertLess(first, 20, "the first attempt fails fast instead of waiting a minute for a frame that never comes")
         self.assertGreater(second, first)
 
-    def test_a_capture_that_answers_never_moves_the_tab_to_the_front(self):
-        harness, _, tab = make_tab(self)
-        harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"clientWidth": 800, "clientHeight": 600}, "cssContentSize": {"width": 800, "height": 600}}
-        harness.answers["Page.captureScreenshot"] = {"data": "AAAA"}
-        tab.screenshot(full=False, max_width=1280)
-        self.assertNotIn("Page.bringToFront", harness.methods())
+    def test_a_capture_never_moves_the_tab_to_the_front_when_it_answers_or_when_the_tab_is_on_another_pc(self):
+        for away, stalls in ((False, 0), (True, 1)):
+            with self.subTest(away=away):
+                harness, _, tab = make_tab(self)
+                tab.away = away
+                harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"clientWidth": 800, "clientHeight": 600}, "cssContentSize": {"width": 800, "height": 600}}
+                harness.answers["Page.captureScreenshot"] = {"data": "AAAA"}
+                harness.stalls["Page.captureScreenshot"] = stalls
+                with self.assertRaises(TimeoutError) if stalls else contextlib.nullcontext():
+                    tab.screenshot(full=False, max_width=1280)
+                self.assertNotIn("Page.bringToFront", harness.methods())
 
     def test_a_capture_that_stalls_again_after_the_retry_is_reported_not_retried_forever(self):
         harness, _, tab = make_tab(self)

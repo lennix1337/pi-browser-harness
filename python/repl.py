@@ -40,6 +40,7 @@ SETTLE_MS, ACTION_SETTLE_MS = 3000, 800
 # A script that clicks, submits or navigates is an action too: a quarter of the real cells act this way.
 JS_ACTION = re.compile(r"\.click\(|\.(?:requestS|s)ubmit\(|dispatchEvent\(|\blocation(?:\.href)?\s*=(?!=)|\blocation\.(?:assign|replace|reload)\(|\bhistory\.(?:back|forward|go)\(")
 
+SESSION_ENDED = "Session with given id not found"
 BLOCKED_MODULES = {"browser_harness", "websockets", "cdp_use", "socket", "subprocess", "ctypes", "importlib", "multiprocessing", "pty"}
 BLOCKED_OS = {"system", "popen", "startfile", "execv", "execve", "execl", "execle", "execlp", "execlpe", "execvp", "execvpe",
               "spawnv", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnve", "spawnvp", "spawnvpe", "fork", "forkpty", "kill", "killpg",
@@ -222,9 +223,11 @@ def network_filter(criteria):
 
 
 def page_url(value):
+    if value == "about:blank":
+        return value
     u = urlparse(value) if isinstance(value, str) and len(value) <= 8192 else None
     if u is None or u.scheme not in {"http", "https"} or not u.hostname or u.username or u.password:
-        raise ValueError("goto() takes an http(s) URL without credentials, up to 8192 characters")
+        raise ValueError("goto() takes an http(s) URL without credentials, up to 8192 characters, or about:blank")
     return value
 
 
@@ -350,6 +353,30 @@ WEBMCP_CALL_JS = r"""async (name, args) => {
   }
   return { ok: false, kind: "unknown", available: [] };
 }"""
+
+
+def free_tab(cdp, session):
+    """Whether a tab that did not answer answers again, stopping its load if that is what holds it.
+
+    external: While a server has not answered a navigation, Chromium holds every call to the page, for as long as it takes.
+    Stopping the load frees the tab with the page it had. A page that still answers is only busy with the call: it keeps its load.
+    """
+    def answers():
+        try:
+            cdp("Runtime.evaluate", session_id=session, expression="1", _response_timeout=1)
+            return True
+        except TimeoutError:
+            return False
+    if answers():
+        return "busy"
+    with contextlib.suppress(TimeoutError):
+        cdp("Page.stopLoading", session_id=session, _response_timeout=1)
+    return "stopped" if answers() else "hung"
+
+
+FREED = {"busy": "the page still answers: only this call took too long",
+         "stopped": "the site gave no answer, so its load was stopped; the tab still shows the page it had",
+         "hung": "the page does not answer at all: close this tab and open a new one"}
 
 
 class Router:
@@ -507,16 +534,59 @@ class Router:
 
 _SEND_LOCK = threading.Lock()
 
+# A styled checkbox or radio hides its input. A person clicks what is drawn for it: the input when it lies transparent on
+# top, else its label, beside any link inside it.
+DRAWN_JS = r"""function() {
+  const e = this;
+  if (e.tagName !== 'INPUT' || !['checkbox', 'radio'].includes(e.type) || e.matches(':disabled') || e.closest('[inert]')) return null;
+  for (const box of [e, ...e.labels]) {
+    if (!box.checkVisibility({checkVisibilityCSS: true, checkOpacity: box !== e})) continue;
+    box.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+    for (const r of box.getClientRects()) for (const part of [0.5, 0.1, 0.9]) {
+      let x = r.x + r.width * part, y = r.y + r.height / 2;
+      const hit = e.getRootNode().elementFromPoint(x, y), inner = hit?.closest('a[href], button, input, select, textarea');
+      if (!hit || !box.contains(hit) || (inner && inner !== e && box.contains(inner))) continue;
+      for (let w = e.ownerDocument.defaultView; w && w.frameElement; w = w.parent) {
+        const f = w.frameElement, fr = f.getBoundingClientRect(), cs = getComputedStyle(f);
+        x += fr.x + f.clientLeft + parseFloat(cs.paddingLeft);
+        y += fr.y + f.clientTop + parseFloat(cs.paddingTop);
+      }
+      return {x, y};
+    }
+  }
+  return null;
+}"""
+
 
 class _TabAxHelpers(ax.AxHelpers):
     """Tab-scoped AxHelpers: Router already polls events, so skip the per-tab watch loop and shut down the pool on close."""
 
     def __init__(self, cdp, log=print, on_event=None):
         self._closed = False
+        self.waited = 0.0
+        self.waited_for = None
         super().__init__(cdp, log, on_event)
 
     def _watch(self):
         return
+
+    def _point(self, id, editable_cover=False):
+        try:
+            return super()._point(id, editable_cover)
+        except RuntimeError:
+            drawn = self._on_node(id, DRAWN_JS)
+            if not drawn:
+                raise
+            return drawn
+
+    def settle(self, cap_ms=800, quiet_ms=80, since=0):
+        """One action has one wait of up to SETTLE_MS, however many reads follow it: on a page that never stops moving, each
+        read waited its whole limit again."""
+        if self.waited_for != self.acted_at:
+            self.waited_for, self.waited = self.acted_at, 0.0
+        settled = super().settle(max(1, min(cap_ms, SETTLE_MS - self.waited)), quiet_ms, since)
+        self.waited = self.waited + settled["ms"] if settled["why"] == "cap" else 0.0
+        return settled
 
     def close(self):
         with self._lock:
@@ -529,8 +599,10 @@ class _TabAxHelpers(ax.AxHelpers):
 class Tab:
     """One owned tab: its namespace, its event record and the guarded CDP handle its cells use."""
 
-    def __init__(self, router, endpoint, target, session, ax_factory=None, ws_url=None):
+    def __init__(self, router, endpoint, target, session, ax_factory=None, ws_url=None, away=False):
         self.router, self.endpoint, self.target, self.session = router, endpoint, target, session
+        self.away = away  # in the browser of another PC, where someone may be looking and this disk is not there
+        self.ended = False
         self.helpers = router.helpers
         self.ws_url = ws_url
         self.ax_queue = deque(maxlen=ax.EVENT_BUFFER)
@@ -548,8 +620,16 @@ class Tab:
         self._ax = None
         self.scripted_at = 0.0
         self.awaited = 0.0
+        self.deadline = math.inf
         self.namespace = self._namespace()
         router.register(self)
+
+    def join(self, session):
+        """The same tab on a new session, with the cells' variables."""
+        self.stop_interceptor()
+        self.router.unregister(self.session)
+        self.session, self.ended, self.inflight = session, False, {}
+        self.router.register(self)
 
     # --- events ---
 
@@ -618,10 +698,23 @@ class Tab:
     # --- CDP ---
 
     def _raw(self, method, params):
-        timeout = params.pop("_response_timeout", PAGE_TIMEOUT)
+        chosen = params.pop("_response_timeout", None)
         if method == "Target.getTargetInfo":
-            return self.helpers.cdp(method, _response_timeout=timeout, targetId=self.target)
-        return self.helpers.cdp(method, session_id=self.session, _response_timeout=timeout, **params)
+            return self.helpers.cdp(method, _response_timeout=chosen or PAGE_TIMEOUT, targetId=self.target)
+        # The host kills the worker a moment after the cell's time: a call that ends first keeps the variables and says why.
+        timeout = min(chosen or PAGE_TIMEOUT, max(1.0, self.deadline - time.monotonic()))
+        try:
+            return self.helpers.cdp(method, session_id=self.session, _response_timeout=timeout, **params)
+        except RuntimeError as error:
+            self.ended = self.ended or SESSION_ENDED in str(error)
+            raise
+        except TimeoutError:
+            if timeout == chosen:
+                raise
+            freed = free_tab(self.helpers.cdp, self.session)
+            if freed == "stopped":
+                self._emit(f"[load stopped after {timeout:.0f} s: the site gave no answer]")
+            raise TimeoutError(f"{method} had no answer in {timeout:.0f} s: {FREED[freed]}") from None
 
     def _guard(self, method):
         if method.split(".")[0] in ("Target", "Browser") and method != "Target.getTargetInfo":
@@ -641,7 +734,16 @@ class Tab:
         params.pop("targetId", None) if method == "Target.getTargetInfo" else None
         if is_effect(method):
             self.effect = True
+            if method != "Runtime.evaluate":
+                self._wait_again()
+        if method == "Page.captureScreenshot" and "_response_timeout" not in params:
+            return self._capture(params)
         return self._raw(method, params)
+
+    def _wait_again(self):
+        """An effect the helpers did not make gets its own wait at the next read."""
+        if isinstance(self._ax, _TabAxHelpers):
+            self._ax.waited = 0.0
 
     def _emit(self, text):
         self.buffer.append(str(text) + "\n")
@@ -694,6 +796,15 @@ class Tab:
         def state(max=3000):
             return tab._state(max=max)
 
+        def state_text(*args, **kwargs):
+            current = tab.namespace.get("state")
+            if current is not state:
+                return current(*args, **kwargs)
+            text = tab._state(*args, **kwargs)
+            if tab.buffer and tab.buffer[-1] == f"{text}\n":
+                tab.buffer.pop()
+            return text
+
         def click(id):
             tab.effect = True
             return tab.ax.click(id)
@@ -733,6 +844,8 @@ class Tab:
             return ax.Printed("scroll")
 
         def upload(id, *paths):
+            if tab.away:
+                raise ValueError("this tab is in another PC's browser, which reads its own disk: copy the file there (scp), then cdp('DOM.setFileInputFiles', backendNodeId=id, files=[its full path on that PC])")
             files = [os.path.abspath(p) for p in paths]
             if not files or not all(os.path.isfile(p) for p in files):
                 raise ValueError("upload(id, path, ...) needs existing files")
@@ -745,7 +858,11 @@ class Tab:
             tab._await_action()
             if JS_ACTION.search(expression):
                 tab.scripted_at = ax.now()
+                tab._wait_again()
             result = tab.cdp("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True, userGesture=True)
+            thrown = ((result.get("exceptionDetails") or {}).get("exception") or {}).get("description") or ""
+            if thrown.startswith("SyntaxError: Illegal return"):  # a function body: as a script, none of it ran
+                result = tab.cdp("Runtime.evaluate", expression=f"(async () => {{{expression}\n}})()", returnByValue=True, awaitPromise=True, userGesture=True)
             if result.get("exceptionDetails"):
                 details = result["exceptionDetails"]
                 raise RuntimeError("JavaScript failed: " + ((details.get("exception") or {}).get("description") or details.get("text", "exception")))
@@ -782,7 +899,9 @@ class Tab:
                     raise TimeoutError(f"network still busy after {timeout}s")
                 time.sleep(0.05)
 
-        def network(**criteria):
+        def network(urlContains=None, **criteria):
+            if urlContains is not None:
+                criteria["urlContains"] = urlContains
             network_filter(criteria)
             tab.router.pump()
             with tab.lock:
@@ -868,7 +987,7 @@ class Tab:
         def cdp(method, session_id=None, **params):
             return tab.cdp(method, session_id=session_id, **params)
 
-        return {"__name__": "__cell__", "__builtins__": __builtins__, "__bu_echo": echo, "json": json, "re": re, "time": time,
+        return {"__name__": "__cell__", "__builtins__": __builtins__, "__bu_echo": echo, "__bu_state": state_text, "json": json, "re": re, "time": time,
                 "math": math, "cdp": cdp, "goto": goto, "state": state, "click": click, "type": type_, "press": press,
                 "scroll": scroll, "upload": upload, "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
                 "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
@@ -948,6 +1067,11 @@ class Tab:
 
     def _compile(self, code):
         tree = ast.parse(code, "<cell>", "exec")
+        # state() prints the page when it stands alone; a cell that stores or searches it gets the text, not the print.
+        alone = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr)}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "state" and id(node) not in alone:
+                node.func.id = "__bu_state"
         if tree.body and isinstance(tree.body[-1], ast.Expr):
             last = tree.body[-1]
             call = ast.Call(ast.Name("__bu_echo", ast.Load()), [last.value], [])
@@ -970,6 +1094,8 @@ class Tab:
         # A cell that acted ends with the page, so the next step starts from what is there now.
         if self._ax is not None and getattr(self._ax, "acted", False):
             try:
+                if time.monotonic() >= self.deadline:
+                    raise TimeoutError("the cell used its whole time")
                 self._state()
             except Exception as failure:
                 self._emit(f"[state unavailable: {str(failure)[:200]}]")
@@ -1011,7 +1137,8 @@ class Tab:
             return str(failure)
         frames = [f for f in traceback.extract_tb(failure.__traceback__) if f.filename == "<cell>"]
         where = f" (cell line {frames[-1].lineno})" if frames else ""
-        return f"{type(failure).__name__}: {str(failure)[:1500]}{where}"
+        ended = ". The tab closed or lost its connection: the next action joins it again, or says that it is closed" if self.ended else ""
+        return f"{type(failure).__name__}: {str(failure)[:1500]}{where}{ended}"
 
     def state(self, max=3000):
         self.effect = False
@@ -1038,14 +1165,20 @@ class Tab:
         return {"data": shot["data"], "format": "jpeg", "width": round(width * scale), "height": round(height * scale), "url": self._page_url()}
 
     def _capture(self, params):
-        """Chrome renders no frame for a tab that is not the front tab of its window, so a capture can wait for ever (seen on
-        Windows with several tabs open). The tab is ours and a capture changes nothing, so the first wait is short; on a miss
-        the tab is brought forward and the capture asked again, once."""
+        """A capture waits for a frame, and Chromium draws none for a tab that is not the front tab of its window: every second
+        capture there waited for ever. A running screencast keeps the frames coming, and nobody sees the tab move. If there is
+        still none, the tab is brought forward and the capture asked again, once; not on another PC, where someone may look."""
+        self._read("Page.startScreencast", format="jpeg", quality=1, maxWidth=16, maxHeight=16)
         try:
             return self._read("Page.captureScreenshot", _response_timeout=CAPTURE_TIMEOUT, **params)
         except TimeoutError:
+            if self.away:
+                raise TimeoutError("that PC draws no picture of this tab now; read the page with state() or js()") from None
             self._read("Page.bringToFront")
             return self._read("Page.captureScreenshot", _response_timeout=CAPTURE_RETRY_TIMEOUT, **params)
+        finally:
+            with contextlib.suppress(Exception):
+                self._read("Page.stopScreencast", _response_timeout=2)
 
     def close(self):
         try:
