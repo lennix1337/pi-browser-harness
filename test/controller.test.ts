@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Controller, render, type Args } from '../src/controller.ts';
-import { endpoint, recordedEndpoint, type Request } from '../src/client.ts';
+import { cdpAlive, endpoint, recordedEndpoint, type Request } from '../src/client.ts';
 
 const ok = (output = '', url = 'https://example.com/') => ({ status: 'ok', output, url });
 
@@ -54,7 +56,8 @@ test('removed actions answer with the replacement instead of a bare unknown-acti
     assert.ok(response.value.message.includes(`"${action}"`), action);
   }
   const network = await controller.execute({ action: 'network' } as any);
-  assert.match(network.value.message, /network\(filter\)/);
+  assert.match(network.value.message, /network\(urlContains=\.\.\.\)/);
+  assert.doesNotMatch(network.value.message, /network\(filter\)/);
   const intercept = await controller.execute({ action: 'intercept_start' } as any);
   assert.match(intercept.value.message, /intercept\(rules\)/);
   assert.equal(calls.length, 1, 'only the open reached the transport');
@@ -322,4 +325,40 @@ test('a cell that dies mid-run returns the output it had printed and reports it 
   assert.equal(result.value.status, 'outcome_uncertain');
   assert.equal(result.value.output, 'tab 1\ntab 2\n');
   assert.deepEqual(seen, ['tab 1\n', 'tab 1\ntab 2\n']);
+});
+
+test('cdpAlive rejects HTTP redirects without contacting the Location target', async () => {
+  const targetHits: Array<string | undefined> = [];
+  const targetServer = createServer((req, res) => {
+    targetHits.push(req.url);
+    res.writeHead(200).end('{"marker":"reached"}');
+  });
+  await new Promise<void>(resolve => targetServer.listen(0, '127.0.0.1', resolve));
+  const targetPort = (targetServer.address() as AddressInfo).port;
+  const redirectServer = createServer((req, res) => {
+    if (req.url === '/json/version') {
+      res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/probe-marker` }).end();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>(resolve => redirectServer.listen(0, '127.0.0.1', resolve));
+  const redirectPort = (redirectServer.address() as AddressInfo).port;
+  const redirectOrigin = `http://127.0.0.1:${redirectPort}`;
+  try {
+    assert.equal(await cdpAlive(redirectOrigin), false);
+    const controller = new Controller(async () => { throw new Error('open failed'); });
+    const outcome = await controller.execute({ action: 'open', endpoint: redirectOrigin });
+    assert.equal(outcome.isError, true);
+    assert.equal(outcome.value.status, 'outcome_uncertain');
+    assert.equal(outcome.value.browser, 'unreachable');
+    assert.deepEqual(targetHits, []);
+  } finally {
+    redirectServer.closeAllConnections();
+    targetServer.closeAllConnections();
+    await Promise.all([
+      new Promise<void>(resolve => redirectServer.close(() => resolve())),
+      new Promise<void>(resolve => targetServer.close(() => resolve())),
+    ]);
+  }
 });

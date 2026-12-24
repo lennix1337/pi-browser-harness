@@ -61,20 +61,46 @@ test('stop answers and ends even when the browser never drops its connection', a
   }
 });
 
-test('the command prints one JSON line, on stdout when it worked and on stderr when it did not, and exits accordingly', () => {
+async function runCli(home, ...args) {
+  const command = spawn(process.execPath, [cli, ...args], { env: env(home), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  let stdout = '', stderr = '';
+  command.stdout.on('data', chunk => { stdout += chunk; });
+  command.stderr.on('data', chunk => { stderr += chunk; });
+  const [status] = await once(command, 'close');
+  return { status, stdout, stderr };
+}
+
+test('the command prints one JSON line, probes status live, cleans stale records, and exits accordingly', async () => {
   const home = mkdtempSync(join(tmpdir(), 'browser-cli-'));
+  const recordFile = join(home, 'browser.json');
+  const browser = await silentBrowser();
   try {
-    const run = (...args) => spawnSync(process.execPath, [cli, ...args], { env: env(home), encoding: 'utf8', timeout: 20_000, windowsHide: true });
-    const none = run('status');
+    const none = await runCli(home, 'status');
     assert.deepEqual([none.status, JSON.parse(none.stdout), none.stderr], [0, { status: 'not_started' }, '']);
-    const saved = { endpoint: 'http://127.0.0.1:1', ws: 'ws://127.0.0.1:1/devtools/browser/x', profile: 'p', pid: 1 };
-    writeFileSync(join(home, 'browser.json'), JSON.stringify(saved));
-    const recorded = run('status');
-    assert.deepEqual([recorded.status, JSON.parse(recorded.stdout), recorded.stderr], [0, { status: 'recorded', ...saved }, '']);
-    assert.ok(recorded.stdout.endsWith('}\n'), 'the whole line reached the pipe before the exit');
-    const usage = run('restart');
+    const saved = { endpoint: browser.endpoint, ws: browser.ws, profile: 'p', pid: 1 };
+    writeFileSync(recordFile, JSON.stringify(saved));
+    const running = await runCli(home, 'status');
+    assert.deepEqual([running.status, JSON.parse(running.stdout), running.stderr], [0, { status: 'running', ...saved }, '']);
+    assert.ok(running.stdout.endsWith('}\n'), 'the whole line reached the pipe before the exit');
+    assert.equal(existsSync(recordFile), true, 'a live browser keeps its record');
+    const wrong = { ...saved, ws: saved.ws + '-other' };
+    writeFileSync(recordFile, JSON.stringify(wrong));
+    const mismatch = await runCli(home, 'status');
+    assert.equal(mismatch.status, 1);
+    assert.equal(mismatch.stdout, '');
+    assert.match(JSON.parse(mismatch.stderr).message, /identity mismatch/i);
+    assert.equal(existsSync(recordFile), true, 'an identity mismatch keeps the record');
+    writeFileSync(recordFile, JSON.stringify(saved));
+    browser.close();
+    const stopped = await runCli(home, 'status');
+    assert.deepEqual([stopped.status, JSON.parse(stopped.stdout), stopped.stderr], [0, { status: 'not_running', ...saved }, '']);
+    assert.equal(existsSync(recordFile), false, 'a closed port removes the stale record');
+    const usage = await runCli(home, 'restart');
     assert.equal(usage.status, 1);
     assert.equal(usage.stdout, '');
     assert.match(JSON.parse(usage.stderr).message, /^Usage: npm run browser -- start \[--headless\] \| status \| stop$/);
-  } finally { rmSync(home, { recursive: true, force: true, maxRetries: 5 }); }
+  } finally {
+    browser.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  }
 });

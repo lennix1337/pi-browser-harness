@@ -496,5 +496,184 @@ class AxLifecycle(unittest.TestCase):
         self.assertNotIn("r1", helpers.inflight.get("net-session", {}))
 
 
+class RouterLifecycleAndConcurrency(unittest.TestCase):
+    def wait_until(self, predicate, timeout=1.0):
+        deadline = time.monotonic() + timeout
+        while not predicate() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        return predicate()
+
+    def test_idle_router_emits_zero_drains_when_all_tabs_rest_or_close_and_resumes_on_wake_or_open(self):
+        harness = Harness(self)
+        drain_count = [0]
+        drain_lock = threading.Lock()
+        orig_send = harness.send
+
+        def counting_send(request, response_timeout=5.0):
+            if request == {"meta": "drain_events"}:
+                with drain_lock:
+                    drain_count[0] += 1
+            return orig_send(request, response_timeout)
+
+        with patch.object(harness.helpers, "_send", counting_send):
+            router = repl.Router(min_interval=0.01, max_interval=0.1)
+            router.start()
+            self.addCleanup(router.stop)
+
+            # No tabs registered yet -> zero drains over 200 ms.
+            time.sleep(0.22)
+            with drain_lock:
+                self.assertEqual(drain_count[0], 0)
+
+            # Registering a tab resumes polling immediately.
+            tab = repl.Tab(router, ENDPOINT, "t1", "s1", ax_factory=FakeAx)
+            self.assertTrue(self.wait_until(lambda: drain_count[0] >= 1, timeout=0.5))
+
+            # Resting the only tab pauses polling completely.
+            router.set_resting("s1", True)
+            time.sleep(0.03)
+            with drain_lock:
+                at_rest = drain_count[0]
+            time.sleep(0.22)
+            with drain_lock:
+                self.assertEqual(drain_count[0], at_rest, "resting all tabs must stop drain_events polling")
+
+            # Waking the tab resumes polling immediately.
+            router.set_resting("s1", False)
+            self.assertTrue(self.wait_until(lambda: drain_count[0] > at_rest, timeout=0.5))
+
+            # Closing the last tab pauses polling completely again.
+            tab.close()
+            time.sleep(0.03)
+            with drain_lock:
+                at_close = drain_count[0]
+            time.sleep(0.22)
+            with drain_lock:
+                self.assertEqual(drain_count[0], at_close, "closing all tabs must stop drain_events polling")
+
+            # Opening a new tab resumes polling immediately.
+            tab2 = repl.Tab(router, ENDPOINT, "t2", "s2", ax_factory=FakeAx)
+            self.addCleanup(tab2.close)
+            self.assertTrue(self.wait_until(lambda: drain_count[0] > at_close, timeout=0.5))
+
+    def test_empty_drains_back_off_exponentially_and_new_request_wakes_immediately(self):
+        harness = Harness(self)
+        drain_times = []
+        drain_lock = threading.Lock()
+        orig_send = harness.send
+
+        def recording_send(request, response_timeout=5.0):
+            if request == {"meta": "drain_events"}:
+                with drain_lock:
+                    drain_times.append(time.monotonic())
+            return orig_send(request, response_timeout)
+
+        with patch.object(harness.helpers, "_send", recording_send):
+            router = repl.Router(min_interval=0.02, max_interval=0.4)
+            tab = repl.Tab(router, ENDPOINT, "t1", "s1", ax_factory=FakeAx)
+            self.addCleanup(tab.close)
+            router.start()
+            self.addCleanup(router.stop)
+
+            # Wait for exponential backoff: 0.02 + 0.04 + 0.08 + 0.16 + 0.32 = 0.62 s.
+            time.sleep(0.55)
+            with drain_lock:
+                idle_times = list(drain_times)
+            self.assertGreaterEqual(len(idle_times), 4)
+            self.assertLess(len(idle_times), 12, "exponential backoff should cap idle drains far below 50 Hz")
+            gaps = [b - a for a, b in zip(idle_times, idle_times[1:])]
+            self.assertGreater(gaps[-1], gaps[0] * 2, f"expected backoff growth, got gaps={gaps}")
+
+            # Now the router is sleeping in a long backoff interval (~0.32-0.40 s).
+            # Entering request_active() must wake it immediately and poll at min_interval.
+            with drain_lock:
+                before_req = len(drain_times)
+            req_start = time.monotonic()
+            with router.request_active():
+                self.assertTrue(self.wait_until(lambda: len(drain_times) > before_req, timeout=0.15))
+                wake_latency = drain_times[before_req] - req_start
+                self.assertLess(wake_latency, 0.12, "active request must wake router without waiting for backoff")
+                time.sleep(0.09)
+                with drain_lock:
+                    during_req = len(drain_times) - before_req
+            self.assertGreaterEqual(during_req, 3, "active request should sustain min_interval polling")
+
+    def test_blocking_dialog_on_one_tab_does_not_stall_other_tabs(self):
+        harness = Harness(self)
+        dialog_entered = threading.Event()
+        dialog_release = threading.Event()
+        orig_cdp = harness.cdp
+
+        def blocking_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Page.handleJavaScriptDialog" and session_id == "session-1":
+                dialog_entered.set()
+                dialog_release.wait(timeout=5.0)
+            return orig_cdp(method, session_id=session_id, _response_timeout=_response_timeout, **params)
+
+        with patch.object(harness.helpers, "cdp", blocking_cdp):
+            router = repl.Router(min_interval=0.01)
+            tab1 = repl.Tab(router, ENDPOINT, "target-1", "session-1", ax_factory=FakeAx)
+            tab2 = repl.Tab(router, ENDPOINT, "target-2", "session-2", ax_factory=FakeAx)
+            self.addCleanup(tab1.close)
+            self.addCleanup(tab2.close)
+
+            harness.events = [
+                {"method": "Page.javascriptDialogOpening", "session_id": "session-1",
+                 "params": {"type": "confirm", "message": "slow?", "defaultPrompt": ""}},
+                {"method": "Network.requestWillBeSent", "session_id": "session-2",
+                 "params": {"requestId": "r2", "type": "Fetch", "request": {"method": "GET", "url": "http://x/tab2"}}},
+            ]
+
+            pump_done = threading.Event()
+
+            def run_pump():
+                router.pump()
+                pump_done.set()
+
+            pumper = threading.Thread(target=run_pump, daemon=True)
+            pumper.start()
+            self.assertTrue(dialog_entered.wait(timeout=1.0), "tab1 dialog handler should start")
+
+            t0 = time.monotonic()
+            # tab2 operations and tab3 registration must complete immediately while tab1's dialog is blocked.
+            self.assertTrue(tab2._requesting())
+            net_items = tab2.namespace["network"]()
+            self.assertEqual([item["url"] for item in net_items], ["http://x/tab2"])
+            tab3 = repl.Tab(router, ENDPOINT, "target-3", "session-3", ax_factory=FakeAx)
+            self.addCleanup(tab3.close)
+            self.assertIs(router.get("session-3"), tab3)
+            tab2.close()
+            elapsed = time.monotonic() - t0
+
+            self.assertLess(elapsed, 0.5, "tab2 and register operations must not wait for tab1's blocked dialog")
+            self.assertFalse(pump_done.is_set(), "router.pump() remains synchronous until the dialog finishes")
+
+            dialog_release.set()
+            pumper.join(timeout=2.0)
+            self.assertTrue(pump_done.is_set())
+            self.assertIn("[dialog confirm] \"slow?\" (dismissed)", tab1.run("1")["output"])
+
+    def test_router_stop_terminates_thread_and_returns_thread_count_to_baseline(self):
+        Harness(self)
+        baseline = threading.active_count()
+        router = repl.Router(min_interval=0.01)
+        tab = repl.Tab(router, ENDPOINT, "t-stop", "s-stop", ax_factory=FakeAx)
+        tab_ref = weakref.ref(tab)
+        router.start()
+        self.assertTrue(self.wait_until(lambda: router.thread is not None and router.thread.is_alive()))
+        self.assertGreater(threading.active_count(), baseline)
+
+        tab.close()
+        del tab
+        router.stop()
+        router.stop()  # idempotent
+        gc.collect()
+
+        self.assertIsNone(router.thread)
+        self.assertTrue(self.wait_until(lambda: threading.active_count() == baseline, timeout=1.0))
+        self.assertEqual(threading.active_count(), baseline)
+        self.assertIsNone(tab_ref())
+
+
 if __name__ == "__main__":
     unittest.main()

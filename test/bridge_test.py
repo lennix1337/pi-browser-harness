@@ -284,6 +284,63 @@ class Serve(unittest.TestCase):
             self.assertEqual(outbox[2]["result"]["output"], "7\n")
 
 
+class RouterIntegration(unittest.TestCase):
+    def test_rest_returns_bool_and_gates_router_only_when_frozen_and_wake_resumes(self):
+        calls = []
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            calls.append((method, session_id, params))
+            if method == "Runtime.evaluate" and params.get("expression") == "document.visibilityState":
+                return {"result": {"value": visibility[0]}}
+            return {}
+
+        def fake_send(request, response_timeout=5.0):
+            return {"events": []}
+
+        visibility = ["visible"]
+        with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", fake_send):
+            worker = bridge.Worker(ENDPOINT, start_router=False)
+            tab = worker.tab({"target": "owned", "session": "s"}, fresh=True)
+            router = worker.router
+
+            # On non-Linux when visible, rest() skips freezing and returns False; router stays active.
+            with patch.object(bridge.sys, "platform", "darwin"):
+                frozen = worker.dispatch({"action": "rest", "target": "owned", "session": "s"})
+            self.assertFalse(frozen)
+            self.assertNotIn("s", router._resting)
+
+            # When hidden (or on Linux), rest() freezes and returns True; router marks session resting.
+            visibility[0] = "hidden"
+            with patch.object(bridge.sys, "platform", "darwin"):
+                frozen = worker.dispatch({"action": "rest", "target": "owned", "session": "s"})
+            self.assertTrue(frozen)
+            self.assertIn("s", router._resting)
+
+            # wake() clears resting state on the router.
+            bridge.wake(tab)
+            self.assertNotIn("s", router._resting)
+            worker.close_all()
+
+    def test_close_all_stops_the_router_thread(self):
+        import threading
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            return {}
+
+        def fake_send(request, response_timeout=5.0):
+            return {"events": []}
+
+        baseline = threading.active_count()
+        with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", fake_send):
+            worker = bridge.Worker(ENDPOINT, start_router=True)
+            worker.tab({"target": "owned", "session": "s"}, fresh=True)
+            self.assertIsNotNone(worker.router.thread)
+            self.assertTrue(worker.router.thread.is_alive())
+            worker.close_all()
+            self.assertIsNone(worker.router.thread)
+            self.assertEqual(threading.active_count(), baseline)
+
+
 class TypeDispatch(unittest.TestCase):
     def test_dispatches_builtin_type_and_tab_helper(self):
         import repl
