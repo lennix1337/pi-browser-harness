@@ -218,6 +218,11 @@ export async function start(headless, io = {}) {
     throw new Error(`${error.message}; ${AFTER_FAILED_START[outcome](child.pid)}`, { cause: error });
   }
 }
+let starting;
+/** The start of a browser_harness `open`: all sessions of this process that open at the same time wait for one start. */
+export function startShared() {
+  return starting ??= start(false).finally(() => { starting = undefined; });
+}
 export async function closeConnection(url, Constructor = WebSocket) {
   return new Promise((resolve, reject) => {
     const ws = new Constructor(url);

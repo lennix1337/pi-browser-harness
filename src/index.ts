@@ -5,7 +5,7 @@ import { BridgeSession, type Options as BridgeOptions } from './bridge-worker.ts
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { root } from './client.ts';
-import { activity, closeIdle, record, touch } from '../scripts/browser.mjs';
+import { activity, closeIdle, record, startShared, touch } from '../scripts/browser.mjs';
 
 /** The isolated browser closes after this long without a page action; 0 keeps it open. */
 export interface IdleOptions { minutes?: number; everyMs?: number; record?: string; activity?: string }
@@ -31,6 +31,9 @@ function idleMinutes(value = process.env.PI_BROWSER_HARNESS_IDLE_MINUTES) {
   return Number.isFinite(minutes) && minutes >= 0 ? minutes : 30;
 }
 
+
+// external: Only a Linux host is a server; on Windows and macOS a browser that opens by itself is a window on someone's screen.
+const start = process.platform === 'linux' && !process.env.PI_BROWSER_HARNESS_CDP_URL ? startShared : undefined;
 
 export function browserHarnessExtension(options: ExtensionOptions = {}) {
   return (pi: ExtensionAPI) => extension(pi, options);
@@ -87,7 +90,7 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
         if (sessions.size >= 32) throw new Error('32 browser session controllers retained; reload only after finishing/recording existing browser work.');
         const bridge = new BridgeSession(options.bridge);
         bridges.set(session, bridge);
-        sessions.set(session, controller = new Controller((request, signal, progress) => bridge.send(request, signal, progress)));
+        sessions.set(session, controller = new Controller((request, signal, progress) => bridge.send(request, signal, progress), undefined, start));
       }
       const busy = params.action !== undefined && !['status', 'read'].includes(params.action);
       if (busy) used();
