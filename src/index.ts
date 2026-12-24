@@ -47,22 +47,30 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
   const bridges = new Map<string, BridgeSession>();
   const idle = { minutes: options.idle?.minutes ?? idleMinutes(), file: options.idle?.record ?? record, used: options.idle?.activity ?? activity };
   const opened = new TabRecord(options.idle?.tabs ?? tabs);
-  // external: An idle browser retains multiple processes until it is closed.
-  let checking = false;
-  const check = async () => {
-    if (checking) return;
-    checking = true;
-    try {
-      await opened.closeUnused();
-      if (idle.minutes > 0) await closeIdle(idle.file, idle.used, idle.minutes * 60_000);
+  let cleaningTabs = false;
+  const checkTabs = async () => {
+    if (cleaningTabs) return;
+    cleaningTabs = true;
+    try { await opened.closeUnused(); }
+    catch {
+      // external: An unclassified probe failure must not stop future tab sweeps.
     }
+    finally { cleaningTabs = false; }
+  };
+  // external: An idle browser retains multiple processes until it is closed.
+  let checkingIdle = false;
+  const checkIdle = async () => {
+    if (checkingIdle || idle.minutes <= 0) return;
+    checkingIdle = true;
+    try { await closeIdle(idle.file, idle.used, idle.minutes * 60_000); }
     catch {
       // external: An unclassified probe failure does not prove that the browser is idle.
     }
-    finally { checking = false; }
+    finally { checkingIdle = false; }
   };
   const timer = setInterval(() => {
-    void check();
+    void checkTabs();
+    void checkIdle();
     for (const controller of sessions.values()) void controller.rest(REST_AFTER_MS);
   }, options.idle?.everyMs ?? 60_000);
   timer.unref();
