@@ -10,6 +10,8 @@ import { load } from './loader.ts';
 
 const home = mkdtempSync(join(process.env.RUNNER_TEMP ?? tmpdir(), 'pi-browser-real-'));
 process.env.PI_BROWSER_HARNESS_HOME = home;
+for (const name of ['PROFILE', 'PROXY', 'CDP_URL']) delete process.env['PI_BROWSER_HARNESS_' + name];
+for (const name of ['DISPLAY', 'WAYLAND_DISPLAY']) delete process.env[name];
 const output = resolve(process.env.PI_BROWSER_HARNESS_EVIDENCE ?? '../local-validation/runs/browser-harness', 'smoke-' + Date.now());
 mkdirSync(output, { recursive: true });
 let writes = 0;
@@ -35,13 +37,11 @@ const app = createServer((req, res) => {
 await new Promise<void>(resolve => app.listen(0, '127.0.0.1', resolve));
 const port = (app.address() as any).port;
 const base = 'http://127.0.0.1:' + port;
-const launched = JSON.parse(execFileSync(process.execPath, ['scripts/browser.mjs', 'start', '--headless'], { encoding: 'utf8', env: process.env }));
-const endpoint = launched.endpoint;
 const { tool, shutdown, cleanup } = await load();
-let mainTab: string | undefined, sentinel: string | undefined, crashTab: string | undefined;
+let endpoint: string, mainTab: string | undefined, sentinel: string | undefined, crashTab: string | undefined;
 const crashBridge = new BridgeSession();
 const crashController = new Controller((request, signal) => crashBridge.send(request, signal));
-const observations: Record<string, unknown> = { endpoint, upstream: 'browser-harness 0.1.13', externalInference: 0 };
+const observations: Record<string, unknown> = { upstream: 'browser-harness 0.1.13', externalInference: 0 };
 async function call(who: string, args: any) {
   const result = await tool.execute('smoke-' + who, args, undefined, undefined, owner(who));
   assert.equal(result.isError, false, JSON.stringify(result.details));
@@ -63,6 +63,12 @@ const rules = () => `[{"match": {"urlPattern": "${base}/capture*", "urlContains"
 const jsonOf = (expression: string) => `import json\nprint(json.dumps(js(${JSON.stringify(expression)})))`;
 let primary: unknown;
 try {
+  if (process.platform === 'linux') {
+    const together = await Promise.all(['task-owner', 'sentinel-owner'].map(who => call(who, { action: 'open' })));
+    endpoint = together[0].details.endpoint;
+    assert.equal(together[1].details.endpoint, endpoint, 'opens at the same time share the browser that one start opened');
+  } else endpoint = JSON.parse(execFileSync(process.execPath, ['scripts/browser.mjs', 'start', '--headless'], { encoding: 'utf8', env: process.env })).endpoint;
+  observations.endpoint = endpoint;
   sentinel = (await call('sentinel-owner', { action: 'open', endpoint, url: base + '/sentinel' })).details.tab;
   await cell('sentinel-owner', sentinel, 'wait_for(lambda: js("!!document.querySelector(\'#draft\')"))');
   const opened = await call('task-owner', { action: 'open', endpoint, url: base + '/form' });
