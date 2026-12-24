@@ -89,12 +89,16 @@ class Guard(unittest.TestCase):
     def test_refuses_what_would_leave_the_owned_tab_before_running_anything(self):
         for code in ["import browser_harness", "from browser_harness import helpers", "import websockets", "import cdp_use.client",
                      "import socket", "import subprocess", "from subprocess import run", "import ctypes", "from os import system",
-                     "_send({'meta': 'x'})", "import os\nos.system('calc')", "__import__('socket')", "import importlib"]:
+                     "_send({'meta': 'x'})", "import os\nos.system('calc')", "__import__('socket')", "import importlib",
+                     "import pty", "import os as o\nref = o.system",
+                     "import os\no = os\no.system('id')", "from os import *", "from os import posix_spawnp",
+                     "import os\nos.execvpe('sh', ['sh'], {})"]:
             with self.subTest(code=code), self.assertRaises(repl.Refused):
                 repl.check_code(code)
 
     def test_ordinary_cells_pass(self):
-        for code in ["import json, re, time", "x = 1\nx + 1", "from urllib.parse import quote", "import os\nos.environ.get('A')"]:
+        for code in ["import json, re, time", "import contextlib, io, sys\nsys.stdout", "x = 1\nx + 1", "from urllib.parse import quote", "import os\nos.environ.get('A')",
+                     "import os as o\no.environ.get('A')", "import os as o\no.path.join('a', 'b')"]:
             repl.check_code(code)
 
     def test_a_refused_cell_is_an_error_with_no_effect_and_nothing_sent(self):
@@ -103,6 +107,29 @@ class Guard(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertIn("subprocess", result["error"])
         self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set(), "only the tab's url is read")
+
+    def test_helpers_through_sys_modules_and_cross_cell_os_aliases_are_refused(self):
+        harness, _, tab = make_tab(self)
+        res = tab.run('import sys\nh = sys.modules["browser_harness.helpers"]\nh.cdp("Target.getTargets")\n')
+        self.assertEqual(res["status"], "error", "sys itself is ordinary; the browser helper it reaches is guarded")
+        self.assertIn("refused", res["error"])
+        self.assertEqual(tab.run("import os as o\no.environ.get('PATH')")["status"], "ok")
+        alias_res = tab.run("o.system('id')")
+        self.assertEqual(alias_res["status"], "error")
+        self.assertIn("refused", alias_res["error"])
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
+
+    def test_direct_helpers_handle_is_guarded_against_cell_calls(self):
+        harness, _, tab = make_tab(self)
+        self.assertFalse(hasattr(tab.namespace["cdp"], "__self__"))
+        tab.namespace["leaked"] = harness.helpers
+        res_cdp = tab.run('leaked.cdp("Target.getTargets")')
+        self.assertEqual(res_cdp["status"], "error")
+        self.assertIn("refused", res_cdp["error"])
+        res_send = tab.run('getattr(leaked, "_" + "send")({"meta": "drain_events"})')
+        self.assertEqual(res_send["status"], "error")
+        self.assertIn("refused", res_send["error"])
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
 
 
 class GuardedCdp(unittest.TestCase):
@@ -126,6 +153,31 @@ class GuardedCdp(unittest.TestCase):
         self.assertEqual(ok["status"], "ok")
         info = [c for c in harness.calls if c[0] == "Target.getTargetInfo"][0]
         self.assertEqual(info[2], {"targetId": "owned-target"}, "the target is forced to the owned one")
+
+    def test_profile_wide_cookie_reads_are_refused(self):
+        harness, _, tab = make_tab(self)
+        for method in ["Storage.getCookies", "Network.getAllCookies"]:
+            with self.subTest(method=method):
+                result = tab.run(f"cdp({method!r})")
+                self.assertEqual(result["status"], "error")
+                self.assertIn("refused", result["error"])
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
+
+    def test_raw_page_navigate_enforces_page_url_limits(self):
+        harness, _, tab = make_tab(self)
+        for cell in [
+            'cdp("Page.navigate", url="file:///tmp/canary.txt")',
+            'cdp("Page.navigate", url="javascript:alert(1)")',
+            'cdp("Page.navigate", url="https://user:pw@example.com/")',
+            'cdp("Page.navigate")',
+        ]:
+            with self.subTest(cell=cell):
+                result = tab.run(cell)
+                self.assertEqual(result["status"], "error")
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
+        ok = tab.run('cdp("Page.navigate", url="https://example.com/")')
+        self.assertEqual(ok["status"], "ok")
+        self.assertIn("Page.navigate", harness.methods())
 
     def test_the_tab_url_is_reported_after_every_cell(self):
         _, _, tab = make_tab(self)
