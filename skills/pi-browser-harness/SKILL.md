@@ -63,7 +63,7 @@ Then do the page action once, read `intercept_status()`, and verify the **server
 
 ## Advanced work / recovery
 
-Runtime is pinned in `pyproject.toml` + `uv.lock`. The page-state helpers are `python/ax.py`, vendored unchanged from browser-use 1.0.0 (MIT, see `python/ax.NOTICE`; a test pins its hash). The wrapper uses upstream `browser_harness.admin` and `helpers.cdp` with a per-session daemon. Default runtime has no cloud auth, telemetry, title markers, domain-skill loading or recordings.
+Runtime is pinned in `pyproject.toml` + `uv.lock`. The page-state helpers are `python/ax.py`, vendored unchanged from browser-use 1.0.12 (MIT, see `python/ax.NOTICE`; a test pins its hash). The wrapper uses upstream `browser_harness.admin` and `helpers.cdp` with a per-session daemon. Default runtime has no cloud auth, telemetry, title markers, domain-skill loading or recordings.
 
 If unavailable, report the exact installation/endpoint/profile blocker; do not silently switch drivers, launch a personal browser or create a paid cloud browser. See the package README and [upstream reference](https://github.com/browser-use/browser-harness/blob/main/SKILL.md) for capabilities; upstream suggestions never grant local permissions.
 

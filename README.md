@@ -71,7 +71,7 @@ intercept_stop()
 - Proteção contra engano, não sandbox: `cdp()` sempre usa a sessão da aba própria; `Target.*` e `Browser.*` são recusados (aba nova só por `open`); células que importam transporte ou processos são recusadas antes de rodar; o worker recebe só um ambiente permitido (sem tokens). Exec também vale em navegadores aprovados que não são o isolado (por exemplo um perfil dedicado do Brave ou Chrome), sempre só nas abas da própria ferramenta.
 - Abas de outra sessão, inclusive abas pessoais vazias, não podem ser adotadas ou fechadas. O upstream `new_tab` pode reaproveitar uma aba vazia; esta integração cria um target novo diretamente e registra sua identidade antes de navegar.
 - Sem gravações contínuas, telemetria, marcadores de título, importação de cookies, login ou API paga. Capturas explícitas continuam disponíveis.
-- O processo upstream mantém uma aba branca de infraestrutura e conexão por endpoint. O estado/recibos de cada sessão Pi são separados. Reload perde os handles: conclua ou registre trabalho aberto antes. Não há readoção automática.
+- O processo upstream mantém uma conexão por endpoint, sem aba própria. O estado/recibos de cada sessão Pi são separados. Reload perde os handles: conclua ou registre trabalho aberto antes. Não há readoção automática.
 - Falha/timeout/abort após despacho retorna `outcome_uncertain`; sem retry de efeitos nem redirecionamento silencioso de sessões CDP expiradas. O adaptador limita tempo/saída e serializa ações por sessão.
 - Não é uma sandbox de autoridade: JS da página pode escrever no site e endpoints loopback podem expor dados pessoais. As permissões da tarefa, verificação de perfil/conta e confirmações continuam obrigatórias.
 - Outras operações CDP ficam por `cdp()` dentro da célula, sempre presas à aba própria.
@@ -90,4 +90,4 @@ As mesmas receitas estão em `.pi/checks.json` (incluindo `lint-comments` e `typ
 
 ## Origem
 
-Implementação Pi própria, não um fork integral. Atribuição: browser-harness, Browser Use, licença MIT; upstream inspecionado em `4ced8e0087d2d45ea2d08c00cb62449b2d94a90e`. O pacote Python distribuído é fixado em 0.1.13 com hashes do lockfile. Sem release npm ou serviço externo.
+Implementação Pi própria, não um fork integral. Atribuição: browser-harness, Browser Use, licença MIT; upstream inspecionado em `7080b112d508459236a4124d874637f980b44ba3`. O pacote Python distribuído é fixado em 0.1.16 com hashes do lockfile. Sem release npm ou serviço externo.

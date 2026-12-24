@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BridgeSession } from '../src/bridge-worker.ts';
+import { installation } from '../src/client.ts';
 import { Controller } from '../src/controller.ts';
 import { load } from './loader.ts';
 
@@ -41,7 +42,7 @@ const { tool, shutdown, cleanup } = await load();
 let endpoint: string, mainTab: string | undefined, sentinel: string | undefined, crashTab: string | undefined;
 const crashBridge = new BridgeSession();
 const crashController = new Controller((request, signal) => crashBridge.send(request, signal));
-const observations: Record<string, unknown> = { upstream: 'browser-harness 0.1.16', externalInference: 0 };
+const observations: Record<string, unknown> = { upstream: installation().version, externalInference: 0 };
 async function call(who: string, args: any) {
   const result = await tool.execute('smoke-' + who, args, undefined, undefined, owner(who));
   assert.equal(result.isError, false, JSON.stringify(result.details));

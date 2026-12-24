@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ax  # noqa: E402  vendored from browser-use 1.0.0, never edited
+import ax  # noqa: E402  vendored from browser-use 1.0.12, never edited
 
 OUTPUT_LIMIT = 1_000_000
 PAGE_TIMEOUT = 40.0
