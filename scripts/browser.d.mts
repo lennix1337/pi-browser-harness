@@ -2,6 +2,7 @@
 export const record: string;
 export const activity: string;
 export function touch(file?: string): void;
+export function startShared(): Promise<{ endpoint: string }>;
 export type IdleResult = { status: 'disabled' | 'not_started' | 'not_running' | 'in_use' | 'refused' | 'closed_idle'; [key: string]: unknown };
 export function closeIdle(file: string | undefined, used: string | undefined, idleMs: number, io?: {
   now?: number;

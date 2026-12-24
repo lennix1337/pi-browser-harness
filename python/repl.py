@@ -308,42 +308,152 @@ WEBMCP_CALL_JS = r"""async (name, args) => {
 class Router:
     """Drains the daemon's event buffer once and hands each event to the tab that owns its session."""
 
-    def __init__(self, min_interval=0.025):
+    def __init__(self, min_interval=0.025, max_interval=1.0):
         from browser_harness import helpers
         self.helpers = helpers
         self.tabs = {}
-        self.lock = threading.Lock()
+        self._tabs_lock = threading.Lock()
+        self._cond = threading.Condition(self._tabs_lock)
+        self._drain_lock = threading.Lock()
+        self._resting = set()
+        self._active_requests = 0
+        self._stop = False
+        self._wake_seq = 0
         self.min_interval = min_interval
+        self.max_interval = max_interval
         self.thread = None
 
     def register(self, tab):
-        self.tabs[tab.session] = tab
+        with self._cond:
+            self.tabs[tab.session] = tab
+            self._resting.discard(tab.session)
+            self._wake_seq += 1
+            self._cond.notify_all()
 
     def unregister(self, session):
-        self.tabs.pop(session, None)
+        with self._cond:
+            self.tabs.pop(session, None)
+            self._resting.discard(session)
+            self._cond.notify_all()
+
+    def set_resting(self, session, resting):
+        with self._cond:
+            if resting:
+                if session in self.tabs:
+                    self._resting.add(session)
+            else:
+                self._resting.discard(session)
+                self._wake_seq += 1
+            self._cond.notify_all()
+
+    def get(self, session):
+        with self._tabs_lock:
+            return self.tabs.get(session)
+
+    def snapshot(self):
+        with self._tabs_lock:
+            return list(self.tabs.values())
+
+    @contextlib.contextmanager
+    def request_active(self):
+        with self._cond:
+            self._active_requests += 1
+            self._wake_seq += 1
+            self._cond.notify_all()
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._active_requests = max(0, self._active_requests - 1)
+
+    def _has_active_tabs(self):
+        return any(session not in self._resting for session in self.tabs)
 
     def pump(self):
-        with self.lock:
+        ax_pumps = []
+        seen_ax = set()
+        dialogs = []
+        with self._drain_lock:
             events = self.helpers._send({"meta": "drain_events"}).get("events", [])
             for event in events:
                 params = event.get("params") or {}
-                tab = self.tabs.get(event.get("session_id") or params.get("sessionId"))
+                session = event.get("session_id") or params.get("sessionId")
+                with self._tabs_lock:
+                    tab = self.tabs.get(session)
                 if tab is not None:
-                    tab.on_event(event)
+                    pending = tab.on_event(event)
+                    if pending is not None:
+                        kind, action = pending
+                        if kind == "dialog":
+                            dialogs.append(action)
+                        elif kind == "ax":
+                            key = id(getattr(action, "__self__", action))
+                            if key not in seen_ax:
+                                seen_ax.add(key)
+                                ax_pumps.append(action)
+        for ax_pump in ax_pumps:
+            ax_pump()
+        for handle_dialog in dialogs:
+            handle_dialog()
+        return len(events)
+
+    def _loop(self):
+        interval = self.min_interval
+        while True:
+            with self._cond:
+                while not self._stop and not self._has_active_tabs():
+                    interval = self.min_interval
+                    self._cond.wait()
+                if self._stop:
+                    return
+                seq = self._wake_seq
+            try:
+                drained = self.pump()
+            except Exception:  # daemon not up yet or restarting
+                with self._cond:
+                    if self._stop:
+                        return
+                    if self._wake_seq == seq:
+                        self._cond.wait(timeout=0.5)
+                    if self._wake_seq != seq:
+                        interval = self.min_interval
+                continue
+            with self._cond:
+                if self._stop:
+                    return
+                if not self._has_active_tabs():
+                    interval = self.min_interval
+                    continue
+                if drained > 0 or self._active_requests > 0 or self._wake_seq != seq:
+                    interval = self.min_interval
+                    sleep_for = interval
+                else:
+                    sleep_for = interval
+                    interval = min(max(interval * 2, self.min_interval), self.max_interval)
+                if self._wake_seq == seq:
+                    self._cond.wait(timeout=sleep_for)
+                if self._wake_seq != seq:
+                    interval = self.min_interval
 
     def start(self):
-        if self.thread is not None:
-            return
+        with self._cond:
+            if self.thread is not None and self.thread.is_alive():
+                return
+            self._stop = False
+            thread = threading.Thread(target=self._loop, daemon=True, name="pi-event-router")
+            self.thread = thread
+        thread.start()
 
-        def loop():
-            while True:
-                try:
-                    self.pump()
-                    time.sleep(self.min_interval)
-                except Exception:  # daemon not up yet or restarting
-                    time.sleep(0.5)
-        self.thread = threading.Thread(target=loop, daemon=True, name="pi-event-router")
-        self.thread.start()
+    def stop(self, timeout=1.0):
+        with self._cond:
+            self._stop = True
+            thread = self.thread
+            self._cond.notify_all()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        with self._cond:
+            if self.thread is thread and (thread is None or not thread.is_alive()):
+                self.thread = None
 
 
 _SEND_LOCK = threading.Lock()
@@ -398,8 +508,7 @@ class Tab:
         method, params = event.get("method", ""), event.get("params") or {}
         with self.lock:
             if method == "Page.javascriptDialogOpening":
-                self._dialog(params)
-                return
+                return self._prepare_dialog(params)
             if method.startswith("Network."):
                 apply_network_event(self.network_entries, event)
                 rid = params.get("requestId")
@@ -411,16 +520,19 @@ class Tab:
             self.ax_queue.append(event)
             helpers = self._ax
         pump = getattr(helpers, "_pump", None)
-        if callable(pump):
-            pump()
+        return ("ax", pump) if callable(pump) else None
 
-    def _dialog(self, params):
+    def _prepare_dialog(self, params):
         kind = params.get("type")
         accept = kind in ("alert", "beforeunload") or self.dialog_accept
         self.dialog_reports.append(f"[dialog {kind}] {ax.quote(ax.clip(params.get('message', ''), 300))} ({'accepted' if accept else 'dismissed'})")
+        prompt_text = params.get("defaultPrompt", "")
+        return ("dialog", lambda: self._handle_dialog(accept, prompt_text))
+
+    def _handle_dialog(self, accept, prompt_text):
         try:
             self.helpers.cdp("Page.handleJavaScriptDialog", session_id=self.session, accept=accept,
-                             promptText=params.get("defaultPrompt", ""), _response_timeout=5)
+                             promptText=prompt_text, _response_timeout=5)
         except Exception:
             pass
 
