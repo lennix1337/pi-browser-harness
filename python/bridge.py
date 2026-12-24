@@ -241,24 +241,41 @@ class Worker:
         cdp("Page.addScriptToEvaluateOnNewDocument", session_id=session, source=WEBMCP_SHIM_JS)
         return session
 
-    def open(self, host=None):
+    def open(self, host=None, viewport=None, color_scheme=None):
         from browser_harness.helpers import cdp
+        from repl import validate_emulate_args, validate_viewport_dict
+        validated_viewport = validate_viewport_dict(viewport)
+        if color_scheme is not None:
+            validate_emulate_args(color_scheme=color_scheme)
         target = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]
+        tab = None
         try:
             session = self.attach(target)
             profile = profile_of(target, session) if host else None
+            tab = self.tab({"target": target, "session": session, "host": host}, fresh=True)
+            if validated_viewport is not None:
+                tab.apply_viewport(
+                    width=validated_viewport["width"],
+                    height=validated_viewport["height"],
+                    device_scale_factor=validated_viewport["deviceScaleFactor"],
+                    mobile=validated_viewport["mobile"],
+                )
+            if color_scheme is not None:
+                tab.apply_emulation(color_scheme=color_scheme)
         except Exception:
+            if tab is not None:
+                with contextlib.suppress(Exception):
+                    tab.close()
             try:
                 cdp("Target.closeTarget", targetId=target)
             finally:
                 raise
-        self.tab({"target": target, "session": session, "host": host}, fresh=True)
         return {"target": target, "session": session, **({"profile": profile} if profile else {})}
 
     def dispatch(self, request, on_output=None):
         action = request.get("action")
         if action == "open":
-            return self.open(request.get("host"))
+            return self.open(request.get("host"), viewport=request.get("viewport"), color_scheme=request.get("colorScheme"))
         if action not in {"exec", "state", "screenshot", "close", "rest"}:
             raise ValueError("Unknown action")
         if action == "close":

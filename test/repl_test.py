@@ -933,5 +933,169 @@ class Interception(unittest.TestCase):
         self.assertIsNotNone(tab.interceptor)
 
 
+class EmulationHelpers(unittest.TestCase):
+    def test_resize_applies_and_resets_device_metrics_on_owned_session(self):
+        harness, _, tab = make_tab(self)
+        res = tab.run("resize(375, 812, device_scale_factor=2, mobile=True)")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn(("Emulation.setDeviceMetricsOverride", "owned-session",
+                       {"width": 375, "height": 812, "deviceScaleFactor": 2.0, "mobile": True}), harness.calls)
+        self.assertEqual(tab._viewport, {"width": 375, "height": 812, "deviceScaleFactor": 2, "mobile": True})
+
+        cleared = tab.run("resize(reset=True)")
+        self.assertEqual(cleared["status"], "ok")
+        self.assertIn(("Emulation.clearDeviceMetricsOverride", "owned-session", {}), harness.calls)
+        self.assertIsNone(tab._viewport)
+
+    def test_resize_rejects_invalid_arguments_before_sending_cdp(self):
+        harness, _, tab = make_tab(self)
+        bad_calls = [
+            "resize()",
+            "resize(0, 800)",
+            "resize(800, -1)",
+            "resize(True, 800)",
+            "resize(375.5, 812)",
+            "resize(375, 812, device_scale_factor=0)",
+            "resize(375, 812, device_scale_factor=-2)",
+            "resize(375, 812, device_scale_factor=11)",
+            "resize(375, 812, device_scale_factor=True)",
+            "resize(375, 812, mobile='yes')",
+            "resize(375, 812, reset=True)",
+            "resize(reset='yes')",
+        ]
+        for code in bad_calls:
+            with self.subTest(code=code):
+                res = tab.run(code)
+                self.assertEqual(res["status"], "error")
+                self.assertIn("ValueError", res["error"])
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
+
+    def test_emulate_no_args_returns_summary_without_cdp_or_effect(self):
+        harness, _, tab = make_tab(self)
+        res = tab.run("emulate()\n1/0")
+        self.assertEqual(res["status"], "error", "read-only emulate() summary is not an effect")
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
+        empty = tab.run("emulate()")
+        self.assertEqual(empty["status"], "ok")
+        self.assertEqual(empty["output"].strip(), "{}")
+
+    def test_emulate_merges_media_features_and_applies_all_domains(self):
+        harness, _, tab = make_tab(self)
+        r1 = tab.run("emulate(color_scheme='dark', media='print')")
+        self.assertEqual(r1["status"], "ok")
+        self.assertIn(
+            ("Emulation.setEmulatedMedia", "owned-session",
+             {"media": "print", "features": [{"name": "prefers-color-scheme", "value": "dark"}]}),
+            harness.calls,
+        )
+        r2 = tab.run("emulate(reduced_motion='reduce', forced_colors='active', contrast='more')")
+        self.assertEqual(r2["status"], "ok")
+        media_calls = [p for m, s, p in harness.calls if m == "Emulation.setEmulatedMedia" and s == "owned-session"]
+        self.assertEqual(media_calls[-1], {
+            "media": "print",
+            "features": [
+                {"name": "prefers-color-scheme", "value": "dark"},
+                {"name": "prefers-reduced-motion", "value": "reduce"},
+                {"name": "forced-colors", "value": "active"},
+                {"name": "prefers-contrast", "value": "more"},
+            ],
+        })
+        r3 = tab.run("emulate(network='slow-3g', cpu_throttling_rate=4, geolocation={'latitude': 37.77, 'longitude': -122.42, 'accuracy': 15}, user_agent='Bot/1.0', has_touch=True)")
+        self.assertEqual(r3["status"], "ok")
+        self.assertIn(("Network.emulateNetworkConditions", "owned-session", repl.NETWORK_PRESETS["slow-3g"]), harness.calls)
+        self.assertIn(("Emulation.setCPUThrottlingRate", "owned-session", {"rate": 4.0}), harness.calls)
+        self.assertIn(("Emulation.setGeolocationOverride", "owned-session", {"latitude": 37.77, "longitude": -122.42, "accuracy": 15.0}), harness.calls)
+        self.assertIn(("Emulation.setUserAgentOverride", "owned-session", {"userAgent": "Bot/1.0"}), harness.calls)
+        self.assertIn(("Emulation.setTouchEmulationEnabled", "owned-session", {"enabled": True}), harness.calls)
+
+        summary = tab.apply_emulation()
+        self.assertEqual(summary["color_scheme"], "dark")
+        self.assertEqual(summary["network"], "slow-3g")
+        self.assertEqual(summary["cpu_throttling_rate"], 4)
+        self.assertEqual(summary["user_agent"], "Bot/1.0")
+        self.assertTrue(summary["has_touch"])
+
+        r_custom = tab.run("emulate(network={'offline': False, 'latency': 50, 'downloadThroughput': 100000, 'uploadThroughput': 50000, 'connectionType': 'wifi'})")
+        self.assertEqual(r_custom["status"], "ok")
+        self.assertIn(
+            ("Network.emulateNetworkConditions", "owned-session",
+             {"offline": False, "latency": 50, "downloadThroughput": 100000, "uploadThroughput": 50000, "connectionType": "wifi"}),
+            harness.calls,
+        )
+
+    def test_emulate_reset_clears_overrides_without_disabling_focus_emulation(self):
+        harness, _, tab = make_tab(self)
+        tab.run("emulate(color_scheme='dark', network='offline', cpu_throttling_rate=3, geolocation={'latitude': 10, 'longitude': 20}, user_agent='UA', has_touch=True)")
+        harness.calls.clear()
+        res = tab.run("emulate(reset=True)")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["output"].strip(), "{}")
+        methods = [m for m, s, _ in harness.calls if s == "owned-session"]
+        self.assertIn("Emulation.setEmulatedMedia", methods)
+        self.assertIn("Network.emulateNetworkConditions", methods)
+        self.assertIn("Emulation.setCPUThrottlingRate", methods)
+        self.assertIn("Emulation.clearGeolocationOverride", methods)
+        self.assertIn("Emulation.setUserAgentOverride", methods)
+        self.assertIn("Emulation.setTouchEmulationEnabled", methods)
+        self.assertNotIn("Emulation.setFocusEmulationEnabled", methods)
+        self.assertEqual(tab.apply_emulation(), {})
+
+    def test_emulate_rejects_invalid_arguments_atomically_before_cdp(self):
+        harness, _, tab = make_tab(self)
+        bad_calls = [
+            "emulate(color_scheme='sepia')",
+            "emulate(reduced_motion='fast')",
+            "emulate(forced_colors='yes')",
+            "emulate(contrast='high')",
+            "emulate(media='braille')",
+            "emulate(network='5g')",
+            "emulate(network={'latency': -5})",
+            "emulate(network={'unknown': 1})",
+            "emulate(cpu_throttling_rate=-1)",
+            "emulate(cpu_throttling_rate=0)",
+            "emulate(cpu_throttling_rate=True)",
+            "emulate(geolocation={'latitude': 95, 'longitude': 0})",
+            "emulate(geolocation={'latitude': 0, 'longitude': -181})",
+            "emulate(geolocation={'latitude': 0, 'longitude': 0, 'accuracy': 0})",
+            "emulate(user_agent=123)",
+            "emulate(has_touch='yes')",
+            "emulate(reset=True, color_scheme='dark')",
+            "emulate(color_scheme='dark', cpu_throttling_rate=-2)",
+        ]
+        for code in bad_calls:
+            with self.subTest(code=code):
+                res = tab.run(code)
+                self.assertEqual(res["status"], "error")
+                self.assertIn("ValueError", res["error"])
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
+
+    def test_close_clears_active_viewport_and_emulation_without_disabling_focus(self):
+        harness, _, tab = make_tab(self)
+        tab.run("resize(390, 844, mobile=True)")
+        tab.run("emulate(color_scheme='dark', network='slow-3g', cpu_throttling_rate=2, geolocation={'latitude': 1, 'longitude': 2})")
+        harness.calls.clear()
+        tab.close()
+        methods = [m for m, s, _ in harness.calls if s == "owned-session"]
+        self.assertIn("Emulation.clearDeviceMetricsOverride", methods)
+        self.assertIn("Emulation.setEmulatedMedia", methods)
+        self.assertIn("Network.emulateNetworkConditions", methods)
+        self.assertIn("Emulation.setCPUThrottlingRate", methods)
+        self.assertIn("Emulation.clearGeolocationOverride", methods)
+        self.assertNotIn("Emulation.setFocusEmulationEnabled", methods)
+        self.assertIsNone(tab._viewport)
+        self.assertEqual(tab._emulation, {})
+
+    def test_join_resets_tracked_viewport_and_emulation_state(self):
+        harness, _, tab = make_tab(self)
+        tab.run("resize(390, 844, mobile=True)")
+        tab.run("emulate(color_scheme='dark', network='offline')")
+        harness.calls.clear()
+        tab.join("reconnected-session")
+        self.assertIsNone(tab._viewport)
+        self.assertEqual(tab._emulation, {})
+        self.assertEqual(harness.calls, [])
+        self.assertEqual(tab.run("emulate()")["output"].strip(), "{}")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -367,5 +367,39 @@ class TypeDispatch(unittest.TestCase):
         )
 
 
+class OpenEmulation(Serve):
+    def test_open_applies_viewport_and_color_scheme_before_returning(self):
+        answers = {**self.page, "Target.createTarget": {"targetId": "owned"}, "Target.attachToTarget": {"sessionId": "s"}}
+        req = {
+            "id": 1, "action": "open", "endpoint": ENDPOINT,
+            "viewport": {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True},
+            "colorScheme": "dark",
+        }
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker([self.hello, req, self.cell(2, "emulate()")], root, answers)
+            self.assertTrue(outbox[1]["ok"])
+            self.assertIn(
+                ("Emulation.setDeviceMetricsOverride", "s",
+                 {"width": 390, "height": 844, "deviceScaleFactor": 2.0, "mobile": True}),
+                calls,
+            )
+            self.assertIn(
+                ("Emulation.setEmulatedMedia", "s",
+                 {"media": "", "features": [{"name": "prefers-color-scheme", "value": "dark"}]}),
+                calls,
+            )
+            self.assertEqual(outbox[2]["result"]["output"].strip(), "{'color_scheme': 'dark'}")
+
+    def test_open_rejects_invalid_viewport_or_color_scheme_before_creating_target(self):
+        with tempfile.TemporaryDirectory() as root:
+            for bad in [
+                {"id": 1, "action": "open", "endpoint": ENDPOINT, "viewport": {"width": 0, "height": 600}},
+                {"id": 2, "action": "open", "endpoint": ENDPOINT, "colorScheme": "sepia"},
+            ]:
+                _, outbox, calls, _ = self.run_worker([self.hello, bad], root)
+                self.assertFalse(outbox[1]["ok"])
+                self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
