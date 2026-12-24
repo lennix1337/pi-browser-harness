@@ -34,7 +34,7 @@ export const bridgeDeadline = (request: { action: string; timeout?: unknown }) =
 
 /** Whether a CDP origin still answers: one GET of /json/version, never a page attach. */
 export async function cdpAlive(origin: string, timeoutMs = 2000): Promise<boolean> {
-  try { return (await fetch(`${origin}/json/version`, { signal: AbortSignal.timeout(timeoutMs) })).ok; }
+  try { return (await fetch(`${origin}/json/version`, { signal: AbortSignal.timeout(timeoutMs), redirect: 'error' })).ok; }
   catch { return false; }
 }
 

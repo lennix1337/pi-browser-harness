@@ -122,7 +122,7 @@ export function majorVersion(exe, platform = process.platform, run = spawnSync, 
 
 function launchBrowser(profile, logFd, headless, env = process.env) {
   const exe = (headless && headlessExecutable()) || executable();
-  return spawn(exe, browserArgs(profile, headless, env, headless ? majorVersion(exe) : null), { detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
+  return spawn(exe, browserArgs(profile, headless, env, headless ? majorVersion(exe) : null), { env, detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
 }
 
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
@@ -151,6 +151,15 @@ export function noDisplay(platform = process.platform, env = process.env) {
   return platform === 'linux' && !env.DISPLAY && !env.WAYLAND_DISPLAY;
 }
 
+// external: Chromium exits with code 21 when another browser holds the profile; the port file it left there is the only way to that browser.
+async function browserOn(active) {
+  const port = readActivePort(active);
+  if (!port) return null;
+  const endpoint = 'http://127.0.0.1:' + port.port;
+  const info = await version(endpoint).catch(() => null);
+  return info?.webSocketDebuggerUrl?.endsWith(port.path) ? { endpoint, ws: info.webSocketDebuggerUrl } : null;
+}
+
 /**
  * `io` is the test seam: `dir` holds the record and the profile, `launch` starts the process (it may be async),
  * `readyMs` bounds the wait for its debugging port, `kill` ends the launched tree when that wait fails and
@@ -170,7 +179,13 @@ export async function start(headless, io = {}) {
   const { mkdtempSync, rmSync } = await import('node:fs');
   const profile = env.PI_BROWSER_HARNESS_PROFILE || mkdtempSync(join(dir, 'profile-'));
   mkdirSync(profile, { recursive: true });
-  rmSync(join(profile, 'DevToolsActivePort'), { force: true });
+  const active = join(profile, 'DevToolsActivePort');
+  const live = await browserOn(active);
+  if (live) {
+    writeFileSync(file, JSON.stringify({ ...live, profile }, null, 2));
+    return { status: 'running', endpoint: live.endpoint, profile };
+  }
+  rmSync(active, { force: true });
   const log = join(profile, 'browser.log');
   const logFd = openSync(log, 'a');
   let child;
@@ -181,7 +196,6 @@ export async function start(headless, io = {}) {
   child.once('exit', code => { failure = new Error('Browser exited before readiness: ' + code); });
   child.unref();
   try {
-    const active = join(profile, 'DevToolsActivePort');
     const deadline = Date.now() + readyMs;
     while (Date.now() < deadline) {
       if (failure) throw failure;
@@ -193,7 +207,7 @@ export async function start(headless, io = {}) {
         try { info = await waitForVersion(endpoint, path, version, delay, deadline); }
         catch (error) { throw new Error(error.message + '; own browser log: ' + log); }
         writeFileSync(file, JSON.stringify({ endpoint, ws: info.webSocketDebuggerUrl, profile, pid: child.pid }, null, 2));
-        return { status: 'started', endpoint, profile, configure: 'Set PI_BROWSER_HARNESS_CDP_URL to endpoint, or pass endpoint to browser_harness open.' };
+        return { status: 'started', endpoint, profile, configure: 'browser_harness open uses this recorded endpoint by default; pass endpoint or set PI_BROWSER_HARNESS_CDP_URL only to override.' };
       }
       await delay(150);
     }
@@ -203,6 +217,14 @@ export async function start(headless, io = {}) {
     const outcome = await endLaunched(child, kill, confirmMs);
     throw new Error(`${error.message}; ${AFTER_FAILED_START[outcome](child.pid)}`, { cause: error });
   }
+}
+// external: A child process inherits every token in the Pi environment, and this one renders untrusted pages: it gets only what Chromium reads.
+const BROWSER_ENV = /^(PATH|HOME|TMPDIR|LANG|LANGUAGE|LC_\w+|TZ|LD_LIBRARY_PATH|DISPLAY|XAUTHORITY|WAYLAND_DISPLAY|XDG_\w+|DBUS_SESSION_BUS_ADDRESS|DESKTOP_SESSION|GNOME_\w+|KDE_\w+|\w+_PROXY|PI_BROWSER_HARNESS_\w+)$/i;
+let starting;
+/** The start of a browser_harness `open`: all sessions of this process that open at the same time wait for one start. */
+export function startShared() {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => BROWSER_ENV.test(name)));
+  return starting ??= start(false, { env }).finally(() => { starting = undefined; });
 }
 export async function closeConnection(url, Constructor = WebSocket) {
   return new Promise((resolve, reject) => {
@@ -270,13 +292,20 @@ export async function closeIdle(file = record, used = activity, idleMs, io = {})
   return { status: 'closed_idle', idleMinutes: Math.round(idle / 60000), profileRetained: saved.profile };
 }
 
+export async function status(file = record, probe = version) {
+  const { saved, current, gone } = await recordedBrowser(file, probe);
+  if (!saved) return { status: 'not_started' };
+  if (gone) return { status: 'not_running', ...saved };
+  if (current.webSocketDebuggerUrl !== saved.ws) throw new Error('Browser identity mismatch; inspect browser.json.');
+  return { status: 'running', ...saved };
+}
+
 if (process.argv[1] && resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()) {
 const [action, flag] = process.argv.slice(2);
 let stream = process.stdout, code = 0, answer;
 try {
   if (!['start', 'stop', 'status'].includes(action) || (flag && !(action === 'start' && flag === '--headless')) || process.argv.length > 4) throw new Error('Usage: npm run browser -- start [--headless] | status | stop');
-  answer = action === 'start' ? await start(flag === '--headless') : action === 'stop' ? await stop()
-    : { status: existsSync(record) ? 'recorded' : 'not_started', ...(existsSync(record) ? JSON.parse(readFileSync(record, 'utf8')) : {}) };
+  answer = action === 'start' ? await start(flag === '--headless') : action === 'stop' ? await stop() : await status();
 } catch (error) { stream = process.stderr; code = 1; answer = { status: 'error', message: error.message }; }
 // external: An open WebSocket can keep Node alive after a command has answered.
 
