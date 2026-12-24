@@ -77,11 +77,50 @@ def safe_url(url):
     return urlunsplit((u.scheme, u.netloc.split('@')[-1], u.path, '', ''))[:2048]
 
 
+def cdp_url_pattern(pattern):
+    out = []
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == '[':
+            j = i + 1
+            if j < n and pattern[j] == '!':
+                j += 1
+            if j < n and pattern[j] == ']':
+                j += 1
+            while j < n and pattern[j] != ']':
+                j += 1
+            if j < n:
+                out.append('*')
+                i = j + 1
+                continue
+            out.append('[')
+        elif ch == '\\':
+            out.append('\\\\')
+        else:
+            out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
 class RuleSet:
     def __init__(self, rules):
         validate_rules(rules)
         self.rules = rules
         self.counts = [0] * len(rules)
+
+    def cdp_patterns(self):
+        seen = set()
+        patterns = []
+        for rule in self.rules:
+            pattern = cdp_url_pattern(rule['match']['urlPattern'])
+            if pattern not in seen:
+                seen.add(pattern)
+                patterns.append({'urlPattern': pattern, 'requestStage': 'Request'})
+        return patterns
+
+    def exhausted(self):
+        return all(count >= rule.get('maxMatches', 1) for count, rule in zip(self.counts, self.rules))
 
     def apply(self, event):
         req = event['request']
@@ -127,6 +166,7 @@ class Interceptor:
         self.journal = deque(maxlen=100)
         self.sequence = 0
         self.session = None
+        self.fetch_enabled = False
         self.error = None
         self.observed = 0
         self.last_type = None
@@ -135,8 +175,12 @@ class Interceptor:
         self.thread.start()
         try:
             self.session = self.send('Target.attachToTarget', {'targetId': target, 'flatten': True}).result(timeout=5)['sessionId']
-            self.send('Fetch.enable', {'patterns': [{'urlPattern': '*', 'requestStage': 'Request'}]}).result(timeout=5)
+            with self.lock:
+                self.fetch_enabled = True
+            self.send('Fetch.enable', {'patterns': self.rules.cdp_patterns()}).result(timeout=5)
         except Exception:
+            with self.lock:
+                self.fetch_enabled = False
             self.close()
             raise RuntimeError('Could not enable tab interception; connection released') from None
 
@@ -186,10 +230,21 @@ class Interceptor:
             for future in waiting:
                 future.set_exception(RuntimeError('Interception connection closed; outcome uncertain'))
 
+    def _disable_fetch(self):
+        with self.lock:
+            if not self.fetch_enabled or not self.session:
+                return
+            self.fetch_enabled = False
+            try:
+                self.send('Fetch.disable', {})
+            except Exception:
+                pass
+
     def paused(self, event):
         self.observed += 1
         self.last_type = event.get('resourceType')
         patch, record = self.rules.apply(event)
+        exhausted = bool(record) and self.rules.exhausted()
         if record:
             with self.lock:
                 self.journal.append(record)
@@ -205,6 +260,9 @@ class Interceptor:
                 if record:
                     record['outcome'] = 'uncertain'
                 self.ws.close()
+                return
+            if exhausted:
+                self._disable_fetch()
         future.add_done_callback(acknowledged)
 
     def status(self):
@@ -215,8 +273,13 @@ class Interceptor:
 
     def close(self):
         try:
-            if self.thread.is_alive() and self.session:
-                self.send('Fetch.disable', {}).result(timeout=3)
+            future = None
+            with self.lock:
+                if self.thread.is_alive() and self.session and self.fetch_enabled:
+                    self.fetch_enabled = False
+                    future = self.send('Fetch.disable', {})
+            if future is not None:
+                future.result(timeout=3)
         finally:
             self.ws.close()
             self.thread.join(timeout=3)
