@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { browserHarnessExtension } from '../src/index.ts';
+import { CLOSE_AFTER_MS, TabRecord } from '../src/tabs.ts';
 
 
 const fixture = fileURLToPath(new URL('./fixtures/fake-bridge-worker.mjs', import.meta.url));
@@ -51,6 +55,98 @@ test('session_shutdown ends the session worker and waits until it exited', async
     assert.equal(alive(pids[0]!), false, 'session_shutdown resolves only after the worker exited');
   } finally {
     delete process.env.FAKE_LOG;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a slow in-flight closeUnused sweep does not delay closeIdle from closing an idle browser', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-browser-idle-decouple-'));
+  const tabsDir = join(dir, 'tabs');
+  const browserRecord = join(dir, 'browser.json');
+  const used = join(dir, 'last-used');
+  let markSweepStarted!: () => void;
+  const sweepStarted = new Promise<void>(resolve => { markSweepStarted = resolve; });
+  let releaseSlowTab!: () => void;
+  const slowTabPending = new Promise<void>(resolve => { releaseSlowTab = resolve; });
+  let slowTabAnswered = false;
+  let browserCloseSent = false;
+
+  const slowTabServer = createServer(async (_req, res) => {
+    markSweepStarted();
+    await slowTabPending;
+    slowTabAnswered = true;
+    res.writeHead(200);
+    res.end('Target is closing');
+  });
+  await new Promise<void>(resolve => slowTabServer.listen(0, '127.0.0.1', resolve));
+  const slowPort = (slowTabServer.address() as AddressInfo).port;
+
+  const idleServer = createServer((req, res) => {
+    if (req.url === '/json/version') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${idlePort}/devtools/browser/idle-test` }));
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  idleServer.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key'];
+    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n'
+      + 'Upgrade: websocket\r\n'
+      + 'Connection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    socket.once('data', () => {
+      browserCloseSent = true;
+      socket.destroy();
+      idleServer.close();
+      idleServer.closeAllConnections();
+    });
+  });
+  await new Promise<void>(resolve => idleServer.listen(0, '127.0.0.1', resolve));
+  const idlePort = (idleServer.address() as AddressInfo).port;
+
+  let shutdown: (() => Promise<unknown>) | undefined;
+  try {
+    const staleTab = '1'.repeat(32);
+    const records = new TabRecord(tabsDir);
+    records.opened(staleTab, { endpoint: `http://127.0.0.1:${slowPort}` });
+    const agedTab = Date.now() / 1000 - CLOSE_AFTER_MS / 1000 - 1;
+    utimesSync(join(tabsDir, `${staleTab}.json`), agedTab, agedTab);
+
+    writeFileSync(browserRecord, JSON.stringify({
+      endpoint: `http://127.0.0.1:${idlePort}`,
+      ws: `ws://127.0.0.1:${idlePort}/devtools/browser/idle-test`,
+      profile: join(dir, 'profile'),
+    }));
+    writeFileSync(used, String(Date.now() - 120_000));
+    const agedIdle = Date.now() / 1000 - 120;
+    utimesSync(browserRecord, agedIdle, agedIdle);
+    utimesSync(used, agedIdle, agedIdle);
+
+    const { handlers } = loadExtension({
+      idle: { minutes: 1, everyMs: 50, record: browserRecord, activity: used, tabs: tabsDir },
+    });
+    shutdown = handlers.get('session_shutdown');
+    assert.ok(shutdown, 'session_shutdown must be registered');
+
+    await sweepStarted;
+    const deadline = Date.now() + 3000;
+    while (existsSync(browserRecord) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(browserCloseSent, true, 'closeIdle must send Browser.close while closeUnused is still pending');
+    assert.equal(existsSync(browserRecord), false, 'closeIdle must remove browser.json without waiting for closeUnused');
+    assert.equal(slowTabAnswered, false, 'closeUnused was still in flight when closeIdle finished');
+  } finally {
+    releaseSlowTab();
+    if (shutdown) await shutdown();
+    slowTabServer.close();
+    slowTabServer.closeAllConnections();
+    idleServer.close();
+    idleServer.closeAllConnections();
     rmSync(dir, { recursive: true, force: true });
   }
 });

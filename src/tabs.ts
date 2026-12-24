@@ -7,7 +7,20 @@ import { tunnel } from './tunnel.ts';
 export const CLOSE_AFTER_MS = 24 * 60 * 60_000;
 
 const ID = /^[0-9A-F]{32}$/;
+const CLOSE_CONCURRENCY = 5;
 type Entry = { endpoint: string; host?: string; url?: string };
+
+async function runBounded<T>(items: T[], limit: number, work: (item: T) => Promise<void>) {
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) await work(items[next++]!);
+  });
+  await Promise.all(workers);
+}
+
+function isRefused(error: unknown): boolean {
+  return (error as { cause?: { code?: string } })?.cause?.code === 'ECONNREFUSED';
+}
 
 /** One file per open tab in `dir`, its mtime the last action: the only tabs this tool may close without being asked. */
 export class TabRecord {
@@ -15,6 +28,17 @@ export class TabRecord {
 
   private file(tab: string) { return join(this.dir, `${tab}.json`); }
   private entry(tab: string) { return JSON.parse(readFileSync(this.file(tab), 'utf8')) as Entry; }
+
+  private defer(tab: string, now: number) {
+    try { utimesSync(this.file(tab), now / 1000, now / 1000); }
+    catch {
+      // external: Another session closed this tab at the same moment.
+    }
+  }
+
+  private ask(origin: string, path: string) {
+    return this.request(origin + path, { signal: AbortSignal.timeout(5000), redirect: 'error' });
+  }
 
   opened(tab: string, entry: Entry) {
     if (!ID.test(tab)) return;
@@ -35,33 +59,79 @@ export class TabRecord {
   async closeUnused(now = Date.now()): Promise<string[]> {
     let names: string[];
     try { names = readdirSync(this.dir); } catch { return []; }
-    const done: string[] = [];
+    const remote = new Map<string, { tab: string; url: string }[]>();
+    const local = new Map<string, string[]>();
     for (const tab of names.map(name => name.replace(/\.json$/, '')).filter(name => ID.test(name))) {
       try {
         if (now - statSync(this.file(tab)).mtimeMs < CLOSE_AFTER_MS) continue;
-        if (await this.close(tab, this.entry(tab)).catch(() => false)) { this.closed(tab); done.push(tab); }
-        else utimesSync(this.file(tab), now / 1000, now / 1000);
+        const entry = this.entry(tab);
+        if (entry.host) {
+          const group = remote.get(entry.host) ?? [];
+          group.push({ tab, url: entry.url ?? 'about:blank' });
+          remote.set(entry.host, group);
+        } else {
+          let origin: string;
+          try { origin = endpoint(entry.endpoint); }
+          catch { this.defer(tab, now); continue; }
+          const group = local.get(origin) ?? [];
+          group.push(tab);
+          local.set(origin, group);
+        }
       } catch {
         // external: Another session closed this tab at the same moment.
       }
     }
-    return done;
-  }
 
-  /** Whether the tab is gone now. It stays while its browser is out of reach, and on another PC once a person took it elsewhere. */
-  private async close(tab: string, { host, url = 'about:blank', ...local }: Entry): Promise<boolean> {
-    const origin = host ? await this.link(host) : endpoint(local.endpoint);
-    const ask = (path: string) => this.request(origin + path, { signal: AbortSignal.timeout(5000), redirect: 'error' });
-    try {
-      if (host) {
-        const pages = await (await ask('/json/list')).json() as { id: string; url: string }[];
-        if (pages.some(page => page.id === tab && page.url !== url)) return false;
+    const done: string[] = [];
+
+    for (const [host, items] of remote) {
+      let origin: string;
+      try { origin = await this.link(host); }
+      catch {
+        for (const item of items) this.defer(item.tab, now);
+        continue;
       }
-      const reply = await ask(`/json/close/${tab}`);
-      return reply.ok || reply.status === 404;
-    } catch (error) {
-      // external: Nothing listens where this browser was, so its tabs ended with it.
-      return !host && (error as { cause?: { code?: string } }).cause?.code === 'ECONNREFUSED';
+      let urls: Map<string, string>;
+      try {
+        const reply = await this.ask(origin, '/json/list');
+        if (!reply.ok) throw new Error(`/json/list failed with status ${reply.status}`);
+        const pages = await reply.json() as { id: string; url: string }[];
+        if (!Array.isArray(pages)) throw new Error('/json/list returned non-array payload');
+        urls = new Map(pages.map(page => [page.id, page.url]));
+      } catch {
+        for (const item of items) this.defer(item.tab, now);
+        continue;
+      }
+      const toClose: string[] = [];
+      for (const item of items) {
+        if (urls.has(item.tab) && urls.get(item.tab) !== item.url) this.defer(item.tab, now);
+        else toClose.push(item.tab);
+      }
+      await runBounded(toClose, CLOSE_CONCURRENCY, async tab => {
+        const closed = await this.ask(origin, `/json/close/${tab}`)
+          .then(reply => reply.ok || reply.status === 404)
+          .catch(() => false);
+        if (closed) { this.closed(tab); done.push(tab); }
+        else this.defer(tab, now);
+      });
     }
+
+    for (const [origin, tabs] of local) {
+      let gone = false;
+      await runBounded(tabs, CLOSE_CONCURRENCY, async tab => {
+        if (gone) { this.closed(tab); done.push(tab); return; }
+        try {
+          const reply = await this.ask(origin, `/json/close/${tab}`);
+          if (reply.ok || reply.status === 404) { this.closed(tab); done.push(tab); }
+          else this.defer(tab, now);
+        } catch (error) {
+          // external: Nothing listens where this browser was, so its tabs ended with it.
+          if (gone || isRefused(error)) { gone = true; this.closed(tab); done.push(tab); }
+          else this.defer(tab, now);
+        }
+      });
+    }
+
+    return done;
   }
 }

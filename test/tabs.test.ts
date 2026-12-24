@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, utimesSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,7 @@ import { CLOSE_AFTER_MS, TabRecord } from '../src/tabs.ts';
 import { tunnel } from '../src/tunnel.ts';
 
 const [OLD, RECENT, FAR, LEFT, TAKEN, ORPHAN] = ['A', 'B', 'C', 'D', 'E', 'F'].map(letter => letter.repeat(32)) as [string, string, string, string, string, string];
+const tabId = (index: number) => index.toString(16).toUpperCase().padStart(32, '0');
 
 test('only recorded tabs without use for a day are closed; on another PC, not one a person went on with', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'browser-tabs-'));
@@ -46,5 +47,147 @@ test('only recorded tabs without use for a day are closed; on another PC, not on
 test('a host that is not a plain ssh name never reaches ssh', async () => {
   for (const host of ['-oProxyCommand=calc', '', 'a b', 'pc;reboot', '../pc']) {
     await assert.rejects(tunnel(host, { alive: async () => false, open: async () => false, run: async () => assert.fail('ssh ran') }), /ssh name/, host);
+  }
+});
+
+test('multiple stale tabs on one reachable remote host reuse one tunnel check and one /json/list fetch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'browser-tabs-batch-'));
+  const tabs = Array.from({ length: 8 }, (_, index) => tabId(index + 1));
+  const preserved = tabs[2]!;
+  const expectedClosed = tabs.filter(tab => tab !== preserved);
+  const url = 'https://example.com/start';
+  let linkCalls = 0;
+  let listCalls = 0;
+  const closed: string[] = [];
+  const server = createServer((request, response) => {
+    if (request.url === '/json/list') {
+      listCalls++;
+      return response.end(JSON.stringify(tabs.map(id => ({ id, url: id === preserved ? 'https://example.com/moved' : url }))));
+    }
+    closed.push(request.url!.replace('/json/close/', ''));
+    response.end('Target is closing');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const file = (tab: string) => join(dir, `${tab}.json`);
+  const now = Date.now();
+  const aged = (now - CLOSE_AFTER_MS - 10_000) / 1000;
+  try {
+    const record = new TabRecord(dir, async host => {
+      assert.equal(host, 'desk');
+      linkCalls++;
+      return endpoint;
+    });
+    for (const tab of tabs) {
+      record.opened(tab, { endpoint, host: 'desk', url });
+      utimesSync(file(tab), aged, aged);
+    }
+    const result = await record.closeUnused(now);
+    assert.equal(linkCalls, 1);
+    assert.equal(listCalls, 1);
+    assert.deepEqual(result.sort(), expectedClosed.sort());
+    assert.deepEqual(closed.sort(), expectedClosed.sort());
+    assert.deepEqual(tabs.filter(tab => existsSync(file(tab))), [preserved]);
+    assert.ok(Math.abs(statSync(file(preserved)).mtimeMs - now) < 2000, 'preserved tab mtime is deferred for a day');
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('multiple stale tabs on one unreachable remote host probe link once and defer all tab mtimes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'browser-tabs-offline-'));
+  const tabs = Array.from({ length: 6 }, (_, index) => tabId(index + 10));
+  const file = (tab: string) => join(dir, `${tab}.json`);
+  const now = Date.now();
+  const aged = (now - CLOSE_AFTER_MS - 10_000) / 1000;
+  let linkCalls = 0;
+  try {
+    const record = new TabRecord(dir, async host => {
+      assert.equal(host, 'sleeping');
+      linkCalls++;
+      throw new Error('offline');
+    }, async () => assert.fail('fetch must not run when tunnel fails'));
+    for (const tab of tabs) {
+      record.opened(tab, { endpoint: 'http://127.0.0.1:20001', host: 'sleeping', url: 'https://example.com/' });
+      utimesSync(file(tab), aged, aged);
+    }
+    assert.deepEqual(await record.closeUnused(now), []);
+    assert.equal(linkCalls, 1);
+    for (const tab of tabs) {
+      assert.equal(existsSync(file(tab)), true);
+      assert.ok(Math.abs(statSync(file(tab)).mtimeMs - now) < 2000, 'each unreachable tab is deferred for a day');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a failing /json/list defers all stale tabs on that remote host without closing them', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'browser-tabs-list-fail-'));
+  const tabs = Array.from({ length: 4 }, (_, index) => tabId(index + 20));
+  const file = (tab: string) => join(dir, `${tab}.json`);
+  const now = Date.now();
+  const aged = (now - CLOSE_AFTER_MS - 10_000) / 1000;
+  let listCalls = 0;
+  let closeCalls = 0;
+  const server = createServer((request, response) => {
+    if (request.url === '/json/list') {
+      listCalls++;
+      response.writeHead(500);
+      return response.end('error');
+    }
+    closeCalls++;
+    response.end('Target is closing');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const record = new TabRecord(dir, async () => endpoint);
+    for (const tab of tabs) {
+      record.opened(tab, { endpoint, host: 'desk', url: 'https://example.com/' });
+      utimesSync(file(tab), aged, aged);
+    }
+    assert.deepEqual(await record.closeUnused(now), []);
+    assert.equal(listCalls, 1);
+    assert.equal(closeCalls, 0);
+    for (const tab of tabs) {
+      assert.equal(existsSync(file(tab)), true);
+      assert.ok(Math.abs(statSync(file(tab)).mtimeMs - now) < 2000);
+    }
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('multiple stale local tabs on a dead loopback endpoint are all removed on ECONNREFUSED', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'browser-tabs-dead-local-'));
+  const tabs = Array.from({ length: 12 }, (_, index) => tabId(index + 30));
+  const file = (tab: string) => join(dir, `${tab}.json`);
+  const now = Date.now();
+  const aged = (now - CLOSE_AFTER_MS - 10_000) / 1000;
+  const ended = createServer();
+  await new Promise<void>(resolve => ended.listen(0, '127.0.0.1', resolve));
+  const { port } = ended.address() as AddressInfo;
+  await new Promise(resolve => ended.close(resolve));
+  const endpoint = `http://127.0.0.1:${port}`;
+  let requests = 0;
+  const countingFetch: typeof fetch = (input, init) => {
+    requests++;
+    return fetch(input, init);
+  };
+  try {
+    const record = new TabRecord(dir, tunnel, countingFetch);
+    for (const tab of tabs) {
+      record.opened(tab, { endpoint });
+      utimesSync(file(tab), aged, aged);
+    }
+    const closed = await record.closeUnused(now);
+    assert.deepEqual(closed.sort(), tabs.sort());
+    assert.deepEqual(tabs.filter(tab => existsSync(file(tab))), []);
+    assert.ok(requests < tabs.length, `expected fewer requests than ${tabs.length} once ECONNREFUSED is observed, got ${requests}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
