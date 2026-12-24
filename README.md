@@ -1,6 +1,6 @@
 # Pi Browser Harness
 
-Controle nativo de navegador no Pi, usando [browser-use/browser-harness](https://github.com/browser-use/browser-harness) **0.1.13**. Ferramenta `browser_harness` e skill `pi-browser-harness`, no formato do browser-use 1.0: sete ações (`status`, `open`, `exec`, `state`, `screenshot`, `close`, `read`). `exec` roda uma célula Python numa aba própria, com variáveis que persistem por aba e o estado acessível compacto (`[id] papel "nome"`) impresso depois de cada passo que age. `state` e `screenshot` (JPEG, lado maior 1280) só leem. O Chrome não desenha uma aba que não é a da frente da janela: se a captura não responde em 4 s, a aba é trazida para a frente e a captura é pedida de novo, uma vez.
+Controle nativo de navegador no Pi, usando [browser-use/browser-harness](https://github.com/browser-use/browser-harness) **0.1.16**. Ferramenta `browser_harness` e skill `pi-browser-harness`, no formato do browser-use 1.0: sete ações (`status`, `open`, `exec`, `state`, `screenshot`, `close`, `read`). `exec` roda uma célula Python numa aba própria, com variáveis que persistem por aba e o estado acessível compacto (`[id] papel "nome"`) impresso depois de cada passo que age. `state` e `screenshot` (JPEG, lado maior 1280) só leem. O Chrome não desenha uma aba que não é a da frente da janela: se a captura não responde em 4 s, a aba é trazida para a frente e a captura é pedida de novo, uma vez.
 
 ## Instalação
 
@@ -41,7 +41,7 @@ Auxiliares da célula: `goto`, `state`, `click(id)`, `type(id, texto)`, `press`,
 
 O JSON de acessibilidade, `evaluate`, `navigate`, `click`, `type`, `network` e `intercept_*` como ações foram removidos; ações antigas respondem com o substituto (`inspect -> state`; `click/type/evaluate/navigate -> exec`).
 
-O módulo de estado `python/ax.py` vem do browser-use **1.0.0** sem alteração (MIT, `python/ax.NOTICE`); `test/vendor_test.py` fixa o hash. Os eventos de rede/diálogo chegam por um roteador próprio, por sessão, e cada sessão Pi usa o seu daemon upstream (um daemon tem um único buffer de eventos e ler esvazia o buffer).
+O módulo de estado `python/ax.py` vem do browser-use **1.0.12** sem alteração (MIT, `python/ax.NOTICE`); `test/vendor_test.py` fixa o hash. Os eventos de rede/diálogo chegam por um roteador próprio, por sessão, e cada sessão Pi usa o seu daemon upstream (um daemon tem um único buffer de eventos e ler esvazia o buffer).
 
 ## Filtros, interceptação e edição
 

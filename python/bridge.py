@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 import signal
 import sys
+import time
 from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
@@ -263,10 +264,30 @@ class Worker:
         """The session's own daemon ends with its worker; a daemon nobody reads only holds a browser connection open."""
         if self.router is None:
             return
+        from browser_harness import _ipc
         try:
+            pid = _ipc.identify(daemon_name())
             self.router.helpers._send({"meta": "shutdown"})
         except Exception:
-            pass
+            return
+        if pid and os.name == "posix":
+            finish(pid)
+
+
+def finish(pid, wait=1.0):
+    """A daemon that accepted shutdown still waits for its open requests, and one left by a killed worker may never answer.
+    Alive without its socket, it blocks the next daemon of this session."""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.02)
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
 
 
 PROGRESS_LIMIT = 200_000

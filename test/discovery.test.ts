@@ -10,7 +10,7 @@ test('fresh Pi settings discover the packaged tool/skill and execute native read
     const result = await tool.execute('status', {}, undefined, undefined, { sessionManager: { getSessionId: () => 'fresh-browser' } } as any);
     assert.equal(result.isError, false);
     assert.deepEqual((result.details as any).tabs, []);
-    assert.equal((result.details as any).version, 'browser-harness 0.1.13');
+    assert.equal((result.details as any).version, 'browser-harness 0.1.16');
   } finally { cleanup(); }
 });
 

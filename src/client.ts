@@ -47,7 +47,7 @@ function head(): string | undefined {
 
 export function installation() {
   const sha = head();
-  return { root: realpathSync.native(root), ...(sha ? { head: sha } : {}), installed: existsSync(python), version: 'browser-harness 0.1.13',
+  return { root: realpathSync.native(root), ...(sha ? { head: sha } : {}), installed: existsSync(python), version: 'browser-harness 0.1.16',
     defaultEndpoint: endpoint(), runtimeHome: runtimeHome(),
     setup: `cd ${root} && npm run setup`, start: `cd ${root} && npm run browser -- start`,
     scope: 'Owned tabs only; status never attaches or launches (it only asks each owned tab\'s browser /json/version). Local CDP. No cloud, telemetry or recordings.' };

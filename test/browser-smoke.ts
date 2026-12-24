@@ -41,7 +41,7 @@ const { tool, shutdown, cleanup } = await load();
 let endpoint: string, mainTab: string | undefined, sentinel: string | undefined, crashTab: string | undefined;
 const crashBridge = new BridgeSession();
 const crashController = new Controller((request, signal) => crashBridge.send(request, signal));
-const observations: Record<string, unknown> = { upstream: 'browser-harness 0.1.13', externalInference: 0 };
+const observations: Record<string, unknown> = { upstream: 'browser-harness 0.1.16', externalInference: 0 };
 async function call(who: string, args: any) {
   const result = await tool.execute('smoke-' + who, args, undefined, undefined, owner(who));
   assert.equal(result.isError, false, JSON.stringify(result.details));
