@@ -3,8 +3,8 @@ import unittest
 from pathlib import Path
 
 PYTHON = Path(__file__).resolve().parents[1] / "python"
-# browser-use 1.0.0, browser_use/ax.py (MIT). Replace the file and this pin together, never edit the file.
-AX_SHA256 = "94dae4a9f7bc8f5bae02e377e14df46c343277ff0313c13837873dc1b98188df"
+# browser-use 1.0.12, browser_use/ax.py (MIT). Replace the file and this pin together, never edit the file.
+AX_SHA256 = "6a8640138bc56d0d7532feafcebc36cd52dbc2e67449763e1706c728763c9b2a"
 
 
 class Vendored(unittest.TestCase):
@@ -15,7 +15,7 @@ class Vendored(unittest.TestCase):
         notice = (PYTHON / "ax.NOTICE").read_text(encoding="utf-8")
         self.assertIn("MIT License", notice)
         self.assertIn(AX_SHA256, notice)
-        self.assertIn("1.0.0", notice)
+        self.assertIn("1.0.12", notice)
 
 
 if __name__ == "__main__":

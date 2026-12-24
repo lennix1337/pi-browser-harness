@@ -41,7 +41,7 @@ Auxiliares da célula: `goto`, `state`, `click(id)`, `type(id, texto)`, `press`,
 
 O JSON de acessibilidade, `evaluate`, `navigate`, `click`, `type`, `network` e `intercept_*` como ações foram removidos; ações antigas respondem com o substituto (`inspect -> state`; `click/type/evaluate/navigate -> exec`).
 
-O módulo de estado `python/ax.py` vem do browser-use **1.0.0** sem alteração (MIT, `python/ax.NOTICE`); `test/vendor_test.py` fixa o hash. Os eventos de rede/diálogo chegam por um roteador próprio, por sessão, e cada sessão Pi usa o seu daemon upstream (um daemon tem um único buffer de eventos e ler esvazia o buffer).
+O módulo de estado `python/ax.py` vem do browser-use **1.0.12** sem alteração (MIT, `python/ax.NOTICE`); `test/vendor_test.py` fixa o hash. Os eventos de rede/diálogo chegam por um roteador próprio, por sessão, e cada sessão Pi usa o seu daemon upstream (um daemon tem um único buffer de eventos e ler esvazia o buffer).
 
 ## Filtros, interceptação e edição
 
