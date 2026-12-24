@@ -52,6 +52,7 @@ export function render(value: Record<string, any>): string {
 
 // external: CDP reports a missing target when a tab has already closed.
 const TAB_GONE = /No target with given id/i;
+const BROWSER_GONE = /Connection refused|WinError 10061/i;
 // external: A lost worker destroys its tab cell namespaces.
 const WORKER_LOST = /Deadline exceeded|Aborted|worker|Bridge|exited/i;
 export class Controller {
@@ -169,9 +170,11 @@ export class Controller {
     } catch (error) {
       // external: A tab already closed in Chromium must be released locally to avoid a stale ownership slot.
 
-      if (action === 'close' && dispatched && error instanceof Error && TAB_GONE.test(error.message)) {
+      const refused = error instanceof Error && BROWSER_GONE.test(error.message);
+      if (action === 'close' && dispatched && error instanceof Error && (refused || TAB_GONE.test(error.message))) {
         this.tabs.delete(args.tab!);
-        return { value: { status: 'ok', tab: args.tab, note: 'The browser no longer had this tab; ownership released.' }, isError: false };
+        return { value: { status: 'ok', tab: args.tab, note: refused ? 'Nothing answers at the endpoint; ownership released. Behind a dropped tunnel the tab may still be open.'
+          : 'The browser no longer had this tab; ownership released.' }, isError: false };
       }
       // external: An unreachable browser invalidates its tabs.
       const origin = dispatched ? this.tabs.get(args.tab ?? '')?.endpoint ?? (action === 'open' ? endpoint(args.endpoint) : undefined) : undefined;

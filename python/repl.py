@@ -181,6 +181,7 @@ def page_url(value):
     return value
 
 
+MODIFIERS = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
 KEYS = {"Enter": (13, "\r"), "Tab": (9, None), "Escape": (27, None), "Backspace": (8, None), "Delete": (46, None),
         "ArrowUp": (38, None), "ArrowDown": (40, None), "ArrowLeft": (37, None), "ArrowRight": (39, None),
         "Home": (36, None), "End": (35, None), "PageUp": (33, None), "PageDown": (34, None), "Space": (32, " ")}
@@ -540,14 +541,20 @@ class Tab:
             return _type_dispatch(_type_helper, *args, **kwargs)
 
         def press(key):
-            code, text = KEYS.get(key, (None, None))
+            *held, base = key.split("+") if isinstance(key, str) and len(key) > 1 else [key]
+            if not all(name in MODIFIERS for name in held):
+                raise ValueError(f"press() modifiers are {', '.join(MODIFIERS)}, as in Control+a")
+            modifiers = sum(MODIFIERS[name] for name in set(held))
+            code, text = KEYS.get(base, (None, None))
             if code is None:
-                if not isinstance(key, str) or len(key) != 1:
-                    raise ValueError(f"press() takes {', '.join(KEYS)} or one character")
-                code, text = ord(key.upper()), key
-            fields = {"key": key if key != "Space" else " ", "code": key, "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code}
+                if not isinstance(base, str) or len(base) != 1:
+                    raise ValueError(f"press() takes {', '.join(KEYS)} or one character, alone or after modifiers, as in Control+a")
+                if "Shift" in held:
+                    base = base.upper()
+                code, text = ord(base.upper()), base
+            fields = {"key": base if base != "Space" else " ", "code": base, "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code, "modifiers": modifiers}
             tab.cdp("Input.dispatchKeyEvent", type="rawKeyDown", **fields)
-            if text:
+            if text and not modifiers & ~MODIFIERS["Shift"]:
                 tab.cdp("Input.dispatchKeyEvent", type="char", text=text, unmodifiedText=text, **fields)
             tab.cdp("Input.dispatchKeyEvent", type="keyUp", **fields)
             tab._acted()
