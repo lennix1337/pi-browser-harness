@@ -207,7 +207,7 @@ export async function start(headless, io = {}) {
         try { info = await waitForVersion(endpoint, path, version, delay, deadline); }
         catch (error) { throw new Error(error.message + '; own browser log: ' + log); }
         writeFileSync(file, JSON.stringify({ endpoint, ws: info.webSocketDebuggerUrl, profile, pid: child.pid }, null, 2));
-        return { status: 'started', endpoint, profile, configure: 'Set PI_BROWSER_HARNESS_CDP_URL to endpoint, or pass endpoint to browser_harness open.' };
+        return { status: 'started', endpoint, profile, configure: 'browser_harness open uses this recorded endpoint by default; pass endpoint or set PI_BROWSER_HARNESS_CDP_URL only to override.' };
       }
       await delay(150);
     }
@@ -292,13 +292,20 @@ export async function closeIdle(file = record, used = activity, idleMs, io = {})
   return { status: 'closed_idle', idleMinutes: Math.round(idle / 60000), profileRetained: saved.profile };
 }
 
+export async function status(file = record, probe = version) {
+  const { saved, current, gone } = await recordedBrowser(file, probe);
+  if (!saved) return { status: 'not_started' };
+  if (gone) return { status: 'not_running', ...saved };
+  if (current.webSocketDebuggerUrl !== saved.ws) throw new Error('Browser identity mismatch; inspect browser.json.');
+  return { status: 'running', ...saved };
+}
+
 if (process.argv[1] && resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()) {
 const [action, flag] = process.argv.slice(2);
 let stream = process.stdout, code = 0, answer;
 try {
   if (!['start', 'stop', 'status'].includes(action) || (flag && !(action === 'start' && flag === '--headless')) || process.argv.length > 4) throw new Error('Usage: npm run browser -- start [--headless] | status | stop');
-  answer = action === 'start' ? await start(flag === '--headless') : action === 'stop' ? await stop()
-    : { status: existsSync(record) ? 'recorded' : 'not_started', ...(existsSync(record) ? JSON.parse(readFileSync(record, 'utf8')) : {}) };
+  answer = action === 'start' ? await start(flag === '--headless') : action === 'stop' ? await stop() : await status();
 } catch (error) { stream = process.stderr; code = 1; answer = { status: 'error', message: error.message }; }
 // external: An open WebSocket can keep Node alive after a command has answered.
 

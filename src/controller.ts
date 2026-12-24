@@ -17,7 +17,7 @@ const fields: Record<string, string[]> = {
 
 const removed = new Set(['navigate', 'inspect', 'click', 'type', 'evaluate', 'network', 'intercept_start', 'intercept_status', 'intercept_stop']);
 const MIGRATION = 'inspect -> state; click/type/evaluate/navigate -> exec with click(id)/type(id,text)/js(expr)/goto(url); '
-  + 'network -> exec with network(filter); intercept_* -> exec with intercept(rules)/intercept_status()/intercept_stop().';
+  + 'network -> exec with network(urlContains=...); intercept_* -> exec with intercept(rules)/intercept_status()/intercept_stop().';
 export const OUTPUT_VIEW = 12000;
 
 const PARTIAL_LIMIT = 200_000;

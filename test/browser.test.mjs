@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { existsSync, mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { closeConnection, waitForVersion, waitForClosed, executable, playwrightChromium, headlessExecutable, recordedBrowser, closeIdle, touch, readActivePort } from '../scripts/browser.mjs';
+import { closeConnection, waitForVersion, waitForClosed, executable, playwrightChromium, headlessExecutable, recordedBrowser, closeIdle, touch, readActivePort, status } from '../scripts/browser.mjs';
 
 test('a locked or half-written DevToolsActivePort means not ready yet; other read errors still fail', () => {
   const failing = code => () => { throw Object.assign(new Error(code), { code }); };
@@ -121,6 +121,21 @@ test('a browser started but never used counts its idle time from the launch reco
   writeFileSync(file, JSON.stringify({ endpoint: 'http://127.0.0.1:1', ws: 'ws://x/own', profile: 'p' }));
   const io = { now: Date.now(), probe: async () => ({ webSocketDebuggerUrl: 'ws://x/own' }), close: async () => assert.fail('fresh launch must stay'), closed: async () => {} };
   assert.equal((await closeIdle(file, join(dir, 'absent'), 30 * 60_000, io)).status, 'in_use');
+});
+
+test('status probes the recorded browser, deletes stale records on ECONNREFUSED, and rejects mismatches or unclassified errors without deleting', async () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'browser-status-')), 'browser.json');
+  const saved = { endpoint: 'http://127.0.0.1:1', ws: 'ws://127.0.0.1:1/browser/x', profile: 'p', pid: 1 };
+  assert.deepEqual(await status(file, async () => assert.fail('no record, nothing to probe')), { status: 'not_started' });
+  writeFileSync(file, JSON.stringify(saved));
+  assert.deepEqual(await status(file, async () => ({ webSocketDebuggerUrl: saved.ws })), { status: 'running', ...saved });
+  assert.equal(existsSync(file), true);
+  await assert.rejects(status(file, async () => ({ webSocketDebuggerUrl: 'ws://127.0.0.1:1/browser/other' })), /identity mismatch/i);
+  assert.equal(existsSync(file), true);
+  await assert.rejects(status(file, async () => { throw new Error('fetch failed', { cause: { code: 'ECONNRESET' } }); }), /fetch failed/);
+  assert.equal(existsSync(file), true);
+  assert.deepEqual(await status(file, async () => { throw new Error('fetch failed', { cause: { code: 'ECONNREFUSED' } }); }), { status: 'not_running', ...saved });
+  assert.equal(existsSync(file), false);
 });
 
 test('a Playwright chromium build is the last fallback, newest build first', () => {
