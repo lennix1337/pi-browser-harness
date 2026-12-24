@@ -125,17 +125,68 @@ class Rules(unittest.TestCase):
         self.assertEqual(rules.apply(event(url='http://localhost:1234/api/v3/save'))[1], {'requestId': 'r1'})
         self.assertEqual(rules.apply(event(url='http://localhost:1234/api/v2/save'))[1]['method'], 'PUT')
 
-    def test_cdp_patterns_deduplicates_and_omits_resource_type(self):
+    def test_cdp_patterns_deduplicates_and_subsumes_when_untyped(self):
         rules = RuleSet([
             {'match': {'urlPattern': 'http://localhost:1234/api/*', 'resourceType': 'Fetch'}, 'edit': {'method': 'PUT'}},
             {'match': {'urlPattern': 'http://localhost:1234/api/*', 'method': 'POST'}, 'edit': {'method': 'PATCH'}},
-            {'match': {'urlPattern': 'http://localhost:1234/v[1]/x'}, 'edit': {'method': 'PUT'}},
+            {'match': {'urlPattern': 'http://localhost:1234/rev/*'}, 'edit': {'method': 'PUT'}},
+            {'match': {'urlPattern': 'http://localhost:1234/rev/*', 'resourceType': 'Image'}, 'edit': {'method': 'PATCH'}},
+            {'match': {'urlPattern': 'http://localhost:1234/v[1]/x', 'resourceType': 'XHR'}, 'edit': {'method': 'PUT'}},
             {'match': {'urlPattern': 'http://localhost:1234/v[2]/x'}, 'edit': {'method': 'PUT'}},
         ])
         self.assertEqual(rules.cdp_patterns(), [
             {'urlPattern': 'http://localhost:1234/api/*', 'requestStage': 'Request'},
+            {'urlPattern': 'http://localhost:1234/rev/*', 'requestStage': 'Request'},
             {'urlPattern': 'http://localhost:1234/v*/x', 'requestStage': 'Request'},
         ])
+
+    def test_cdp_patterns_includes_recognized_resource_type_and_expands_fetch(self):
+        xhr_rules = RuleSet([
+            {'match': {'urlPattern': 'http://localhost:1234/api/*', 'resourceType': 'XHR'}, 'edit': {'method': 'PUT'}},
+        ])
+        self.assertEqual(xhr_rules.cdp_patterns(), [
+            {'urlPattern': 'http://localhost:1234/api/*', 'requestStage': 'Request', 'resourceType': 'XHR'},
+        ])
+
+        fetch_rules = RuleSet([
+            {'match': {'urlPattern': 'http://localhost:1234/api/*', 'resourceType': 'Fetch'}, 'edit': {'method': 'PUT'}},
+        ])
+        self.assertEqual(fetch_rules.cdp_patterns(), [
+            {'urlPattern': 'http://localhost:1234/api/*', 'requestStage': 'Request', 'resourceType': 'Fetch'},
+            {'urlPattern': 'http://localhost:1234/api/*', 'requestStage': 'Request', 'resourceType': 'XHR'},
+        ])
+
+    def test_cdp_patterns_deduplicates_resource_types_across_rules(self):
+        rules = RuleSet([
+            {'match': {'urlPattern': 'http://localhost:1234/api/*', 'resourceType': 'Fetch'}, 'edit': {'method': 'PUT'}},
+            {'match': {'urlPattern': 'http://localhost:1234/api/*', 'resourceType': 'XHR'}, 'edit': {'method': 'PATCH'}},
+            {'match': {'urlPattern': 'http://localhost:1234/static/*', 'resourceType': 'Script'}, 'edit': {'method': 'GET'}},
+            {'match': {'urlPattern': 'http://localhost:1234/api/*', 'resourceType': 'Image'}, 'edit': {'method': 'GET'}},
+            {'match': {'urlPattern': 'http://localhost:1234/api/*', 'resourceType': 'Image'}, 'edit': {'method': 'HEAD'}},
+            {'match': {'urlPattern': 'http://localhost:1234/v[1]/x', 'resourceType': 'XHR'}, 'edit': {'method': 'PUT'}},
+            {'match': {'urlPattern': 'http://localhost:1234/v[2]/x', 'resourceType': 'Fetch'}, 'edit': {'method': 'PUT'}},
+        ])
+        self.assertEqual(rules.cdp_patterns(), [
+            {'urlPattern': 'http://localhost:1234/api/*', 'requestStage': 'Request', 'resourceType': 'Fetch'},
+            {'urlPattern': 'http://localhost:1234/api/*', 'requestStage': 'Request', 'resourceType': 'XHR'},
+            {'urlPattern': 'http://localhost:1234/api/*', 'requestStage': 'Request', 'resourceType': 'Image'},
+            {'urlPattern': 'http://localhost:1234/static/*', 'requestStage': 'Request', 'resourceType': 'Script'},
+            {'urlPattern': 'http://localhost:1234/v*/x', 'requestStage': 'Request', 'resourceType': 'XHR'},
+            {'urlPattern': 'http://localhost:1234/v*/x', 'requestStage': 'Request', 'resourceType': 'Fetch'},
+        ])
+
+    def test_cdp_patterns_falls_back_to_untyped_for_unrecognized_resource_type(self):
+        rules = RuleSet([
+            {'match': {'urlPattern': 'http://localhost:1234/miscased/*', 'resourceType': 'fetch'}, 'edit': {'method': 'PUT'}},
+            {'match': {'urlPattern': 'http://localhost:1234/mixed/*', 'resourceType': 'Image'}, 'edit': {'method': 'GET'}},
+            {'match': {'urlPattern': 'http://localhost:1234/mixed/*', 'resourceType': 'CustomType'}, 'edit': {'method': 'GET'}},
+        ])
+        self.assertEqual(rules.cdp_patterns(), [
+            {'urlPattern': 'http://localhost:1234/miscased/*', 'requestStage': 'Request'},
+            {'urlPattern': 'http://localhost:1234/mixed/*', 'requestStage': 'Request'},
+        ])
+        # RuleSet.apply still enforces exact resourceType matching in Python.
+        self.assertEqual(rules.apply(event(url='http://localhost:1234/miscased/a', kind='Fetch'))[1], {'requestId': 'r1'})
 
     def test_exhausted_tracks_all_rules_and_max_matches(self):
         rules = RuleSet([
@@ -398,6 +449,28 @@ class Transport(unittest.TestCase):
         finally:
             editor.close()
         self.assertEqual(sum(m['method'] == 'Fetch.disable' for m in socket.sent), 1)
+
+    def test_fetch_enable_expands_fetch_resource_type_and_reports_xhr_last_resource_type(self):
+        socket = Socket()
+        rules = [
+            {'match': {'urlPattern': 'http://localhost:1234/api/save*', 'resourceType': 'Fetch'}, 'edit': {'postData': 'edited'}},
+        ]
+        editor = self.make(socket, rules)
+        try:
+            enable = socket.sent[1]
+            self.assertEqual(enable['method'], 'Fetch.enable')
+            self.assertEqual(enable['params'], {'patterns': [
+                {'urlPattern': 'http://localhost:1234/api/save*', 'requestStage': 'Request', 'resourceType': 'Fetch'},
+                {'urlPattern': 'http://localhost:1234/api/save*', 'requestStage': 'Request', 'resourceType': 'XHR'},
+            ]})
+            socket.paused(ev=event(url='http://localhost:1234/api/save', method='POST', kind='XHR'))
+            self.assertTrue(socket.continued.wait(2))
+            status = editor.status()
+            self.assertEqual(status['observed'], 1)
+            self.assertEqual(status['lastResourceType'], 'XHR')
+            self.assertEqual(status['matches'], [0])
+        finally:
+            editor.close()
 
     def test_exhaustion_disables_fetch_once_before_close_and_keeps_journal_readable(self):
         socket = Socket()

@@ -16,6 +16,11 @@ ABORT_REASONS = frozenset({
     'NameNotResolved', 'InternetDisconnected', 'AddressUnreachable',
     'BlockedByClient', 'BlockedByResponse',
 })
+CDP_RESOURCE_TYPES = frozenset({
+    'Document', 'Stylesheet', 'Image', 'Media', 'Font', 'Script', 'TextTrack',
+    'XHR', 'Fetch', 'Prefetch', 'EventSource', 'WebSocket', 'Manifest',
+    'SignedExchange', 'Ping', 'CSPViolationReport', 'Preflight', 'FedCM', 'Other',
+})
 SETUP_TIMEOUT = 5
 
 
@@ -208,13 +213,28 @@ class RuleSet:
         self.counts = [0] * len(rules)
 
     def cdp_patterns(self):
-        seen = set()
-        patterns = []
+        grouped = {}
         for rule in self.rules:
-            pattern = cdp_url_pattern(rule['match']['urlPattern'])
-            if pattern not in seen:
-                seen.add(pattern)
-                patterns.append({'urlPattern': pattern, 'requestStage': 'Request'})
+            url_pattern = cdp_url_pattern(rule['match']['urlPattern'])
+            if url_pattern not in grouped:
+                grouped[url_pattern] = []
+            if grouped[url_pattern] is None:
+                continue
+            resource_type = rule['match'].get('resourceType')
+            if resource_type not in CDP_RESOURCE_TYPES:
+                grouped[url_pattern] = None
+                continue
+            expanded = ('Fetch', 'XHR') if resource_type == 'Fetch' else (resource_type,)
+            for rtype in expanded:
+                if rtype not in grouped[url_pattern]:
+                    grouped[url_pattern].append(rtype)
+        patterns = []
+        for url_pattern, resource_types in grouped.items():
+            if resource_types is None:
+                patterns.append({'urlPattern': url_pattern, 'requestStage': 'Request'})
+            else:
+                for rtype in resource_types:
+                    patterns.append({'urlPattern': url_pattern, 'requestStage': 'Request', 'resourceType': rtype})
         return patterns
 
     def exhausted(self):
