@@ -288,8 +288,11 @@ class Dialogs(unittest.TestCase):
 
 
 class Network(unittest.TestCase):
-    def request(self, session, rid, url, method="GET", kind="Fetch"):
-        return {"method": "Network.requestWillBeSent", "session_id": session, "params": {"requestId": rid, "type": kind, "request": {"method": method, "url": url}}}
+    def request(self, session, rid, url, method="GET", kind="Fetch", headers=None):
+        req = {"method": method, "url": url}
+        if headers is not None:
+            req["headers"] = headers
+        return {"method": "Network.requestWillBeSent", "session_id": session, "params": {"requestId": rid, "type": kind, "request": req}}
 
     def test_events_are_routed_by_session_and_filtered_by_the_network_helper(self):
         harness, router, tab = make_tab(self)
@@ -305,6 +308,124 @@ class Network(unittest.TestCase):
         _, _, tab = make_tab(self)
         self.assertEqual(tab.run("network(bogus=1)")["status"], "error")
         self.assertEqual(tab.run("network(status=99)")["status"], "error")
+
+    def test_header_capture_extrainfo_merging_and_network_summary_compactness(self):
+        harness, router, tab = make_tab(self)
+        harness.events = [
+            {"method": "Network.requestWillBeSentExtraInfo", "session_id": "owned-session",
+             "params": {"requestId": "r1", "headers": {"cookie": "sid=secret", "X-Early": "1"}}},
+            self.request("owned-session", "r1", "http://x/api", "POST",
+                         headers={"Accept": "application/json", "Authorization": "Bearer tok", "X-Api-Key": "k123"}),
+            {"method": "Network.requestWillBeSentExtraInfo", "session_id": "owned-session",
+             "params": {"requestId": "r1", "headers": {"accept": "application/vnd+json", "Proxy-Authorization": "Basic abc"}}},
+            {"method": "Network.responseReceived", "session_id": "owned-session",
+             "params": {"requestId": "r1", "type": "Fetch",
+                        "response": {"url": "http://x/api", "status": 201, "mimeType": "application/json",
+                                     "headers": {"Cache-Control": "no-store", "Content-Type": "application/json"}}}},
+            {"method": "Network.responseReceivedExtraInfo", "session_id": "owned-session",
+             "params": {"requestId": "r1", "headers": {"set-cookie": "a=1; HttpOnly", "content-type": "application/json; charset=utf-8"}}},
+        ]
+        router.pump()
+
+        summary_res = tab.run("items = network(urlContains='/api')\nassert len(items) == 1\nassert 'requestHeaders' not in items[0] and 'responseHeaders' not in items[0]\nitems[0]['status'] = 999\nassert network(status=201)[0]['status'] == 201")
+        self.assertEqual(summary_res["status"], "ok", summary_res.get("error"))
+
+        redacted = tab.run(
+            "d = network_detail('r1')\n"
+            "assert d['status'] == 201\n"
+            "assert d['requestHeaders']['accept'] == 'application/vnd+json'\n"
+            "assert 'Accept' not in d['requestHeaders']\n"
+            "assert d['requestHeaders']['X-Early'] == '1'\n"
+            "assert d['requestHeaders']['Authorization'] == '[redacted]'\n"
+            "assert d['requestHeaders']['cookie'] == '[redacted]'\n"
+            "assert d['requestHeaders']['Proxy-Authorization'] == '[redacted]'\n"
+            "assert d['requestHeaders']['X-Api-Key'] == '[redacted]'\n"
+            "assert d['responseHeaders']['Cache-Control'] == 'no-store'\n"
+            "assert d['responseHeaders']['content-type'] == 'application/json; charset=utf-8'\n"
+            "assert 'Content-Type' not in d['responseHeaders']\n"
+            "assert d['responseHeaders']['set-cookie'] == '[redacted]'\n"
+            "assert 'responseBody' not in d"
+        )
+        self.assertEqual(redacted["status"], "ok", redacted.get("error"))
+
+        raw = tab.run(
+            "d = network_detail('r1', redact_sensitive=False)\n"
+            "assert d['requestHeaders']['Authorization'] == 'Bearer tok'\n"
+            "assert d['requestHeaders']['cookie'] == 'sid=secret'\n"
+            "assert d['requestHeaders']['Proxy-Authorization'] == 'Basic abc'\n"
+            "assert d['requestHeaders']['X-Api-Key'] == 'k123'\n"
+            "assert d['responseHeaders']['set-cookie'] == 'a=1; HttpOnly'"
+        )
+        self.assertEqual(raw["status"], "ok", raw.get("error"))
+
+    def test_header_capture_caps_count_and_lengths(self):
+        entries = {}
+        huge_headers = {f"X-Header-{i}": "v" * (repl.NETWORK_HEADER_VALUE_LIMIT + 50) for i in range(repl.NETWORK_HEADER_LIMIT + 20)}
+        repl.apply_network_event(entries, {
+            "method": "Network.requestWillBeSent",
+            "params": {"requestId": "r-cap", "type": "Fetch", "request": {"method": "GET", "url": "http://x/cap", "headers": huge_headers}},
+        })
+        captured = entries["r-cap"]["requestHeaders"]
+        self.assertEqual(len(captured), repl.NETWORK_HEADER_LIMIT)
+        self.assertTrue(all(len(v) == repl.NETWORK_HEADER_VALUE_LIMIT for v in captured.values()))
+
+    def test_network_body_is_read_only_truncates_and_preserves_base64(self):
+        harness, router, tab = make_tab(self)
+        harness.events = [self.request("owned-session", "r1", "http://x/data")]
+        router.pump()
+
+        harness.answers["Network.getResponseBody"] = {"body": "0123456789", "base64Encoded": False}
+        res = tab.run(
+            "b = network_body('r1', max_chars=4)\n"
+            "assert b == {'requestId': 'r1', 'body': '0123', 'base64Encoded': False, 'truncated': True, 'totalLength': 10}\n"
+            "d = network_detail('r1', include_body=True, max_body=20)\n"
+            "assert d['responseBody'] == {'requestId': 'r1', 'body': '0123456789', 'base64Encoded': False, 'truncated': False, 'totalLength': 10}\n"
+            "1/0"
+        )
+        self.assertEqual(res["status"], "error", "network_body and network_detail are read-only and must not set tab.effect")
+        body_calls = [c for c in harness.calls if c[0] == "Network.getResponseBody"]
+        self.assertEqual(len(body_calls), 2)
+        self.assertTrue(all(c[1] == "owned-session" and c[2] == {"requestId": "r1"} for c in body_calls))
+
+        # Non-UTF-8 bytes encoded as base64 must be returned intact without attempting UTF-8 decoding.
+        harness.answers["Network.getResponseBody"] = {"body": "/+8A", "base64Encoded": True}
+        binary = tab.run(
+            "b = network_body('r1')\n"
+            "assert b == {'requestId': 'r1', 'body': '/+8A', 'base64Encoded': True, 'truncated': False, 'totalLength': 4}"
+        )
+        self.assertEqual(binary["status"], "ok", binary.get("error"))
+
+    def test_network_detail_and_body_validate_inputs_and_handle_cdp_errors(self):
+        harness, router, tab = make_tab(self)
+        harness.events = [self.request("owned-session", "r1", "http://x/evicted")]
+        router.pump()
+
+        for expr in [
+            "network_body('')",
+            "network_body(123)",
+            "network_body('r1', max_chars=0)",
+            "network_body('r1', max_chars=True)",
+            "network_body('r1', max_chars=2_000_000)",
+            "network_detail('')",
+            "network_detail('r1', max_body=0)",
+            "network_detail('r1', max_body=False)",
+            "network_detail('missing')",
+        ]:
+            with self.subTest(expr=expr):
+                out = tab.run(expr)
+                self.assertEqual(out["status"], "error")
+        self.assertNotIn("Network.getResponseBody", harness.methods(), "invalid arguments must fail before calling CDP")
+
+        harness.fail["Network.getResponseBody"] = "No resource with given identifier found"
+        evicted = tab.run("network_body('r1')")
+        self.assertEqual(evicted["status"], "error", "CDP body eviction must not mark tab.effect")
+        self.assertIn("RuntimeError", evicted["error"])
+        self.assertIn("r1", evicted["error"])
+        self.assertIn("No resource with given identifier found", evicted["error"])
+
+        detail_evicted = tab.run("network_detail('r1', include_body=True)")
+        self.assertEqual(detail_evicted["status"], "error")
+        self.assertIn("RuntimeError", detail_evicted["error"])
 
 
 class Output(unittest.TestCase):
