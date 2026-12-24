@@ -189,7 +189,7 @@ export class Controller {
         ...(dead ? { browser: 'unreachable' } : {}),
         tabs: [...this.tabs.keys()], next: { tool: 'browser_harness', arguments: { action: 'status' } },
         recovery: dead ? `The browser at ${origin} does not answer: it closed or crashed, and its tabs went with it. ${this.start ? 'Open a new tab without endpoint: that starts the isolated browser again' : `Start the isolated browser again (${installation().start}), open a new tab on the endpoint it prints`}, and read the page state there; do not replay effects.`
-          : dispatched ? 'Do not replay an effect. Read the owned tab state first; closed/stale sessions never retarget.' : 'Correct input before executing.' }, isError: true };
+          : dispatched ? 'Do not replay an effect. Read the owned tab state first; closed/stale sessions never retarget.' : 'Nothing reached a page. Correct the input, or the cause the message names, before executing.' }, isError: true };
     } finally {
       if (dispatched && this.tabs.has(args.tab ?? '')) this.awake.set(args.tab!, Date.now());
       release?.();
@@ -211,7 +211,8 @@ export class Controller {
     const url = pageUrl(args.url ?? 'about:blank');
     let origin = endpoint(args.endpoint);
     if (this.start && args.endpoint === undefined && !await this.alive(origin)) {
-      origin = endpoint((await this.start()).endpoint);
+      const started = await this.start().catch(error => { throw new Error(`The isolated browser did not start or answer: ${error.message}`, { cause: error }); });
+      origin = endpoint(started.endpoint);
       if (signal?.aborted) throw new Error('Aborted before dispatch');
     }
     dispatch();

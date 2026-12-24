@@ -122,7 +122,7 @@ export function majorVersion(exe, platform = process.platform, run = spawnSync, 
 
 function launchBrowser(profile, logFd, headless, env = process.env) {
   const exe = (headless && headlessExecutable()) || executable();
-  return spawn(exe, browserArgs(profile, headless, env, headless ? majorVersion(exe) : null), { detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
+  return spawn(exe, browserArgs(profile, headless, env, headless ? majorVersion(exe) : null), { env, detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
 }
 
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
@@ -218,10 +218,13 @@ export async function start(headless, io = {}) {
     throw new Error(`${error.message}; ${AFTER_FAILED_START[outcome](child.pid)}`, { cause: error });
   }
 }
+// external: A child process inherits every token in the Pi environment, and this one renders untrusted pages: it gets only what Chromium reads.
+const BROWSER_ENV = /^(PATH|HOME|TMPDIR|LANG|LANGUAGE|LC_\w+|TZ|LD_LIBRARY_PATH|DISPLAY|XAUTHORITY|WAYLAND_DISPLAY|XDG_\w+|DBUS_SESSION_BUS_ADDRESS|DESKTOP_SESSION|GNOME_\w+|KDE_\w+|\w+_PROXY|PI_BROWSER_HARNESS_\w+)$/i;
 let starting;
 /** The start of a browser_harness `open`: all sessions of this process that open at the same time wait for one start. */
 export function startShared() {
-  return starting ??= start(false).finally(() => { starting = undefined; });
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => BROWSER_ENV.test(name)));
+  return starting ??= start(false, { env }).finally(() => { starting = undefined; });
 }
 export async function closeConnection(url, Constructor = WebSocket) {
   return new Promise((resolve, reject) => {
