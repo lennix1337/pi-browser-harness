@@ -58,7 +58,7 @@ FIFO of 8 results; unknown or expired receipts and bad offsets are errors, not e
 ## 6. Tab record (`src/tabs.ts`, `tabs/<target>.json` in the state folder)
 
 - **States per tab:** absent -> recorded by `open` (endpoint or ssh host; the file's mtime is the last action) -> absent when `close` succeeds or the tab went 24 hours without an action.
-- **Transitions:** the extension's minute check asks the browser to close each tab past the window (`/json/close/<target>`). Closed, unknown there, or a loopback browser that refuses connections: the record goes. Any other failure, such as another PC that is off: the record stays and is tried again a day later. Tabs without a record are never closed.
+- **Transitions:** the extension's minute check asks the browser to close each tab past the window (`/json/close/<target>`); on another PC, only one still at the address the last action left it at, because a person may have gone on with it. Closed, unknown there, or a loopback browser that refuses connections: the record goes. Any other answer, such as another PC that is off: the record stays and is looked at again a day later. Tabs without a record are never closed.
 
 ## Summary
 

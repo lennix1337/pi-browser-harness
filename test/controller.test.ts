@@ -29,6 +29,7 @@ test('status is read-only; rejects unowned tabs and invalid actions before trans
     const response = await controller.execute({ action, tab: 'personal', ...(action === 'exec' ? { code: '1' } : {}) });
     assert.equal(response.isError, true);
     assert.equal(response.value.status, 'invalid_input');
+    assert.match(response.value.message, /not owned by this Pi session/);
   }
   for (const args of [{ action: 'unknown' }, { action: 'status', tab: 'personal' }]) assert.equal((await controller.execute(args)).isError, true);
   assert.deepEqual(calls, []);

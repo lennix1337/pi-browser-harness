@@ -47,22 +47,31 @@ const mutants = [
   ['intercept-resource-type', 'python/interception.py', "('resourceType' in m and m['resourceType'] != event.get('resourceType'))", 'False', 'test/interception_test.py'],
   ['intercept-session', 'python/interception.py', "message.get('method') == 'Fetch.requestPaused' and message.get('sessionId') == self.session", "message.get('method') == 'Fetch.requestPaused'", 'test/interception_test.py'],
 ];
-for (const [name, file, before, after, testFile = 'test/controller.test.ts'] of mutants) {
+function run(testFile, change = () => {}) {
   const home = mkdtempSync(join(tmpdir(), 'pi-browser-mutant-'));
   try {
-    for (const dir of ['src', 'test', 'scripts', 'python']) cpSync(join(root, dir), join(home, dir), { recursive: true });
+    for (const path of ['src', 'test', 'scripts', 'python', 'pyproject.toml']) cpSync(join(root, path), join(home, path), { recursive: true });
     writeFileSync(join(home, 'package.json'), '{"type":"module"}');
     symlinkSync(join(root, 'node_modules'), join(home, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+    change(home);
+    const result = testFile.endsWith('.py')
+      ? spawnSync(join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'), [testFile], { cwd: home, encoding: 'utf8', timeout: 30000 })
+      : spawnSync(process.execPath, ['--import', 'tsx', '--test', testFile], { cwd: home, encoding: 'utf8', timeout: 30000 });
+    return { status: result.status, output: result.stdout + result.stderr };
+  } finally { rmSync(home, { recursive: true, force: true }); }
+}
+function assertPassesWithoutMutation(testFile) {
+  const { status, output } = run(testFile);
+  if (status !== 0) throw new Error(testFile + ': fails without a mutation, so its mutants would all look killed; ' + output.slice(-2000));
+}
+new Set(mutants.map(([, , , , testFile = 'test/controller.test.ts']) => testFile)).forEach(assertPassesWithoutMutation);
+for (const [name, file, before, after, testFile = 'test/controller.test.ts'] of mutants) {
+  const { status, output } = run(testFile, home => {
     const path = join(home, file), source = readFileSync(path, 'utf8');
     if (source.split(before).length !== 2) throw new Error(name + ': ambiguous mutation anchor');
     writeFileSync(path, source.replace(before, after));
-    const pythonTest = testFile.endsWith('.py');
-    const result = pythonTest
-      ? spawnSync(join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'), [testFile], { cwd: home, encoding: 'utf8', timeout: 30000 })
-      : spawnSync(process.execPath, ['--import', 'tsx', '--test', testFile], { cwd: home, encoding: 'utf8', timeout: 30000 });
-    const output = result.stdout + result.stderr;
-    if (result.status !== 1 || !/AssertionError|ERR_ASSERTION/.test(output)) throw new Error(name + ': not killed by assertion; ' + output.slice(-2000));
-    console.log(name + ': killed by assertion');
-  } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+  if (status !== 1 || !/AssertionError|ERR_ASSERTION/.test(output)) throw new Error(name + ': not killed by assertion; ' + output.slice(-2000));
+  console.log(name + ': killed by assertion');
 }
 console.log(`${mutants.length}/${mutants.length} boundary mutants killed`);

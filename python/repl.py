@@ -715,6 +715,9 @@ class Tab:
             if freed == "stopped":
                 self._emit(f"[load stopped after {timeout:.0f} s: the site gave no answer]")
             raise TimeoutError(f"{method} had no answer in {timeout:.0f} s: {FREED[freed]}") from None
+        except (FileNotFoundError, ConnectionError):  # the daemon ends with its browser connection
+            self.ended = True
+            raise RuntimeError("the connection to the browser ended") from None
 
     def _guard(self, method):
         if method.split(".")[0] in ("Target", "Browser") and method != "Target.getTargetInfo":
@@ -860,8 +863,10 @@ class Tab:
                 tab.scripted_at = ax.now()
                 tab._wait_again()
             result = tab.cdp("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True, userGesture=True)
-            thrown = ((result.get("exceptionDetails") or {}).get("exception") or {}).get("description") or ""
-            if thrown.startswith("SyntaxError: Illegal return"):  # a function body: as a script, none of it ran
+            failed = result.get("exceptionDetails") or {}
+            thrown = (failed.get("exception") or {}).get("description") or ""
+            # A function body: as a script, none of it ran. The same error with a stack came from an eval of a script that did run.
+            if thrown.startswith("SyntaxError: Illegal return") and not failed.get("stackTrace"):
                 result = tab.cdp("Runtime.evaluate", expression=f"(async () => {{{expression}\n}})()", returnByValue=True, awaitPromise=True, userGesture=True)
             if result.get("exceptionDetails"):
                 details = result["exceptionDetails"]
@@ -1137,7 +1142,7 @@ class Tab:
             return str(failure)
         frames = [f for f in traceback.extract_tb(failure.__traceback__) if f.filename == "<cell>"]
         where = f" (cell line {frames[-1].lineno})" if frames else ""
-        ended = ". The tab closed or lost its connection: the next action joins it again, or says that it is closed" if self.ended else ""
+        ended = ". The next action joins the tab again, or says that it is closed" if self.ended else ""
         return f"{type(failure).__name__}: {str(failure)[:1500]}{where}{ended}"
 
     def state(self, max=3000):

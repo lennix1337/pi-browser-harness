@@ -102,10 +102,10 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
       if (busy) used();
       const result = await controller.execute(params, signal, text => update?.({ content: [{ type: 'text', text: text.length > 1500 ? `...${text.slice(-1500)}` : text }], details: { status: 'running' } }));
       if (busy) used();
-      const { tab, endpoint, host } = result.value;
-      if (params.action === 'open' && tab) opened.opened(tab, { endpoint, ...(host ? { host } : {}) });
+      const { tab, endpoint, host, url } = result.value;
+      if (params.action === 'open' && tab) opened.opened(tab, { endpoint, host, url });
       else if (params.action === 'close' && !result.isError) opened.closed(params.tab!);
-      else if (busy && params.tab) opened.used(params.tab);
+      else if (busy && params.tab) opened.used(params.tab, url);
       const content: ({ type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string })[] = [{ type: 'text', text: render(result.value) }];
       if (result.image) content.push({ type: 'image', mimeType: result.mimeType ?? 'image/jpeg', data: result.image });
       return { content, details: result.value, isError: result.isError };

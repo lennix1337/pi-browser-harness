@@ -140,6 +140,7 @@ def profile_of(target, session):
             path = cdp("Runtime.evaluate", session_id=session, expression=PROFILE_JS, returnByValue=True)["result"].get("value") or ""
         time.sleep(0.02)
     cdp("Page.navigate", session_id=session, url="about:blank")
+    cdp("Page.resetNavigationHistory", session_id=session)  # "back" on the first page must not lead there
     return re.split(r"[\\/]", path.strip())[-1] or None
 
 

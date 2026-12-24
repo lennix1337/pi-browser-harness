@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { cdpAlive, endpoint, installation, type Request } from './client.ts';
+import { cdpAlive, endpoint, installation, runtime, type Request } from './client.ts';
 import { OutOfReach, tunnel } from './tunnel.ts';
 
 export type Args = { action?: string; endpoint?: string; host?: string; tab?: string; url?: string; code?: string; timeout?: number;
@@ -243,13 +243,14 @@ export class Controller {
     if (signal?.aborted) throw new Error('Aborted before dispatch');
     dispatch(origin);
     const away = host !== undefined ? { host } : {};
+    const { outdated } = runtime();
     const result = await this.send({ action: 'open', endpoint: origin, ...away }, signal);
     if (typeof result?.target !== 'string' || typeof result?.session !== 'string') throw new Error('Bridge did not return tab identity; outcome uncertain.');
     this.tabs.set(result.target, { endpoint: origin, target: result.target, session: result.session, ...away });
     const tab = result.target;
     this.awake.set(tab, Date.now());
     const opened = { endpoint: origin, ...away, ...(host !== undefined ? { profile: result.profile ?? 'unknown' } : {}), exec: 'allowed',
-      note: 'exec runs Python cells on this owned tab only (goto, state, click, type, js, network, ...); it never reaches other tabs.'
+      ...(outdated ? { outdated } : {}), note: 'exec runs Python cells on this owned tab only (goto, state, click, type, js, network, ...); it never reaches other tabs.'
         + (host === undefined ? '' : ` It is the everyday browser of ${host}, with the logins of that profile: check the account before acting.`),
       next: { tool: 'browser_harness', arguments: { action: 'state', tab } } };
     if (url === 'about:blank') return { value: { status: 'ok', tab, ...opened }, isError: false };

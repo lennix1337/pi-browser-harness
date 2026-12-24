@@ -40,8 +40,8 @@ export async function tunnel(host: string, io: TunnelIo = {}): Promise<string> {
     const { code, stderr } = await run(['-f', '-N', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
       '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=5', '-L', `127.0.0.1:${port}:127.0.0.1:${BROWSER_PORT}`, host]);
     const lostRaceToAnotherSession = code !== 0 && await open(port);
-    if (code !== 0 && !lostRaceToAnotherSession) throw new OutOfReach(`${host} did not accept ssh (${stderr.trim().split('\n').at(-1) || `exit ${code}`}). It is off, asleep or out of reach: turn it on, then open again.`);
+    if (code !== 0 && !lostRaceToAnotherSession) throw new OutOfReach(`${host} did not accept ssh (${stderr.trim().split('\n').at(-1) || `exit ${code}`}). A time-out: the PC is off or asleep, turn it on. Any other cause: check this name in ~/.ssh/config.`);
     if (await alive(origin)) return origin;
   }
-  throw new OutOfReach(`${host} accepts ssh, but no browser there answers on port ${BROWSER_PORT}. On that PC, close the browser and start it with --remote-debugging-port=${BROWSER_PORT}, then open again. If it fell asleep just now, 15 s later the error says so.`);
+  throw new OutOfReach(`${host} accepts ssh, but no browser there answers on port ${BROWSER_PORT}. It is closed, or was started without --remote-debugging-port=${BROWSER_PORT}: its owner starts it that way. If the PC fell asleep just now, 15 s later the error says so.`);
 }
