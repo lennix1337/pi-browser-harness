@@ -10,6 +10,8 @@ import { load } from './loader.ts';
 
 const home = mkdtempSync(join(process.env.RUNNER_TEMP ?? tmpdir(), 'pi-browser-real-'));
 process.env.PI_BROWSER_HARNESS_HOME = home;
+for (const name of ['PROFILE', 'PROXY', 'CDP_URL']) delete process.env['PI_BROWSER_HARNESS_' + name];
+for (const name of ['DISPLAY', 'WAYLAND_DISPLAY']) delete process.env[name];
 const output = resolve(process.env.PI_BROWSER_HARNESS_EVIDENCE ?? '../local-validation/runs/browser-harness', 'smoke-' + Date.now());
 mkdirSync(output, { recursive: true });
 let writes = 0;

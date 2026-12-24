@@ -151,6 +151,15 @@ export function noDisplay(platform = process.platform, env = process.env) {
   return platform === 'linux' && !env.DISPLAY && !env.WAYLAND_DISPLAY;
 }
 
+// external: Chromium exits with code 21 when another browser holds the profile; the port file it left there is the only way to that browser.
+async function browserOn(active) {
+  const port = readActivePort(active);
+  if (!port) return null;
+  const endpoint = 'http://127.0.0.1:' + port.port;
+  const info = await version(endpoint).catch(() => null);
+  return info?.webSocketDebuggerUrl?.endsWith(port.path) ? { endpoint, ws: info.webSocketDebuggerUrl } : null;
+}
+
 /**
  * `io` is the test seam: `dir` holds the record and the profile, `launch` starts the process (it may be async),
  * `readyMs` bounds the wait for its debugging port, `kill` ends the launched tree when that wait fails and
@@ -170,7 +179,13 @@ export async function start(headless, io = {}) {
   const { mkdtempSync, rmSync } = await import('node:fs');
   const profile = env.PI_BROWSER_HARNESS_PROFILE || mkdtempSync(join(dir, 'profile-'));
   mkdirSync(profile, { recursive: true });
-  rmSync(join(profile, 'DevToolsActivePort'), { force: true });
+  const active = join(profile, 'DevToolsActivePort');
+  const live = await browserOn(active);
+  if (live) {
+    writeFileSync(file, JSON.stringify({ ...live, profile }, null, 2));
+    return { status: 'running', endpoint: live.endpoint, profile };
+  }
+  rmSync(active, { force: true });
   const log = join(profile, 'browser.log');
   const logFd = openSync(log, 'a');
   let child;
@@ -181,7 +196,6 @@ export async function start(headless, io = {}) {
   child.once('exit', code => { failure = new Error('Browser exited before readiness: ' + code); });
   child.unref();
   try {
-    const active = join(profile, 'DevToolsActivePort');
     const deadline = Date.now() + readyMs;
     while (Date.now() < deadline) {
       if (failure) throw failure;
