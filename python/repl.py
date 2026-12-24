@@ -843,8 +843,8 @@ class Tab:
                 raise ValueError("an interceptor is already registered; intercept_status() then intercept_stop() before replacing rules")
             if tab.ws_url is None:
                 raise RuntimeError("interception needs the browser WebSocket; reopen through the bridge")
-            tab.effect = True
             tab.interceptor = Interceptor(tab.ws_url(), tab.target, rules)
+            tab.effect = True
             return tab.interceptor.status()
 
         def intercept_status():

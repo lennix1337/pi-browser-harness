@@ -9,6 +9,8 @@ import threading
 from urllib.parse import urlsplit, urlunsplit
 
 TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+FORBIDDEN_HEADERS = frozenset({'host', 'content-length', 'connection', 'transfer-encoding'})
+SETUP_TIMEOUT = 5
 
 
 def text(value, maximum=2048, empty=False):
@@ -25,44 +27,80 @@ def http_url(value):
         return False
 
 
+def _cdp_error_code(error):
+    if isinstance(error, dict):
+        code = error.get('code')
+        if type(code) is int:
+            return code
+    return None
+
+
+def _cdp_error(message, reason):
+    err = RuntimeError(message)
+    err._safe_reason = reason
+    return err
+
+
 def validate_rules(rules):
-    def fail():
-        raise ValueError('Invalid interception rules; use bounded HTTP(S) matches and request edits')
-    if not isinstance(rules, list) or not 1 <= len(rules) <= 16 or len(json.dumps(rules, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > 262144:
-        fail()
-    for rule in rules:
-        if not isinstance(rule, dict) or set(rule) - {'match', 'edit', 'maxMatches'}:
-            fail()
+    if not isinstance(rules, list) or not 1 <= len(rules) <= 16:
+        raise ValueError('rules must be a list of 1-16 rule objects')
+    try:
+        encoded = json.dumps(rules, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    except (TypeError, ValueError):
+        raise ValueError('rules must be JSON-serializable') from None
+    if len(encoded) > 262144:
+        raise ValueError('rules serialized JSON size must not exceed 262144 bytes')
+    for index, rule in enumerate(rules):
+        prefix = f'rules[{index}]'
+        if not isinstance(rule, dict):
+            raise ValueError(f'{prefix} must be a dict with keys match, edit, and optional maxMatches')
+        unknown_rule = set(rule) - {'match', 'edit', 'maxMatches'}
+        if unknown_rule:
+            bad = sorted(unknown_rule, key=str)[0]
+            raise ValueError(f'{prefix} has unknown key {str(bad)[:64]!r}; allowed keys: match, edit, maxMatches')
         m, e, limit = rule.get('match'), rule.get('edit'), rule.get('maxMatches', 1)
-        if not isinstance(m, dict) or set(m) - {'urlPattern', 'urlContains', 'method', 'resourceType'}:
-            fail()
+        if not isinstance(m, dict):
+            raise ValueError(f'{prefix}.match must be a dict')
+        unknown_match = set(m) - {'urlPattern', 'urlContains', 'method', 'resourceType'}
+        if unknown_match:
+            bad = sorted(unknown_match, key=str)[0]
+            raise ValueError(f'{prefix}.match has unknown key {str(bad)[:64]!r}; allowed keys: urlPattern, urlContains, method, resourceType')
         if not text(m.get('urlPattern')) or not re.match(r'https?://[^/]+/', m['urlPattern']):
-            fail()
-        if any(k in m and not text(m[k]) for k in ('urlContains', 'resourceType')):
-            fail()
+            raise ValueError(f'{prefix}.match.urlPattern must be a non-empty string (<= 2048 chars, no CR/LF/NUL) starting with http(s)://host/')
+        for key in ('urlContains', 'resourceType'):
+            if key in m and not text(m[key]):
+                raise ValueError(f'{prefix}.match.{key} must be a non-empty string (<= 2048 chars, no CR/LF/NUL)')
         if 'method' in m and (not text(m['method'], 32) or not TOKEN.fullmatch(m['method'])):
-            fail()
+            raise ValueError(f'{prefix}.match.method must be a valid HTTP method token (1-32 chars)')
         if type(limit) is not int or not 1 <= limit <= 100:
-            fail()
-        if not isinstance(e, dict) or not e or set(e) - {'url', 'method', 'headers', 'postData'}:
-            fail()
+            raise ValueError(f'{prefix}.maxMatches must be an integer between 1 and 100')
+        if not isinstance(e, dict) or not e:
+            raise ValueError(f'{prefix}.edit must be a non-empty dict')
+        unknown_edit = set(e) - {'url', 'method', 'headers', 'postData'}
+        if unknown_edit:
+            bad = sorted(unknown_edit, key=str)[0]
+            raise ValueError(f'{prefix}.edit has unknown key {str(bad)[:64]!r}; allowed keys: url, method, headers, postData')
         if 'url' in e and not http_url(e['url']):
-            fail()
+            raise ValueError(f'{prefix}.edit.url must be an http(s) URL without credentials (<= 8192 chars, no CR/LF/NUL)')
         if 'method' in e and (not text(e['method'], 32) or not TOKEN.fullmatch(e['method'])):
-            fail()
+            raise ValueError(f'{prefix}.edit.method must be a valid HTTP method token (1-32 chars)')
         if 'postData' in e and (not isinstance(e['postData'], str) or len(e['postData']) > 65536):
-            fail()
+            raise ValueError(f'{prefix}.edit.postData must be a string of at most 65536 characters')
         if 'headers' in e:
             h = e['headers']
             if not isinstance(h, dict) or not 1 <= len(h) <= 32:
-                fail()
+                raise ValueError(f'{prefix}.edit.headers must be a dict of 1-32 headers')
             seen = set()
             for name, value in h.items():
+                if not isinstance(name, str) or not TOKEN.fullmatch(name) or len(name) > 128:
+                    raise ValueError(f'{prefix}.edit.headers contains an invalid header name (must be an HTTP token of 1-128 chars)')
                 lower = name.lower()
-                if (not TOKEN.fullmatch(name) or len(name) > 128 or lower in seen
-                        or lower in {'host', 'content-length', 'connection', 'transfer-encoding'}
-                        or (value is not None and not text(value, 8192, empty=True))):
-                    fail()
+                if lower in seen:
+                    raise ValueError(f'{prefix}.edit.headers has duplicate header name {lower!r} (case-insensitive)')
+                if lower in FORBIDDEN_HEADERS:
+                    raise ValueError(f'{prefix}.edit.headers forbids header {lower!r}')
+                if value is not None and not text(value, 8192, empty=True):
+                    raise ValueError(f'{prefix}.edit.headers[{name!r}] value must be None or a string (<= 8192 chars, no CR/LF/NUL)')
                 seen.add(lower)
 
 
@@ -173,16 +211,24 @@ class Interceptor:
         self.ws = connect(ws_url, open_timeout=3, close_timeout=2, max_size=8 * 1024 * 1024, proxy=None)
         self.thread = threading.Thread(target=self.receive, daemon=True)
         self.thread.start()
+        step = 'Target.attachToTarget'
         try:
-            self.session = self.send('Target.attachToTarget', {'targetId': target, 'flatten': True}).result(timeout=5)['sessionId']
+            self.session = self.send(step, {'targetId': target, 'flatten': True}).result(timeout=SETUP_TIMEOUT)['sessionId']
+            step = 'Fetch.enable'
             with self.lock:
                 self.fetch_enabled = True
-            self.send('Fetch.enable', {'patterns': self.rules.cdp_patterns()}).result(timeout=5)
-        except Exception:
+            self.send(step, {'patterns': self.rules.cdp_patterns()}).result(timeout=SETUP_TIMEOUT)
+        except Exception as exc:
             with self.lock:
                 self.fetch_enabled = False
             self.close()
-            raise RuntimeError('Could not enable tab interception; connection released') from None
+            if isinstance(exc, TimeoutError):
+                reason = 'timed out'
+            elif isinstance(exc, KeyError):
+                reason = 'missing sessionId'
+            else:
+                reason = getattr(exc, '_safe_reason', 'transport error')
+            raise RuntimeError(f'Could not enable tab interception during {step} ({reason}); connection released') from None
 
     def send(self, method, params):
         future = Future()
@@ -193,7 +239,7 @@ class Interceptor:
             message = {'id': self.sequence, 'method': method, 'params': params}
             if self.session:
                 message['sessionId'] = self.session
-            self.pending[self.sequence] = future
+            self.pending[self.sequence] = (method, future)
             try:
                 self.ws.send(json.dumps(message))
             except Exception:
@@ -207,10 +253,14 @@ class Interceptor:
                 message = json.loads(raw)
                 if 'id' in message:
                     with self.lock:
-                        future = self.pending.pop(message['id'], None)
-                    if future is not None:
+                        entry = self.pending.pop(message['id'], None)
+                    if entry is not None:
+                        method, future = entry
                         if 'error' in message:
-                            future.set_exception(RuntimeError('CDP refused request; inspect server state before retrying'))
+                            code = _cdp_error_code(message['error'])
+                            reason = f'CDP error code {code}' if code is not None else 'CDP error'
+                            detail = f' (code {code})' if code is not None else ''
+                            future.set_exception(_cdp_error(f'CDP {method} refused{detail}; inspect server state before retrying', reason))
                         else:
                             future.set_result(message.get('result', {}))
                 elif message.get('method') == 'Fetch.requestPaused' and message.get('sessionId') == self.session:
@@ -227,8 +277,8 @@ class Interceptor:
             with self.lock:
                 waiting = list(self.pending.values())
                 self.pending.clear()
-            for future in waiting:
-                future.set_exception(RuntimeError('Interception connection closed; outcome uncertain'))
+            for method, future in waiting:
+                future.set_exception(_cdp_error(f'CDP {method} failed: interception connection closed; outcome uncertain', 'connection closed'))
 
     def _disable_fetch(self):
         with self.lock:
@@ -254,11 +304,13 @@ class Interceptor:
                 done.result()
                 if record and record['outcome'] == 'pending':
                     record['outcome'] = 'continued'
-            except Exception:
+            except Exception as exc:
                 # Never retry a possibly dispatched edit. Closing releases any request still paused.
-                self.error = 'Request continuation failed; disconnected, inspect server state before retrying'
-                if record:
-                    record['outcome'] = 'uncertain'
+                reason = getattr(exc, '_safe_reason', 'transport error')
+                with self.lock:
+                    self.error = f'Fetch.continueRequest failed ({reason}); disconnected, inspect server state before retrying'
+                    if record:
+                        record['outcome'] = 'uncertain'
                 self.ws.close()
                 return
             if exhausted:

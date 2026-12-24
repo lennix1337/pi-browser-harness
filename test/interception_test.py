@@ -8,7 +8,8 @@ import threading
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
-from interception import RuleSet, Interceptor, cdp_url_pattern
+import interception
+from interception import RuleSet, Interceptor, cdp_url_pattern, validate_rules
 
 
 def event(url='http://localhost:1234/api/save?token=private', method='POST', kind='Fetch'):
@@ -62,6 +63,49 @@ class Rules(unittest.TestCase):
             with self.subTest(config=str(config)[:120]), self.assertRaises(ValueError):
                 RuleSet(config)
 
+    def test_validation_errors_report_rule_index_field_path_and_constraint_without_leaking_values(self):
+        valid = {'match': {'urlPattern': 'http://localhost:1234/*'}, 'edit': {'method': 'PUT'}}
+        cases = [
+            ('not a list', {}, ('rules', '1-16'), ()),
+            ('empty list', [], ('rules', '1-16'), ()),
+            ('too many rules', [valid] * 17, ('rules', '1-16'), ()),
+            ('non-json-serializable', [{**valid, 'edit': {'postData': object()}}], ('rules', 'JSON-serializable'), ()),
+            ('serialized size', [{'match': {'urlPattern': 'http://localhost:1234/*'}, 'edit': {'postData': 'a' * 60000}}] * 5, ('rules', '262144'), ()),
+            ('rule not dict', [valid, 'not-a-dict'], ('rules[1]', 'dict'), ()),
+            ('rule unknown key', [valid, {**valid, 'extra': 1}], ('rules[1]', 'extra'), ()),
+            ('match not dict', [valid, {**valid, 'match': 'bad'}], ('rules[1].match', 'dict'), ()),
+            ('match unknown key', [valid, {**valid, 'match': {'urlPattern': 'http://localhost:1234/*', 'bogus': 1}}], ('rules[1].match', 'bogus'), ()),
+            ('urlPattern missing slash', [valid, {**valid, 'match': {'urlPattern': 'http://localhost:1234?token=secret-pat'}}], ('rules[1].match.urlPattern', 'http(s)://host/'), ('secret-pat',)),
+            ('urlContains invalid', [valid, {**valid, 'match': {'urlPattern': 'http://localhost:1234/*', 'urlContains': 'secret\nval'}}], ('rules[1].match.urlContains', '2048'), ('secret',)),
+            ('resourceType invalid', [valid, {**valid, 'match': {'urlPattern': 'http://localhost:1234/*', 'resourceType': ''}}], ('rules[1].match.resourceType', '2048'), ()),
+            ('match method invalid', [valid, {**valid, 'match': {'urlPattern': 'http://localhost:1234/*', 'method': 'GET POST'}}], ('rules[1].match.method', '1-32'), ()),
+            ('maxMatches bool', [valid, {**valid, 'maxMatches': True}], ('rules[1].maxMatches', '1', '100'), ()),
+            ('maxMatches low', [valid, {**valid, 'maxMatches': 0}], ('rules[1].maxMatches', '1', '100'), ()),
+            ('maxMatches high', [valid, {**valid, 'maxMatches': 101}], ('rules[1].maxMatches', '1', '100'), ()),
+            ('edit empty', [valid, {**valid, 'edit': {}}], ('rules[1].edit', 'non-empty dict'), ()),
+            ('edit unknown key', [valid, {**valid, 'edit': {'bogus': 1}}], ('rules[1].edit', 'bogus'), ()),
+            ('edit url invalid', [valid, {**valid, 'edit': {'url': 'https://user:secret-pass@example.com/path?q=secret-q'}}], ('rules[1].edit.url', '8192'), ('secret-pass', 'secret-q')),
+            ('edit method invalid', [valid, {**valid, 'edit': {'method': 'BAD METHOD'}}], ('rules[1].edit.method', '1-32'), ()),
+            ('edit postData too long', [valid, {**valid, 'edit': {'postData': 'secret-body' + 'x' * 65536}}], ('rules[1].edit.postData', '65536'), ('secret-body',)),
+            ('edit headers empty', [valid, {**valid, 'edit': {'headers': {}}}], ('rules[1].edit.headers', '1-32'), ()),
+            ('edit headers too many', [valid, {**valid, 'edit': {'headers': {f'X-H-{i}': 'v' for i in range(33)}}}], ('rules[1].edit.headers', '1-32'), ()),
+            ('edit header invalid name', [valid, {**valid, 'edit': {'headers': {'Bad Header': 'secret-val'}}}], ('rules[1].edit.headers', '1-128'), ('secret-val',)),
+            ('edit header non-str name', [valid, {**valid, 'edit': {'headers': {1: 'v'}}}], ('rules[1].edit.headers', '1-128'), ()),
+            ('edit header duplicate', [valid, {**valid, 'edit': {'headers': {'X-Test': 'a', 'x-test': 'b'}}}], ('rules[1].edit.headers', 'duplicate', 'x-test'), ()),
+            ('edit header forbidden', [valid, {**valid, 'edit': {'headers': {'Host': 'evil-secret.example'}}}], ('rules[1].edit.headers', 'host'), ('evil-secret',)),
+            ('edit header value newline', [valid, {**valid, 'edit': {'headers': {'X-Test': 'secret\nval'}}}], ("rules[1].edit.headers['X-Test']", '8192'), ('secret',)),
+        ]
+        for label, config, expected_parts, forbidden_parts in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError) as ctx:
+                    validate_rules(config)
+                message = str(ctx.exception)
+                self.assertLess(len(message), 250)
+                for part in expected_parts:
+                    self.assertIn(part, message)
+                for secret in forbidden_parts:
+                    self.assertNotIn(secret, message)
+
     def test_cdp_url_pattern_translates_fnmatch_brackets_and_backslashes_safely(self):
         self.assertEqual(cdp_url_pattern('http://localhost:1234/api/v[12]/save'), 'http://localhost:1234/api/v*/save')
         self.assertEqual(cdp_url_pattern('http://localhost:1234/api/[!0-9]/save'), 'http://localhost:1234/api/*/save')
@@ -104,28 +148,50 @@ class Rules(unittest.TestCase):
 
 
 class Socket:
-    def __init__(self, refuse_continue=False, refuse_enable=False):
+    def __init__(self, refuse_continue=False, refuse_enable=False, refuse_attach=False,
+                 error_code=None, error_data=None, drop_methods=None, close_on_methods=None):
         self.incoming = queue.Queue()
         self.sent = []
         self.closed = False
         self.refuse_continue = refuse_continue
         self.refuse_enable = refuse_enable
+        self.refuse_attach = refuse_attach
+        self.error_code = error_code
+        self.error_data = error_data
+        self.drop_methods = set(drop_methods or ())
+        self.close_on_methods = set(close_on_methods or ())
         self.continued = threading.Event()
         self.disabled = threading.Event()
+
+    def _error_payload(self, message):
+        err = {'message': message}
+        if self.error_code is not None:
+            err['code'] = self.error_code
+        if self.error_data is not None:
+            err['data'] = self.error_data
+        return err
 
     def send(self, raw):
         msg = json.loads(raw)
         self.sent.append(msg)
-        result = {'sessionId': 'owned-session'} if msg['method'] == 'Target.attachToTarget' else {}
+        method = msg['method']
+        if method in self.close_on_methods:
+            self.close()
+            return
+        if method in self.drop_methods:
+            return
+        result = {'sessionId': 'owned-session'} if method == 'Target.attachToTarget' else {}
         reply = {'id': msg['id'], 'result': result}
-        if msg['method'] == 'Fetch.continueRequest' and self.refuse_continue:
-            reply = {'id': msg['id'], 'error': {'message': 'sensitive untrusted error'}}
-        elif msg['method'] == 'Fetch.enable' and self.refuse_enable:
-            reply = {'id': msg['id'], 'error': {'message': 'cannot enable fetch'}}
+        if method == 'Target.attachToTarget' and self.refuse_attach:
+            reply = {'id': msg['id'], 'error': self._error_payload('sensitive attach error')}
+        elif method == 'Fetch.continueRequest' and self.refuse_continue:
+            reply = {'id': msg['id'], 'error': self._error_payload('sensitive untrusted error')}
+        elif method == 'Fetch.enable' and self.refuse_enable:
+            reply = {'id': msg['id'], 'error': self._error_payload('cannot enable fetch')}
         self.incoming.put(json.dumps(reply))
-        if msg['method'] == 'Fetch.continueRequest':
+        if method == 'Fetch.continueRequest':
             self.continued.set()
-        elif msg['method'] == 'Fetch.disable':
+        elif method == 'Fetch.disable':
             self.disabled.set()
 
     def __iter__(self):
@@ -249,6 +315,69 @@ class Transport(unittest.TestCase):
             self.make(socket)
         self.assertTrue(socket.closed)
         self.assertEqual(sum(m['method'] == 'Fetch.disable' for m in socket.sent), 0)
+
+    def test_failed_setup_reports_cdp_method_and_safe_reason_without_leaking_text(self):
+        cases = [
+            ('attach cdp code', Socket(refuse_attach=True, error_code=-32000, error_data='secret attach data'),
+             ('Target.attachToTarget', '-32000'), ('sensitive', 'secret')),
+            ('enable cdp code', Socket(refuse_enable=True, error_code=-32602, error_data='secret enable data'),
+             ('Fetch.enable', '-32602'), ('cannot enable', 'secret')),
+            ('enable bool code ignored', Socket(refuse_enable=True, error_code=True, error_data='secret bool data'),
+             ('Fetch.enable', 'CDP error'), ('True', 'cannot enable', 'secret')),
+            ('attach closed', Socket(close_on_methods={'Target.attachToTarget'}),
+             ('Target.attachToTarget', 'connection closed'), ()),
+            ('enable closed', Socket(close_on_methods={'Fetch.enable'}),
+             ('Fetch.enable', 'connection closed'), ()),
+        ]
+        for label, socket, expected, forbidden in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(RuntimeError) as ctx:
+                    self.make(socket)
+                message = str(ctx.exception)
+                for part in expected:
+                    self.assertIn(part, message)
+                for secret in forbidden:
+                    self.assertNotIn(secret, message)
+                self.assertTrue(socket.closed)
+                self.assertEqual(sum(m['method'] == 'Fetch.disable' for m in socket.sent), 0)
+
+        for method in ('Target.attachToTarget', 'Fetch.enable'):
+            with self.subTest(timeout=method), patch.object(interception, 'SETUP_TIMEOUT', 0.05):
+                socket = Socket(drop_methods={method})
+                with self.assertRaises(RuntimeError) as ctx:
+                    self.make(socket)
+                message = str(ctx.exception)
+                self.assertIn(method, message)
+                self.assertIn('timed out', message)
+                self.assertTrue(socket.closed)
+                self.assertEqual(sum(m['method'] == 'Fetch.disable' for m in socket.sent), 0)
+
+    def test_failed_continuation_reports_safe_code_or_closed_without_leaking_text(self):
+        socket = Socket(refuse_continue=True, error_code=-32000, error_data='secret continue data')
+        editor = self.make(socket)
+        socket.paused()
+        editor.thread.join(2)
+        self.assertFalse(editor.thread.is_alive())
+        self.assertTrue(socket.closed)
+        status = editor.status()
+        self.assertEqual(status['events'][0]['outcome'], 'uncertain')
+        self.assertIn('Fetch.continueRequest', status['error'])
+        self.assertIn('-32000', status['error'])
+        self.assertNotIn('sensitive', str(status))
+        self.assertNotIn('secret', str(status))
+        self.assertEqual(sum(m['method'] == 'Fetch.continueRequest' for m in socket.sent), 1)
+
+        closed_socket = Socket(close_on_methods={'Fetch.continueRequest'})
+        editor2 = self.make(closed_socket)
+        closed_socket.paused()
+        editor2.thread.join(2)
+        self.assertFalse(editor2.thread.is_alive())
+        self.assertTrue(closed_socket.closed)
+        status2 = editor2.status()
+        self.assertEqual(status2['events'][0]['outcome'], 'uncertain')
+        self.assertIn('Fetch.continueRequest', status2['error'])
+        self.assertIn('connection closed', status2['error'])
+        self.assertEqual(sum(m['method'] == 'Fetch.continueRequest' for m in closed_socket.sent), 1)
 
 
 if __name__ == '__main__':
