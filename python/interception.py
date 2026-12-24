@@ -1,4 +1,4 @@
-"""Bounded request editing on a dedicated, tab-scoped CDP session. No request values in journals."""
+"""Bounded request editing, response fulfillment, and request aborting on a dedicated, tab-scoped CDP session. No request or response values in journals."""
 import base64
 from collections import deque
 from concurrent.futures import Future
@@ -10,6 +10,12 @@ from urllib.parse import urlsplit, urlunsplit
 
 TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 FORBIDDEN_HEADERS = frozenset({'host', 'content-length', 'connection', 'transfer-encoding'})
+ABORT_REASONS = frozenset({
+    'Failed', 'Aborted', 'TimedOut', 'AccessDenied', 'ConnectionClosed',
+    'ConnectionReset', 'ConnectionRefused', 'ConnectionAborted', 'ConnectionFailed',
+    'NameNotResolved', 'InternetDisconnected', 'AddressUnreachable',
+    'BlockedByClient', 'BlockedByResponse',
+})
 SETUP_TIMEOUT = 5
 
 
@@ -53,12 +59,12 @@ def validate_rules(rules):
     for index, rule in enumerate(rules):
         prefix = f'rules[{index}]'
         if not isinstance(rule, dict):
-            raise ValueError(f'{prefix} must be a dict with keys match, edit, and optional maxMatches')
-        unknown_rule = set(rule) - {'match', 'edit', 'maxMatches'}
+            raise ValueError(f'{prefix} must be a dict with keys match, one of edit/fulfill/abort, and optional maxMatches')
+        unknown_rule = set(rule) - {'match', 'edit', 'fulfill', 'abort', 'maxMatches'}
         if unknown_rule:
             bad = sorted(unknown_rule, key=str)[0]
-            raise ValueError(f'{prefix} has unknown key {str(bad)[:64]!r}; allowed keys: match, edit, maxMatches')
-        m, e, limit = rule.get('match'), rule.get('edit'), rule.get('maxMatches', 1)
+            raise ValueError(f'{prefix} has unknown key {str(bad)[:64]!r}; allowed keys: match, edit, fulfill, abort, maxMatches')
+        m, limit = rule.get('match'), rule.get('maxMatches', 1)
         if not isinstance(m, dict):
             raise ValueError(f'{prefix}.match must be a dict')
         unknown_match = set(m) - {'urlPattern', 'urlContains', 'method', 'resourceType'}
@@ -74,34 +80,88 @@ def validate_rules(rules):
             raise ValueError(f'{prefix}.match.method must be a valid HTTP method token (1-32 chars)')
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError(f'{prefix}.maxMatches must be an integer between 1 and 100')
-        if not isinstance(e, dict) or not e:
-            raise ValueError(f'{prefix}.edit must be a non-empty dict')
-        unknown_edit = set(e) - {'url', 'method', 'headers', 'postData'}
-        if unknown_edit:
-            bad = sorted(unknown_edit, key=str)[0]
-            raise ValueError(f'{prefix}.edit has unknown key {str(bad)[:64]!r}; allowed keys: url, method, headers, postData')
-        if 'url' in e and not http_url(e['url']):
-            raise ValueError(f'{prefix}.edit.url must be an http(s) URL without credentials (<= 8192 chars, no CR/LF/NUL)')
-        if 'method' in e and (not text(e['method'], 32) or not TOKEN.fullmatch(e['method'])):
-            raise ValueError(f'{prefix}.edit.method must be a valid HTTP method token (1-32 chars)')
-        if 'postData' in e and (not isinstance(e['postData'], str) or len(e['postData']) > 65536):
-            raise ValueError(f'{prefix}.edit.postData must be a string of at most 65536 characters')
-        if 'headers' in e:
-            h = e['headers']
-            if not isinstance(h, dict) or not 1 <= len(h) <= 32:
-                raise ValueError(f'{prefix}.edit.headers must be a dict of 1-32 headers')
-            seen = set()
-            for name, value in h.items():
-                if not isinstance(name, str) or not TOKEN.fullmatch(name) or len(name) > 128:
-                    raise ValueError(f'{prefix}.edit.headers contains an invalid header name (must be an HTTP token of 1-128 chars)')
-                lower = name.lower()
-                if lower in seen:
-                    raise ValueError(f'{prefix}.edit.headers has duplicate header name {lower!r} (case-insensitive)')
-                if lower in FORBIDDEN_HEADERS:
-                    raise ValueError(f'{prefix}.edit.headers forbids header {lower!r}')
-                if value is not None and not text(value, 8192, empty=True):
-                    raise ValueError(f'{prefix}.edit.headers[{name!r}] value must be None or a string (<= 8192 chars, no CR/LF/NUL)')
-                seen.add(lower)
+        actions = [k for k in ('edit', 'fulfill', 'abort') if k in rule]
+        if len(actions) != 1:
+            raise ValueError(f'{prefix} must specify exactly one of edit, fulfill, or abort')
+        action = actions[0]
+        if action == 'edit':
+            e = rule['edit']
+            if not isinstance(e, dict) or not e:
+                raise ValueError(f'{prefix}.edit must be a non-empty dict')
+            unknown_edit = set(e) - {'url', 'method', 'headers', 'postData'}
+            if unknown_edit:
+                bad = sorted(unknown_edit, key=str)[0]
+                raise ValueError(f'{prefix}.edit has unknown key {str(bad)[:64]!r}; allowed keys: url, method, headers, postData')
+            if 'url' in e and not http_url(e['url']):
+                raise ValueError(f'{prefix}.edit.url must be an http(s) URL without credentials (<= 8192 chars, no CR/LF/NUL)')
+            if 'method' in e and (not text(e['method'], 32) or not TOKEN.fullmatch(e['method'])):
+                raise ValueError(f'{prefix}.edit.method must be a valid HTTP method token (1-32 chars)')
+            if 'postData' in e and (not isinstance(e['postData'], str) or len(e['postData']) > 65536):
+                raise ValueError(f'{prefix}.edit.postData must be a string of at most 65536 characters')
+            if 'headers' in e:
+                h = e['headers']
+                if not isinstance(h, dict) or not 1 <= len(h) <= 32:
+                    raise ValueError(f'{prefix}.edit.headers must be a dict of 1-32 headers')
+                seen = set()
+                for name, value in h.items():
+                    if not isinstance(name, str) or not TOKEN.fullmatch(name) or len(name) > 128:
+                        raise ValueError(f'{prefix}.edit.headers contains an invalid header name (must be an HTTP token of 1-128 chars)')
+                    lower = name.lower()
+                    if lower in seen:
+                        raise ValueError(f'{prefix}.edit.headers has duplicate header name {lower!r} (case-insensitive)')
+                    if lower in FORBIDDEN_HEADERS:
+                        raise ValueError(f'{prefix}.edit.headers forbids header {lower!r}')
+                    if value is not None and not text(value, 8192, empty=True):
+                        raise ValueError(f'{prefix}.edit.headers[{name!r}] value must be None or a string (<= 8192 chars, no CR/LF/NUL)')
+                    seen.add(lower)
+        elif action == 'fulfill':
+            f = rule['fulfill']
+            if not isinstance(f, dict):
+                raise ValueError(f'{prefix}.fulfill must be a dict')
+            unknown_fulfill = set(f) - {'status', 'headers', 'contentType', 'body', 'responsePhrase'}
+            if unknown_fulfill:
+                bad = sorted(unknown_fulfill, key=str)[0]
+                raise ValueError(f'{prefix}.fulfill has unknown key {str(bad)[:64]!r}; allowed keys: status, headers, contentType, body, responsePhrase')
+            status = f.get('status')
+            if type(status) is not int or not 100 <= status <= 599:
+                raise ValueError(f'{prefix}.fulfill.status must be an integer between 100 and 599')
+            if 'contentType' in f and not text(f['contentType'], 8192):
+                raise ValueError(f'{prefix}.fulfill.contentType must be a non-empty string (<= 8192 chars, no CR/LF/NUL)')
+            if 'body' in f and (not isinstance(f['body'], str) or len(f['body']) > 65536):
+                raise ValueError(f'{prefix}.fulfill.body must be a string of at most 65536 characters')
+            if 'responsePhrase' in f and not text(f['responsePhrase'], 128):
+                raise ValueError(f'{prefix}.fulfill.responsePhrase must be a non-empty string (<= 128 chars, no CR/LF/NUL)')
+            if 'headers' in f:
+                h = f['headers']
+                if not isinstance(h, dict) or not 1 <= len(h) <= 32:
+                    raise ValueError(f'{prefix}.fulfill.headers must be a dict of 1-32 headers')
+                seen = set()
+                for name, value in h.items():
+                    if not isinstance(name, str) or not TOKEN.fullmatch(name) or len(name) > 128:
+                        raise ValueError(f'{prefix}.fulfill.headers contains an invalid header name (must be an HTTP token of 1-128 chars)')
+                    lower = name.lower()
+                    if lower in seen:
+                        raise ValueError(f'{prefix}.fulfill.headers has duplicate header name {lower!r} (case-insensitive)')
+                    if lower in FORBIDDEN_HEADERS:
+                        raise ValueError(f'{prefix}.fulfill.headers forbids header {lower!r}')
+                    if not text(value, 8192, empty=True):
+                        raise ValueError(f'{prefix}.fulfill.headers[{name!r}] value must be a string (<= 8192 chars, no CR/LF/NUL)')
+                    seen.add(lower)
+                if 'contentType' in f and 'content-type' in seen:
+                    raise ValueError(f'{prefix}.fulfill cannot specify both contentType and a Content-Type header')
+        else:
+            a = rule['abort']
+            if a is True:
+                pass
+            elif isinstance(a, dict):
+                unknown_abort = set(a) - {'errorReason'}
+                if unknown_abort:
+                    bad = sorted(unknown_abort, key=str)[0]
+                    raise ValueError(f'{prefix}.abort has unknown key {str(bad)[:64]!r}; allowed keys: errorReason')
+                if 'errorReason' in a and (not isinstance(a['errorReason'], str) or a['errorReason'] not in ABORT_REASONS):
+                    raise ValueError(f'{prefix}.abort.errorReason must be a valid CDP Network.ErrorReason')
+            else:
+                raise ValueError(f'{prefix}.abort must be True or a dict with optional errorReason')
 
 
 def origin(url):
@@ -164,7 +224,7 @@ class RuleSet:
         req = event['request']
         patch = {'requestId': event['requestId']}
         for index, rule in enumerate(self.rules):
-            m, e = rule['match'], rule['edit']
+            m = rule['match']
             if (self.counts[index] >= rule.get('maxMatches', 1)
                     or not fnmatchcase(req['url'], m['urlPattern'])
                     or ('urlContains' in m and m['urlContains'] not in req['url'])
@@ -172,27 +232,50 @@ class RuleSet:
                     or ('resourceType' in m and m['resourceType'] != event.get('resourceType'))):
                 continue
             self.counts[index] += 1
-            record = {'rule': index, 'method': req['method'], 'url': safe_url(req['url']), 'fields': sorted(e), 'outcome': 'pending'}
-            if 'url' in e and origin(e['url']) != origin(req['url']):
-                record['outcome'] = 'skipped_cross_origin'
-                return patch, record
-            for key in ('url', 'method'):
-                if key in e:
-                    patch[key] = e[key]
-            if 'postData' in e:
-                patch['postData'] = base64.b64encode(e['postData'].encode('utf-8')).decode('ascii')
-            if 'headers' in e or 'postData' in e:
-                headers = {k.lower(): (k, v) for k, v in req.get('headers', {}).items()}
-                for name, value in e.get('headers', {}).items():
-                    headers.pop(name.lower(), None)
-                    if value is not None:
-                        headers[name.lower()] = (name, value)
-                # Chromium computes the byte length after a body change; preserving the old length truncates requests.
+            if 'edit' in rule:
+                e = rule['edit']
+                record = {'rule': index, 'action': 'edit', 'method': req['method'], 'url': safe_url(req['url']), 'fields': sorted(e), 'outcome': 'pending'}
+                if 'url' in e and origin(e['url']) != origin(req['url']):
+                    record['outcome'] = 'skipped_cross_origin'
+                    return 'Fetch.continueRequest', patch, record
+                for key in ('url', 'method'):
+                    if key in e:
+                        patch[key] = e[key]
                 if 'postData' in e:
-                    headers.pop('content-length', None)
-                patch['headers'] = [{'name': k, 'value': str(v)} for k, v in headers.values()]
-            return patch, record
-        return patch, None
+                    patch['postData'] = base64.b64encode(e['postData'].encode('utf-8')).decode('ascii')
+                if 'headers' in e or 'postData' in e:
+                    headers = {k.lower(): (k, v) for k, v in req.get('headers', {}).items()}
+                    for name, value in e.get('headers', {}).items():
+                        headers.pop(name.lower(), None)
+                        if value is not None:
+                            headers[name.lower()] = (name, value)
+                    # Chromium computes the byte length after a body change; preserving the old length truncates requests.
+                    if 'postData' in e:
+                        headers.pop('content-length', None)
+                    patch['headers'] = [{'name': k, 'value': str(v)} for k, v in headers.values()]
+                return 'Fetch.continueRequest', patch, record
+            if 'fulfill' in rule:
+                f = rule['fulfill']
+                record = {'rule': index, 'action': 'fulfill', 'method': req['method'], 'url': safe_url(req['url']),
+                          'fields': sorted(f), 'status': f['status'], 'outcome': 'pending'}
+                params = {'requestId': event['requestId'], 'responseCode': f['status']}
+                response_headers = [{'name': name, 'value': value} for name, value in f.get('headers', {}).items()]
+                if 'contentType' in f:
+                    response_headers.append({'name': 'Content-Type', 'value': f['contentType']})
+                if response_headers:
+                    params['responseHeaders'] = response_headers
+                if 'body' in f:
+                    params['body'] = base64.b64encode(f['body'].encode('utf-8')).decode('ascii')
+                if 'responsePhrase' in f:
+                    params['responsePhrase'] = f['responsePhrase']
+                return 'Fetch.fulfillRequest', params, record
+            a = rule['abort']
+            reason = 'Failed' if a is True else a.get('errorReason', 'Failed')
+            record = {'rule': index, 'action': 'abort', 'method': req['method'], 'url': safe_url(req['url']),
+                      'errorReason': reason, 'outcome': 'pending'}
+            params = {'requestId': event['requestId'], 'errorReason': reason}
+            return 'Fetch.failRequest', params, record
+        return 'Fetch.continueRequest', patch, None
 
 
 class Interceptor:
@@ -293,22 +376,28 @@ class Interceptor:
     def paused(self, event):
         self.observed += 1
         self.last_type = event.get('resourceType')
-        patch, record = self.rules.apply(event)
+        method, params, record = self.rules.apply(event)
         exhausted = bool(record) and self.rules.exhausted()
         if record:
             with self.lock:
                 self.journal.append(record)
-        future = self.send('Fetch.continueRequest', patch)
+        future = self.send(method, params)
+        success_outcome = {
+            'Fetch.continueRequest': 'continued',
+            'Fetch.fulfillRequest': 'fulfilled',
+            'Fetch.failRequest': 'aborted',
+        }.get(method, 'continued')
         def acknowledged(done):
             try:
                 done.result()
                 if record and record['outcome'] == 'pending':
-                    record['outcome'] = 'continued'
+                    with self.lock:
+                        record['outcome'] = success_outcome
             except Exception as exc:
-                # Never retry a possibly dispatched edit. Closing releases any request still paused.
+                # Never retry a possibly dispatched action. Closing releases any request still paused.
                 reason = getattr(exc, '_safe_reason', 'transport error')
                 with self.lock:
-                    self.error = f'Fetch.continueRequest failed ({reason}); disconnected, inspect server state before retrying'
+                    self.error = f'{method} failed ({reason}); disconnected, inspect server state before retrying'
                     if record:
                         record['outcome'] = 'uncertain'
                 self.ws.close()
@@ -321,7 +410,7 @@ class Interceptor:
         with self.lock:
             return {'active': self.thread.is_alive() and self.error is None, 'matches': list(self.rules.counts),
                     'events': [dict(item) for item in self.journal], 'error': self.error, 'observed': self.observed, 'lastResourceType': self.last_type,
-                    'verification': 'CDP continuation only; verify the server response and resulting state separately.'}
+                    'verification': 'CDP Fetch dispatch only; verify the page behavior, server response, and resulting state separately.'}
 
     def close(self):
         try:

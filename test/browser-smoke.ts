@@ -30,6 +30,11 @@ const app = createServer((req, res) => {
     });
     return;
   }
+  if (req.url?.startsWith('/mock-ok')) {
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
   if (req.method === 'POST' && req.url === '/save') { writes++; res.end('Saved through browser'); return; }
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   if (req.url === '/sentinel') { res.end('<title>Sentinel untouched</title><input id="draft" value="unsaved sentinel draft">'); return; }
@@ -150,6 +155,30 @@ try {
   await cell('task-owner', mainTab, 'intercept_stop()');
   assert.equal((await run('task-owner', mainTab, fetchCapture())).body, 'original', 'stop releases an unexhausted editor');
 
+  await cell('task-owner', mainTab, `intercept([{"match": {"urlPattern": "${base}/mock-ok*"}, "fulfill": {"status": 500, "contentType": "application/json", "headers": {"X-Mock": "stub-secret"}, "body": '{"error":"down"}'}, "maxMatches": 1}])`);
+  assert.deepEqual(await run('sentinel-owner', sentinel!, `fetch('/mock-ok').then(r=>({status:r.status,body:r.json()})).then(async o=>({status:o.status,body:await o.body}))`), { status: 200, body: { ok: true } }, 'sentinel tab is unaffected by fulfill mock');
+  const mocked = await run('task-owner', mainTab, `fetch('/mock-ok?token=fulfill-secret').then(async r=>({status:r.status,contentType:r.headers.get('content-type'),mock:r.headers.get('x-mock'),body:await r.json()}))`);
+  assert.deepEqual(mocked, { status: 500, contentType: 'application/json', mock: 'stub-secret', body: { error: 'down' } });
+  const fulfillJournal = JSON.parse((await cell('task-owner', mainTab, 'import json\nprint(json.dumps(intercept_status()))')).output.trim());
+  assert.deepEqual(fulfillJournal.matches, [1]);
+  assert.equal(fulfillJournal.events[0].outcome, 'fulfilled');
+  assert.equal(fulfillJournal.events[0].action, 'fulfill');
+  assert.equal(fulfillJournal.events[0].status, 500);
+  assert.ok(!JSON.stringify(fulfillJournal).includes('fulfill-secret') && !JSON.stringify(fulfillJournal).includes('stub-secret') && !JSON.stringify(fulfillJournal).includes('down'), 'no fulfill query/header/body values in journal');
+  assert.match((await cell('task-owner', mainTab, 'print(intercept_stop()["active"])')).output, /False/);
+
+  await cell('task-owner', mainTab, `intercept([{"match": {"urlPattern": "${base}/mock-ok*"}, "abort": {"errorReason": "InternetDisconnected"}, "maxMatches": 1}])`);
+  assert.deepEqual(await run('sentinel-owner', sentinel!, `fetch('/mock-ok').then(r=>({status:r.status,body:r.json()})).then(async o=>({status:o.status,body:await o.body}))`), { status: 200, body: { ok: true } }, 'sentinel tab is unaffected by abort rule');
+  const aborted = await run('task-owner', mainTab, `fetch('/mock-ok?token=abort-secret').then(()=>({failed:false}),e=>({failed:true,name:e.name}))`);
+  assert.deepEqual(aborted, { failed: true, name: 'TypeError' });
+  const abortJournal = JSON.parse((await cell('task-owner', mainTab, 'import json\nprint(json.dumps(intercept_status()))')).output.trim());
+  assert.deepEqual(abortJournal.matches, [1]);
+  assert.equal(abortJournal.events[0].outcome, 'aborted');
+  assert.equal(abortJournal.events[0].action, 'abort');
+  assert.equal(abortJournal.events[0].errorReason, 'InternetDisconnected');
+  assert.ok(!JSON.stringify(abortJournal).includes('abort-secret'), 'no abort query values in journal');
+  assert.match((await cell('task-owner', mainTab, 'print(intercept_stop()["active"])')).output, /False/);
+
 
   const hung = await tool.execute('hang', { action: 'exec', tab: mainTab, code: 'while True:\n    pass', timeout: 1 }, undefined, undefined, owner('task-owner'));
   assert.equal(hung.isError, true);
@@ -200,7 +229,7 @@ try {
   assert.deepEqual(unchanged, { title: 'Sentinel untouched', url: base + '/sentinel', draft: 'unsaved sentinel draft' });
   Object.assign(observations, { status: 'verified', mainTab, sentinel, serverWrites: writes, screenshotBytes: bytes.length, sentinelUnchanged: true, unownedCloseRefused: true,
     repl: { namespacePersists: true, perTab: true, guard: true, dialogs: true, deadlineRestart: true },
-    interception: { methodHeaderBodyUrlEdits: true, boundedMatches: true, redactedJournal: true, crossOriginRefused: true, stop: true, eof: true, workerLoss: true, serverRequests: received.length } });
+    interception: { methodHeaderBodyUrlEdits: true, fulfillMock500: true, abortRequest: true, boundedMatches: true, redactedJournal: true, crossOriginRefused: true, stop: true, eof: true, workerLoss: true, serverRequests: received.length } });
 } catch (error) {
   primary = error;
   observations.status = "failed";

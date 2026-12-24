@@ -51,16 +51,22 @@ Every result starts with a JSON header line `{"status","tab","url"}`; the cell o
 - With `browser: "unreachable"` the browser closed or crashed and its tabs are gone: open a new tab without `endpoint` (on Windows and macOS, after `npm run browser -- start`). When only the connection to the browser was lost, the next action joins the same tab again and says so in `note`.
 - Reload/fresh session loses tab handles, receipts and variables. Finish or record browser work before reload; the wrapper cannot adopt old or user tabs.
 
-## Request editing
+## Request interception (edit, fulfill, abort)
 
-For authorized outgoing request edits, inside a cell on an owned tab:
+For authorized outgoing request edits, mocked HTTP responses, or aborted fetches, inside a cell on an owned tab (each rule takes `match`, optional `maxMatches`, and **exactly one** of `edit`, `fulfill`, or `abort`):
 
 ```python
-intercept([{"match": {"urlPattern": "http://127.0.0.1:PORT/api/*", "method": "POST"},
-            "edit": {"headers": {"X-Test": "yes"}, "postData": '{"name":"edited"}'}, "maxMatches": 1}])
+intercept([
+    {"match": {"urlPattern": "http://127.0.0.1:PORT/api/*", "method": "POST"},
+     "edit": {"headers": {"X-Test": "yes"}, "postData": '{"name":"edited"}'}, "maxMatches": 1},
+    {"match": {"urlPattern": "http://127.0.0.1:PORT/api/checkout"},
+     "fulfill": {"status": 500, "contentType": "application/json", "body": '{"error":"down"}'}, "maxMatches": 1},
+    {"match": {"urlPattern": "http://127.0.0.1:PORT/api/items*"},
+     "abort": {"errorReason": "InternetDisconnected"}, "maxMatches": 1},  # or "abort": True (defaults to "Failed")
+])
 ```
 
-Then do the page action once, read `intercept_status()`, and verify the **server response and resulting state**; finish with `intercept_stop()`. A rule match or `continued` is only CDP dispatch. Read [the request editor contract](../../README.md#filtros-interceptação-e-edição) for filters, header deletion, same-origin URL edits, bounds and redacted journals. Rules apply to future traffic until stopped or exhausted; worker loss, a lost browser connection, EOF and close disconnect interception and never reinstall it. Chromium Fetch events may label page `fetch()` as `XHR` (see `lastResourceType`), unlike `network()`'s `Fetch`. No third-party account, purchase or game data is a development fixture.
+Then do the page action once, read `intercept_status()` (redacted outcomes: `continued`, `fulfilled`, `aborted`, `skipped_cross_origin`, `uncertain`), and verify the **page behavior, server response, and resulting state**; finish with `intercept_stop()`. A rule match or `continued`/`fulfilled`/`aborted` is only CDP Fetch dispatch. Read [the interception contract](../../README.md#filtros-interceptação-e-edição) for filters, `fulfill` fields (`status`, `headers`, `contentType`, `body`, `responsePhrase`), `abort` `Network.ErrorReason` values, header deletion, same-origin URL edits, bounds and redacted journals. Rules apply to future traffic until stopped or exhausted; worker loss, a lost browser connection, EOF and close disconnect interception and never reinstall it. Chromium Fetch events may label page `fetch()` as `XHR` (see `lastResourceType`), unlike `network()`'s `Fetch`. No third-party account, purchase or game data is a development fixture.
 
 ## Advanced work / recovery
 

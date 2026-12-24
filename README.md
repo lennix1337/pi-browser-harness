@@ -51,24 +51,38 @@ O módulo de estado `python/ax.py` vem do browser-use **1.0.12** sem alteração
 
 ## Filtros, interceptação e edição
 
-`network(method=, urlContains=, resourceType=, status=)` filtra as observações resumidas da aba (AND). Para inspecionar cabeçalhos e corpo sem chamar CDP diretamente, use `network_detail(request_id, include_body=False, redact_sensitive=True, max_body=65536)` (mascara cabeçalhos sensíveis como `Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization` e `X-API-Key` por padrão, com corpo truncado opcional) e `network_body(request_id, max_chars=65536)` (somente leitura via `Network.getResponseBody`, truncado a `max_chars`). Para modificar **requisições futuras**, use regras automáticas na aba própria, dentro de uma célula:
+`network(method=, urlContains=, resourceType=, status=)` filtra as observações resumidas da aba (AND). Para inspecionar cabeçalhos e corpo sem chamar CDP diretamente, use `network_detail(request_id, include_body=False, redact_sensitive=True, max_body=65536)` (mascara cabeçalhos sensíveis como `Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization` e `X-API-Key` por padrão, com corpo truncado opcional) e `network_body(request_id, max_chars=65536)` (somente leitura via `Network.getResponseBody`, truncado a `max_chars`). Para modificar, simular resposta ou abortar **requisições futuras**, use regras automáticas na aba própria, dentro de uma célula:
 
 ```python
-intercept([{
-  "match": {"urlPattern": "http://127.0.0.1:PORT/api/*", "method": "POST", "urlContains": "/save"},
-  "edit": {"method": "PUT", "headers": {"X-Test": "edited", "X-Remove": None}, "postData": '{"name":"example"}'},
-  "maxMatches": 1,
-}])
+intercept([
+  {
+    "match": {"urlPattern": "http://127.0.0.1:PORT/api/*", "method": "POST", "urlContains": "/save"},
+    "edit": {"method": "PUT", "headers": {"X-Test": "edited", "X-Remove": None}, "postData": '{"name":"example"}'},
+    "maxMatches": 1,
+  },
+  {
+    "match": {"urlPattern": "http://127.0.0.1:PORT/api/checkout"},
+    "fulfill": {"status": 500, "contentType": "application/json", "body": '{"error":"down"}'},
+    "maxMatches": 1,
+  },
+  {
+    "match": {"urlPattern": "http://127.0.0.1:PORT/api/items*"},
+    "abort": {"errorReason": "InternetDisconnected"},
+    "maxMatches": 1,
+  },
+])
 intercept_status()
-# Execute the authorized page action, then verify the server response and resulting state.
+# Execute the authorized page action, then verify page behavior, server response, and resulting state.
 intercept_stop()
 ```
 
 - `match` aceita glob de URL absoluto HTTP(S), trecho de URL, método (sem diferenciar maiúsculas) e `resourceType` CDP. Condições são AND; ganha a primeira regra compatível ainda não esgotada. Em `Fetch.requestPaused`, Chromium pode classificar `fetch()` como **XHR**, enquanto `network` mostra **Fetch**; confira `lastResourceType` no status ou omita essa condição.
-- Até 16 regras/256 KiB. `maxMatches` limita cada regra a 1 por padrão (até 100). Sem repetição de requests passados e sem pausa manual aguardando outra chamada da ferramenta.
+- Até 16 regras/256 KiB. `maxMatches` limita cada regra a 1 por padrão (até 100). Cada regra deve especificar exatamente uma ação: `edit`, `fulfill` ou `abort`. Sem repetição de requests passados e sem pausa manual aguardando outra chamada da ferramenta.
 - `edit` substitui método, URL absoluta **da mesma origem**, corpo UTF-8 (`postData`, até 65.536 caracteres, inclusive vazio) e/ou mescla cabeçalhos sem diferenciar maiúsculas; `null` remove. Chromium recalcula tamanho do corpo. Host, Content-Length, Connection e Transfer-Encoding não podem ser editados. `postData` é substituição completa, não merge de JSON.
-- Regras precisam ser paradas antes de substituir. `intercept_status()` retorna contagens e até 100 eventos em memória; mostra método, URL sem query/fragmento/credenciais, nomes dos campos e confirmação CDP. **Não inclui valores de cabeçalhos/corpos nem regras**. Caminhos de URL ainda podem conter identificadores: trate os metadados como privados. A captura `network` existente é separada e pode conter dados da requisição.
-- URL de outra origem é ignorada e registrada como `skipped_cross_origin`, preservando a requisição original. Falha de transporte/continuação desconecta a sessão e não repete efeitos. `continued` só confirma despacho CDP, não aceitação pelo servidor.
+- `fulfill` responde localmente via `Fetch.fulfillRequest` com `status` inteiro (100–599) e campos opcionais `headers` (1–32 cabeçalhos com valores string até 8.192 caracteres, sem cabeçalhos proibidos), `contentType` (insere `Content-Type` automaticamente; recusado se `headers` já definir `Content-Type`), `body` UTF-8 (até 65.536 caracteres, enviado em base64) e `responsePhrase` (até 128 caracteres).
+- `abort` falha a requisição via `Fetch.failRequest`: aceita `True` (padrão `Failed`) ou `{"errorReason": ...}` com um motivo da lista `Network.ErrorReason` do CDP (`Failed`, `Aborted`, `TimedOut`, `AccessDenied`, `ConnectionClosed`, `ConnectionReset`, `ConnectionRefused`, `ConnectionAborted`, `ConnectionFailed`, `NameNotResolved`, `InternetDisconnected`, `AddressUnreachable`, `BlockedByClient`, `BlockedByResponse`).
+- Regras precisam ser paradas antes de substituir. `intercept_status()` retorna contagens e até 100 eventos em memória; mostra ação (`edit`/`fulfill`/`abort`), método, URL sem query/fragmento/credenciais, nomes dos campos, metadados seguros (`status` em `fulfill`, `errorReason` em `abort`) e confirmação CDP (`continued`, `fulfilled`, `aborted`, `skipped_cross_origin`, `uncertain`). **Não inclui valores de cabeçalhos/corpos nem regras**. Caminhos de URL ainda podem conter identificadores: trate os metadados como privados. A captura `network` existente é separada e pode conter dados da requisição.
+- URL de outra origem em `edit` é ignorada e registrada como `skipped_cross_origin`, preservando a requisição original. Falha de transporte/despacho desconecta a sessão e não repete efeitos. `continued`/`fulfilled`/`aborted` só confirmam despacho CDP Fetch, não aceitação pelo servidor.
 - `intercept_stop()`, fechamento da aba e EOF/shutdown liberam a conexão CDP dedicada. Morte do worker também desconecta a sessão, liberando Fetch; o próximo worker **não reinstala regras antigas**. Isso é validado no smoke local.
 
 ## Limites e segurança

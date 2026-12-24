@@ -21,35 +21,39 @@ class Rules(unittest.TestCase):
     def test_matches_and_edits_only_bounded_requests_without_logging_values(self):
         rules = RuleSet([{'match': {'urlPattern': 'http://localhost:1234/api/*', 'urlContains': '/save', 'method': 'post', 'resourceType': 'Fetch'},
                           'edit': {'method': 'PUT', 'headers': {'x-remove': None, 'X-Test': 'new'}, 'postData': 'á changed'}}])
-        patch, record = rules.apply(event())
+        method, patch, record = rules.apply(event())
+        self.assertEqual(method, 'Fetch.continueRequest')
         self.assertEqual(patch['requestId'], 'r1')
         self.assertEqual(patch['method'], 'PUT')
         self.assertEqual(base64.b64decode(patch['postData']).decode(), 'á changed')
         self.assertEqual(patch['headers'], [{'name': 'Authorization', 'value': 'private'}, {'name': 'X-Test', 'value': 'new'}])
         self.assertEqual(record['url'], 'http://localhost:1234/api/save')
+        self.assertEqual(record['action'], 'edit')
         self.assertNotIn('private', str(record))
         self.assertNotIn('changed', str(record))
-        self.assertEqual(rules.apply(event())[0], {'requestId': 'r1'}, 'default limit is one')
+        self.assertEqual(rules.apply(event())[1], {'requestId': 'r1'}, 'default limit is one')
 
     def test_all_filters_and_rule_precedence(self):
         config = {'match': {'urlPattern': 'http://localhost:1234/api/*', 'urlContains': '/save', 'method': 'POST', 'resourceType': 'Fetch'}, 'edit': {'postData': 'edited'}, 'maxMatches': 2}
         rules = RuleSet([config, {**config, 'edit': {'postData': 'second'}}])
         for ev in [event(url='http://localhost:1234/other'), event(method='GET'), event(kind='Document'), event(url='http://localhost:1234/api/items')]:
-            self.assertEqual(rules.apply(ev)[0], {'requestId': 'r1'})
-        self.assertEqual(rules.apply(event())[1]['rule'], 0)
-        self.assertEqual(rules.apply(event())[1]['rule'], 0)
-        self.assertEqual(rules.apply(event())[1]['rule'], 1)
+            self.assertEqual(rules.apply(ev)[1], {'requestId': 'r1'})
+        self.assertEqual(rules.apply(event())[2]['rule'], 0)
+        self.assertEqual(rules.apply(event())[2]['rule'], 0)
+        self.assertEqual(rules.apply(event())[2]['rule'], 1)
 
     def test_cross_origin_edit_is_skipped_and_original_continues(self):
         rules = RuleSet([{'match': {'urlPattern': 'http://localhost:1234/*'}, 'edit': {'url': 'http://localhost:9876/steal'}}])
-        patch, record = rules.apply(event())
+        method, patch, record = rules.apply(event())
+        self.assertEqual(method, 'Fetch.continueRequest')
         self.assertEqual(patch, {'requestId': 'r1'})
         self.assertEqual(record['outcome'], 'skipped_cross_origin')
         self.assertNotIn('steal', str(record))
 
     def test_same_origin_url_and_empty_body_are_valid(self):
         rules = RuleSet([{'match': {'urlPattern': 'http://localhost:1234/*'}, 'edit': {'url': 'http://localhost:1234/new', 'postData': ''}}])
-        patch, _ = rules.apply(event())
+        method, patch, _ = rules.apply(event())
+        self.assertEqual(method, 'Fetch.continueRequest')
         self.assertEqual(patch['url'], 'http://localhost:1234/new')
         self.assertEqual(patch['postData'], '')
 
@@ -118,8 +122,8 @@ class Rules(unittest.TestCase):
         rules = RuleSet([{'match': {'urlPattern': 'http://localhost:1234/api/v[12]/save'}, 'edit': {'method': 'PUT'}}])
         self.assertEqual(rules.cdp_patterns(), [{'urlPattern': 'http://localhost:1234/api/v*/save', 'requestStage': 'Request'}])
         # RuleSet.apply still enforces the exact fnmatchcase character class even though CDP uses wildcard *.
-        self.assertEqual(rules.apply(event(url='http://localhost:1234/api/v3/save'))[0], {'requestId': 'r1'})
-        self.assertEqual(rules.apply(event(url='http://localhost:1234/api/v2/save'))[0]['method'], 'PUT')
+        self.assertEqual(rules.apply(event(url='http://localhost:1234/api/v3/save'))[1], {'requestId': 'r1'})
+        self.assertEqual(rules.apply(event(url='http://localhost:1234/api/v2/save'))[1]['method'], 'PUT')
 
     def test_cdp_patterns_deduplicates_and_omits_resource_type(self):
         rules = RuleSet([
@@ -146,21 +150,135 @@ class Rules(unittest.TestCase):
         rules.apply(event(url='http://localhost:1234/api/b1'))
         self.assertTrue(rules.exhausted())
 
+    def test_fulfill_and_abort_validation_errors_without_leaking_values(self):
+        m = {'urlPattern': 'http://localhost:1234/*'}
+        valid = {'match': m, 'edit': {'method': 'PUT'}}
+        cases = [
+            ('missing action', [valid, {'match': m}], ('rules[1]', 'exactly one'), ()),
+            ('edit and fulfill', [valid, {'match': m, 'edit': {'method': 'PUT'}, 'fulfill': {'status': 200}}], ('rules[1]', 'exactly one'), ()),
+            ('edit and abort', [valid, {'match': m, 'edit': {'method': 'PUT'}, 'abort': True}], ('rules[1]', 'exactly one'), ()),
+            ('fulfill and abort', [valid, {'match': m, 'fulfill': {'status': 200}, 'abort': True}], ('rules[1]', 'exactly one'), ()),
+            ('all three actions', [valid, {'match': m, 'edit': {'method': 'PUT'}, 'fulfill': {'status': 200}, 'abort': True}], ('rules[1]', 'exactly one'), ()),
+            ('fulfill not dict', [valid, {'match': m, 'fulfill': 'secret-str'}], ('rules[1].fulfill', 'dict'), ('secret-str',)),
+            ('fulfill unknown key', [valid, {'match': m, 'fulfill': {'status': 200, 'bogus': 1}}], ('rules[1].fulfill', 'bogus'), ()),
+            ('fulfill status missing', [valid, {'match': m, 'fulfill': {}}], ('rules[1].fulfill.status', '100', '599'), ()),
+            ('fulfill status bool', [valid, {'match': m, 'fulfill': {'status': True}}], ('rules[1].fulfill.status', '100', '599'), ()),
+            ('fulfill status low', [valid, {'match': m, 'fulfill': {'status': 99}}], ('rules[1].fulfill.status', '100', '599'), ()),
+            ('fulfill status high', [valid, {'match': m, 'fulfill': {'status': 600}}], ('rules[1].fulfill.status', '100', '599'), ()),
+            ('fulfill contentType empty', [valid, {'match': m, 'fulfill': {'status': 200, 'contentType': ''}}], ('rules[1].fulfill.contentType', '8192'), ()),
+            ('fulfill contentType newline', [valid, {'match': m, 'fulfill': {'status': 200, 'contentType': 'text/plain\nsecret-ct'}}], ('rules[1].fulfill.contentType', '8192'), ('secret-ct',)),
+            ('fulfill body non-str', [valid, {'match': m, 'fulfill': {'status': 200, 'body': 123}}], ('rules[1].fulfill.body', '65536'), ()),
+            ('fulfill body too long', [valid, {'match': m, 'fulfill': {'status': 200, 'body': 'secret-body' + 'x' * 65536}}], ('rules[1].fulfill.body', '65536'), ('secret-body',)),
+            ('fulfill responsePhrase newline', [valid, {'match': m, 'fulfill': {'status': 500, 'responsePhrase': 'secret\nphrase'}}], ('rules[1].fulfill.responsePhrase', '128'), ('secret',)),
+            ('fulfill responsePhrase too long', [valid, {'match': m, 'fulfill': {'status': 500, 'responsePhrase': 'secret-' + 'a' * 129}}], ('rules[1].fulfill.responsePhrase', '128'), ('secret-',)),
+            ('fulfill headers empty', [valid, {'match': m, 'fulfill': {'status': 200, 'headers': {}}}], ('rules[1].fulfill.headers', '1-32'), ()),
+            ('fulfill headers too many', [valid, {'match': m, 'fulfill': {'status': 200, 'headers': {f'X-H-{i}': 'v' for i in range(33)}}}], ('rules[1].fulfill.headers', '1-32'), ()),
+            ('fulfill header invalid name', [valid, {'match': m, 'fulfill': {'status': 200, 'headers': {'Bad Header': 'secret-hv'}}}], ('rules[1].fulfill.headers', '1-128'), ('secret-hv',)),
+            ('fulfill header duplicate', [valid, {'match': m, 'fulfill': {'status': 200, 'headers': {'X-A': '1', 'x-a': '2'}}}], ('rules[1].fulfill.headers', 'duplicate', 'x-a'), ()),
+            ('fulfill header forbidden', [valid, {'match': m, 'fulfill': {'status': 200, 'headers': {'Transfer-Encoding': 'secret-chunked'}}}], ('rules[1].fulfill.headers', 'transfer-encoding'), ('secret-chunked',)),
+            ('fulfill header none value', [valid, {'match': m, 'fulfill': {'status': 200, 'headers': {'X-Test': None}}}], ("rules[1].fulfill.headers['X-Test']", '8192'), ()),
+            ('fulfill header newline value', [valid, {'match': m, 'fulfill': {'status': 200, 'headers': {'X-Test': 'secret\r\nval'}}}], ("rules[1].fulfill.headers['X-Test']", '8192'), ('secret',)),
+            ('fulfill duplicate contentType', [valid, {'match': m, 'fulfill': {'status': 200, 'contentType': 'application/json', 'headers': {'content-type': 'secret/type'}}}], ('rules[1].fulfill', 'contentType', 'Content-Type'), ('secret/type',)),
+            ('abort false', [valid, {'match': m, 'abort': False}], ('rules[1].abort', 'True'), ()),
+            ('abort int 1', [valid, {'match': m, 'abort': 1}], ('rules[1].abort', 'True'), ()),
+            ('abort string', [valid, {'match': m, 'abort': 'secret-reason'}], ('rules[1].abort', 'True'), ('secret-reason',)),
+            ('abort unknown key', [valid, {'match': m, 'abort': {'bogus': 1}}], ('rules[1].abort', 'bogus'), ()),
+            ('abort unknown errorReason', [valid, {'match': m, 'abort': {'errorReason': 'SecretCustomReason'}}], ('rules[1].abort.errorReason', 'ErrorReason'), ('SecretCustomReason',)),
+            ('abort non-str errorReason', [valid, {'match': m, 'abort': {'errorReason': 42}}], ('rules[1].abort.errorReason', 'ErrorReason'), ()),
+        ]
+        for label, config, expected_parts, forbidden_parts in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError) as ctx:
+                    validate_rules(config)
+                message = str(ctx.exception)
+                self.assertLess(len(message), 250)
+                for part in expected_parts:
+                    self.assertIn(part, message)
+                for secret in forbidden_parts:
+                    self.assertNotIn(secret, message)
+
+    def test_fulfill_apply_builds_base64_body_headers_and_redacted_record(self):
+        rules = RuleSet([{'match': {'urlPattern': 'http://localhost:1234/api/*'},
+                          'fulfill': {'status': 500, 'contentType': 'application/json', 'headers': {'X-Mock': 'secret-hdr'},
+                                      'body': '{"error":"down á"}', 'responsePhrase': 'Internal Stub Error'}}])
+        method, params, record = rules.apply(event())
+        self.assertEqual(method, 'Fetch.fulfillRequest')
+        self.assertEqual(params['requestId'], 'r1')
+        self.assertEqual(params['responseCode'], 500)
+        self.assertEqual(params['responsePhrase'], 'Internal Stub Error')
+        self.assertEqual(params['responseHeaders'], [
+            {'name': 'X-Mock', 'value': 'secret-hdr'},
+            {'name': 'Content-Type', 'value': 'application/json'},
+        ])
+        self.assertEqual(base64.b64decode(params['body']).decode('utf-8'), '{"error":"down á"}')
+        self.assertEqual(record['action'], 'fulfill')
+        self.assertEqual(record['status'], 500)
+        self.assertEqual(record['outcome'], 'pending')
+        self.assertEqual(record['url'], 'http://localhost:1234/api/save')
+        self.assertNotIn('secret-hdr', str(record))
+        self.assertNotIn('down', str(record))
+        self.assertNotIn('private', str(record))
+
+    def test_fulfill_minimal_and_empty_body(self):
+        rules = RuleSet([
+            {'match': {'urlPattern': 'http://localhost:1234/api/empty'}, 'fulfill': {'status': 204, 'body': ''}},
+            {'match': {'urlPattern': 'http://localhost:1234/api/plain'}, 'fulfill': {'status': 200}},
+        ])
+        m1, p1, r1 = rules.apply(event(url='http://localhost:1234/api/empty'))
+        self.assertEqual(m1, 'Fetch.fulfillRequest')
+        self.assertEqual(p1, {'requestId': 'r1', 'responseCode': 204, 'body': ''})
+        self.assertEqual(r1['status'], 204)
+
+        m2, p2, r2 = rules.apply(event(url='http://localhost:1234/api/plain'))
+        self.assertEqual(m2, 'Fetch.fulfillRequest')
+        self.assertEqual(p2, {'requestId': 'r1', 'responseCode': 200})
+        self.assertNotIn('responseHeaders', p2)
+        self.assertNotIn('body', p2)
+
+    def test_abort_apply_defaults_and_custom_reason_and_combined_rules(self):
+        rules = RuleSet([
+            {'match': {'urlPattern': 'http://localhost:1234/telemetry*'}, 'abort': True},
+            {'match': {'urlPattern': 'http://localhost:1234/offline*'}, 'abort': {'errorReason': 'InternetDisconnected'}},
+            {'match': {'urlPattern': 'http://localhost:1234/default-dict*'}, 'abort': {}},
+            {'match': {'urlPattern': 'http://localhost:1234/api/*'}, 'fulfill': {'status': 503, 'body': 'busy'}},
+        ])
+        m0, p0, r0 = rules.apply(event(url='http://localhost:1234/telemetry?secret=1'))
+        self.assertEqual((m0, p0), ('Fetch.failRequest', {'requestId': 'r1', 'errorReason': 'Failed'}))
+        self.assertEqual(r0['action'], 'abort')
+        self.assertEqual(r0['errorReason'], 'Failed')
+        self.assertNotIn('secret', str(r0))
+
+        m1, p1, r1 = rules.apply(event(url='http://localhost:1234/offline'))
+        self.assertEqual((m1, p1), ('Fetch.failRequest', {'requestId': 'r1', 'errorReason': 'InternetDisconnected'}))
+        self.assertEqual(r1['errorReason'], 'InternetDisconnected')
+
+        m2, p2, r2 = rules.apply(event(url='http://localhost:1234/default-dict'))
+        self.assertEqual((m2, p2), ('Fetch.failRequest', {'requestId': 'r1', 'errorReason': 'Failed'}))
+        self.assertEqual(r2['errorReason'], 'Failed')
+
+        m3, p3, r3 = rules.apply(event(url='http://localhost:1234/api/items'))
+        self.assertEqual(m3, 'Fetch.fulfillRequest')
+        self.assertEqual(p3['responseCode'], 503)
+        self.assertTrue(rules.exhausted())
+
 
 class Socket:
     def __init__(self, refuse_continue=False, refuse_enable=False, refuse_attach=False,
-                 error_code=None, error_data=None, drop_methods=None, close_on_methods=None):
+                 error_code=None, error_data=None, drop_methods=None, close_on_methods=None, refuse_methods=None):
         self.incoming = queue.Queue()
         self.sent = []
         self.closed = False
         self.refuse_continue = refuse_continue
         self.refuse_enable = refuse_enable
         self.refuse_attach = refuse_attach
+        self.refuse_methods = set(refuse_methods or ())
         self.error_code = error_code
         self.error_data = error_data
         self.drop_methods = set(drop_methods or ())
         self.close_on_methods = set(close_on_methods or ())
         self.continued = threading.Event()
+        self.fulfilled = threading.Event()
+        self.failed = threading.Event()
         self.disabled = threading.Event()
 
     def _error_payload(self, message):
@@ -188,9 +306,15 @@ class Socket:
             reply = {'id': msg['id'], 'error': self._error_payload('sensitive untrusted error')}
         elif method == 'Fetch.enable' and self.refuse_enable:
             reply = {'id': msg['id'], 'error': self._error_payload('cannot enable fetch')}
+        elif method in self.refuse_methods:
+            reply = {'id': msg['id'], 'error': self._error_payload('sensitive method error')}
         self.incoming.put(json.dumps(reply))
         if method == 'Fetch.continueRequest':
             self.continued.set()
+        elif method == 'Fetch.fulfillRequest':
+            self.fulfilled.set()
+        elif method == 'Fetch.failRequest':
+            self.failed.set()
         elif method == 'Fetch.disable':
             self.disabled.set()
 
@@ -378,6 +502,72 @@ class Transport(unittest.TestCase):
         self.assertIn('Fetch.continueRequest', status2['error'])
         self.assertIn('connection closed', status2['error'])
         self.assertEqual(sum(m['method'] == 'Fetch.continueRequest' for m in closed_socket.sent), 1)
+
+    def test_fulfill_and_abort_dispatch_exhaust_and_redact(self):
+        socket = Socket()
+        rules = [
+            {'match': {'urlPattern': 'http://localhost:1234/api/checkout*'},
+             'fulfill': {'status': 500, 'contentType': 'application/json', 'headers': {'X-Stub': 'secret-hdr'}, 'body': '{"error":"down á"}'}},
+            {'match': {'urlPattern': 'http://localhost:1234/api/items*'},
+             'abort': {'errorReason': 'InternetDisconnected'}},
+        ]
+        editor = self.make(socket, rules)
+        try:
+            socket.paused(ev=event(url='http://localhost:1234/api/checkout?token=secret-q'))
+            self.assertTrue(socket.fulfilled.wait(2))
+            self.assertEqual(sum(m['method'] == 'Fetch.disable' for m in socket.sent), 0)
+
+            socket.paused(ev=event(url='http://localhost:1234/api/items?token=secret-q2'))
+            self.assertTrue(socket.disabled.wait(2))
+
+            status = editor.status()
+            self.assertTrue(status['active'])
+            self.assertEqual(status['matches'], [1, 1])
+            self.assertIn('CDP Fetch dispatch', status['verification'])
+            self.assertEqual(len(status['events']), 2)
+            self.assertEqual(status['events'][0]['outcome'], 'fulfilled')
+            self.assertEqual(status['events'][0]['action'], 'fulfill')
+            self.assertEqual(status['events'][0]['status'], 500)
+            self.assertEqual(status['events'][1]['outcome'], 'aborted')
+            self.assertEqual(status['events'][1]['action'], 'abort')
+            self.assertEqual(status['events'][1]['errorReason'], 'InternetDisconnected')
+            for secret in ('secret-hdr', 'secret-q', 'down'):
+                self.assertNotIn(secret, str(status))
+        finally:
+            editor.close()
+
+        methods = [m['method'] for m in socket.sent]
+        self.assertEqual(methods, ['Target.attachToTarget', 'Fetch.enable', 'Fetch.fulfillRequest', 'Fetch.failRequest', 'Fetch.disable'])
+        fulfill_msg = socket.sent[2]
+        self.assertEqual(fulfill_msg['params']['responseCode'], 500)
+        self.assertEqual(base64.b64decode(fulfill_msg['params']['body']).decode('utf-8'), '{"error":"down á"}')
+        self.assertEqual(fulfill_msg['params']['responseHeaders'], [
+            {'name': 'X-Stub', 'value': 'secret-hdr'},
+            {'name': 'Content-Type', 'value': 'application/json'},
+        ])
+        fail_msg = socket.sent[3]
+        self.assertEqual(fail_msg['params'], {'requestId': 'r1', 'errorReason': 'InternetDisconnected'})
+
+    def test_failed_fulfill_and_abort_disconnect_uncertain_without_retry_or_disable(self):
+        for method, rule in (
+            ('Fetch.fulfillRequest', {'match': {'urlPattern': 'http://localhost:1234/*'}, 'fulfill': {'status': 500, 'body': 'secret-body'}}),
+            ('Fetch.failRequest', {'match': {'urlPattern': 'http://localhost:1234/*'}, 'abort': {'errorReason': 'TimedOut'}}),
+        ):
+            with self.subTest(method=method):
+                socket = Socket(refuse_methods={method}, error_code=-32000, error_data='secret error data')
+                editor = self.make(socket, [rule])
+                socket.paused()
+                editor.thread.join(2)
+                self.assertFalse(editor.thread.is_alive())
+                self.assertTrue(socket.closed)
+                status = editor.status()
+                self.assertEqual(status['events'][0]['outcome'], 'uncertain')
+                self.assertIn(method, status['error'])
+                self.assertIn('-32000', status['error'])
+                self.assertNotIn('sensitive', str(status))
+                self.assertNotIn('secret', str(status))
+                self.assertEqual(sum(m['method'] == method for m in socket.sent), 1)
+                self.assertEqual(sum(m['method'] == 'Fetch.disable' for m in socket.sent), 0)
 
 
 if __name__ == '__main__':
