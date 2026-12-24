@@ -28,6 +28,12 @@ import ax  # noqa: E402  vendored from browser-use 1.0.0, never edited
 OUTPUT_LIMIT = 1_000_000
 PAGE_TIMEOUT = 40.0
 NETWORK_LIMIT = 256
+NETWORK_HEADER_LIMIT = 64
+NETWORK_HEADER_NAME_LIMIT = 256
+NETWORK_HEADER_VALUE_LIMIT = 4096
+NETWORK_BODY_DEFAULT_LIMIT = 65536
+SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key"})
+NETWORK_DETAIL_ONLY_KEYS = frozenset({"requestHeaders", "responseHeaders"})
 CAPTURE_TIMEOUT = 4.0
 CAPTURE_RETRY_TIMEOUT = 60.0
 SETTLE_MS, ACTION_SETTLE_MS = 3000, 800
@@ -131,6 +137,45 @@ def is_effect(method):
     return READ_METHOD.match(method) is None
 
 
+def _merge_headers(existing, incoming):
+    if not isinstance(incoming, dict):
+        return existing
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    by_lower = {k.lower(): k for k in merged}
+    for raw_name, raw_value in incoming.items():
+        if not isinstance(raw_name, str) or not raw_name:
+            continue
+        name = raw_name[:NETWORK_HEADER_NAME_LIMIT]
+        lower = name.lower()
+        if lower not in by_lower and len(merged) >= NETWORK_HEADER_LIMIT:
+            continue
+        if lower in by_lower and by_lower[lower] != name:
+            del merged[by_lower[lower]]
+        merged[name] = "" if raw_value is None else str(raw_value)[:NETWORK_HEADER_VALUE_LIMIT]
+        by_lower[lower] = name
+    return merged
+
+
+def _format_headers(headers, redact_sensitive=True):
+    if not isinstance(headers, dict):
+        return {}
+    if not redact_sensitive:
+        return dict(headers)
+    return {name: "[redacted]" if name.lower() in SENSITIVE_HEADERS else value for name, value in headers.items()}
+
+
+def _validate_request_id(request_id, helper_name):
+    if not isinstance(request_id, str) or not 0 < len(request_id) <= 512:
+        raise ValueError(f"{helper_name}(request_id, ...) requires a string of 1-512 characters")
+    return request_id
+
+
+def _validate_body_limit(limit, param_name, helper_name):
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= OUTPUT_LIMIT:
+        raise ValueError(f"{helper_name}({param_name}=...) must be an integer between 1 and {OUTPUT_LIMIT}")
+    return limit
+
+
 def apply_network_event(entries, event):
     method, params = event.get("method", ""), event.get("params") or {}
     rid = str(params.get("requestId", ""))
@@ -144,9 +189,19 @@ def apply_network_event(entries, event):
         entry.update(method=req.get("method", entry["method"]), url=req.get("url", entry["url"]))
         if isinstance(req.get("postData"), str):
             entry["postData"] = req["postData"][:4096]
+        if isinstance(req.get("headers"), dict):
+            entry["requestHeaders"] = _merge_headers(entry.get("requestHeaders"), req["headers"])
+    elif method == "Network.requestWillBeSentExtraInfo":
+        if isinstance(params.get("headers"), dict):
+            entry["requestHeaders"] = _merge_headers(entry.get("requestHeaders"), params["headers"])
     elif method == "Network.responseReceived":
         resp = params.get("response") or {}
         entry.update(url=entry["url"] or resp.get("url", ""), status=resp.get("status"), mimeType=resp.get("mimeType", ""))
+        if isinstance(resp.get("headers"), dict):
+            entry["responseHeaders"] = _merge_headers(entry.get("responseHeaders"), resp["headers"])
+    elif method == "Network.responseReceivedExtraInfo":
+        if isinstance(params.get("headers"), dict):
+            entry["responseHeaders"] = _merge_headers(entry.get("responseHeaders"), params["headers"])
     elif method == "Network.loadingFailed":
         entry["errorText"] = params.get("errorText", "loadingFailed")
     while len(entries) > NETWORK_LIMIT:
@@ -732,11 +787,50 @@ class Tab:
             tab.router.pump()
             with tab.lock:
                 entries = list(tab.network_entries.values())
-            return [item for item in entries
+            return [{k: v for k, v in item.items() if k not in NETWORK_DETAIL_ONLY_KEYS}
+                    for item in entries
                     if (not criteria.get("method") or item.get("method", "").upper() == criteria["method"].upper())
                     and (not criteria.get("urlContains") or criteria["urlContains"] in item.get("url", ""))
                     and (not criteria.get("resourceType") or item.get("resourceType") == criteria["resourceType"])
                     and (criteria.get("status") is None or item.get("status") == criteria["status"])]
+
+        def network_body(request_id, max_chars=NETWORK_BODY_DEFAULT_LIMIT):
+            _validate_request_id(request_id, "network_body")
+            _validate_body_limit(max_chars, "max_chars", "network_body")
+            try:
+                result = tab._read("Network.getResponseBody", requestId=request_id)
+            except Exception as error:
+                raise RuntimeError(f"network_body failed for {request_id!r}: {error}") from None
+            raw_body = result.get("body") if isinstance(result, dict) else ""
+            body = raw_body if isinstance(raw_body, str) else ""
+            base64_encoded = bool(result.get("base64Encoded", False)) if isinstance(result, dict) else False
+            total_length = len(body)
+            return {
+                "requestId": request_id,
+                "body": body[:max_chars],
+                "base64Encoded": base64_encoded,
+                "truncated": total_length > max_chars,
+                "totalLength": total_length,
+            }
+
+        def network_detail(request_id, include_body=False, redact_sensitive=True, max_body=NETWORK_BODY_DEFAULT_LIMIT):
+            _validate_request_id(request_id, "network_detail")
+            _validate_body_limit(max_body, "max_body", "network_detail")
+            tab.router.pump()
+            with tab.lock:
+                entry = tab.network_entries.get(request_id)
+                if entry is None:
+                    raise ValueError(f"Unknown network requestId: {request_id!r}")
+                snapshot = dict(entry)
+                req_headers = dict(entry.get("requestHeaders") or {})
+                resp_headers = dict(entry.get("responseHeaders") or {})
+            detail = {k: v for k, v in snapshot.items() if k not in NETWORK_DETAIL_ONLY_KEYS}
+            redact = bool(redact_sensitive)
+            detail["requestHeaders"] = _format_headers(req_headers, redact_sensitive=redact)
+            detail["responseHeaders"] = _format_headers(resp_headers, redact_sensitive=redact)
+            if include_body:
+                detail["responseBody"] = network_body(request_id, max_chars=max_body)
+            return detail
 
         def dialog(accept=True):
             tab.dialog_accept = bool(accept)
@@ -777,7 +871,8 @@ class Tab:
         return {"__name__": "__cell__", "__builtins__": __builtins__, "__bu_echo": echo, "json": json, "re": re, "time": time,
                 "math": math, "cdp": cdp, "goto": goto, "state": state, "click": click, "type": type_, "press": press,
                 "scroll": scroll, "upload": upload, "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
-                "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network, "dialog": dialog,
+                "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
+                "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
                 "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop, "screenshot": screenshot}
 
     def _read(self, method, **params):

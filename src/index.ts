@@ -68,7 +68,7 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
   });
   pi.registerTool({
     name: 'browser_harness', label: 'Browser Harness',
-    description: 'Browser control. open: owned tab (default browser.json). exec: Python cell (vars persist/tab). Helpers: goto(url) state() click(id) type(id,text) press(key) scroll(dy) upload(id,path) js(expr) webmcp_tools() webmcp_call(name, args) wait_for(x) wait_for_network_idle() network(**criteria) intercept(rules) intercept_status() intercept_stop() dialog(accept) screenshot() cdp(m,**p). Actions wait (no time.sleep) & print [id] role "name" state. read pages output. Owned tabs only. See pi-browser-harness skill.',
+    description: 'Browser control. open: owned tab (default browser.json). exec: Python cell (vars persist/tab). Helpers: goto(url) state() click(id) type(id,text) press(key) scroll(dy) upload(id,path) js(expr) webmcp_tools() webmcp_call(name, args) wait_for(x) wait_for_network_idle() network(**criteria) network_detail(id) network_body(id) intercept(rules) intercept_status() intercept_stop() dialog(accept) screenshot() cdp(m,**p). Actions wait (no time.sleep) & print [id] role "name" state. read pages output. Owned tabs only. See pi-browser-harness skill.',
     parameters: Type.Object({
       action: Type.Optional(Type.Unsafe<string>({ type: 'string', enum: ['status', 'open', 'exec', 'state', 'screenshot', 'close', 'read'], default: 'status', description: 'action' })),
       endpoint: Type.Optional(Type.String({ description: 'open: loopback CDP, default browser.json' })),
