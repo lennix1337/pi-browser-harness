@@ -119,7 +119,7 @@ describe('WebMCP helpers and state output', () => {
 
   before(async () => {
     home = mkdtempSync(join(tmpdir(), 'pi-browser-webmcp-'));
-    env = { ...process.env, PI_BROWSER_HARNESS_HOME: home };
+    env = { ...process.env, PI_BROWSER_HARNESS_HOME: home, PI_BROWSER_HARNESS_PROFILE: undefined, PI_BROWSER_HARNESS_PROXY: undefined };
     server = createServer((req, res) => {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       if (req.url === '/register') { res.end(REGISTER_HTML); return; }

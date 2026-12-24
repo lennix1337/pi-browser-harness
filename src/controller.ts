@@ -6,6 +6,7 @@ export type Args = { action?: string; endpoint?: string; tab?: string; url?: str
 export type Progress = (text: string) => void;
 export type Transport = (request: Request, signal?: AbortSignal, progress?: Progress) => Promise<any>;
 export type Probe = (origin: string) => Promise<boolean>;
+export type Start = () => Promise<{ endpoint: string }>;
 export type Outcome = { value: Record<string, any>; image?: string; mimeType?: string; isError: boolean };
 
 const fields: Record<string, string[]> = {
@@ -52,6 +53,7 @@ export function render(value: Record<string, any>): string {
 
 // external: CDP reports a missing target when a tab has already closed.
 const TAB_GONE = /No target with given id/i;
+const BROWSER_GONE = /Connection refused|WinError 10061/i;
 // external: A lost worker destroys its tab cell namespaces.
 const WORKER_LOST = /Deadline exceeded|Aborted|worker|Bridge|exited/i;
 export class Controller {
@@ -60,7 +62,8 @@ export class Controller {
   /** When each running tab last had an action. A resting tab has no entry. */
   private awake = new Map<string, number>();
   private tail: Promise<void> = Promise.resolve();
-  constructor(private send: Transport, private alive: Probe = cdpAlive) {}
+  /** `start` launches the isolated browser when an `open` without endpoint finds none; without it, that open fails. */
+  constructor(private send: Transport, private alive: Probe = cdpAlive, private start?: Start) {}
 
 
   private async browsers() {
@@ -169,9 +172,11 @@ export class Controller {
     } catch (error) {
       // external: A tab already closed in Chromium must be released locally to avoid a stale ownership slot.
 
-      if (action === 'close' && dispatched && error instanceof Error && TAB_GONE.test(error.message)) {
+      const refused = error instanceof Error && BROWSER_GONE.test(error.message);
+      if (action === 'close' && dispatched && error instanceof Error && (refused || TAB_GONE.test(error.message))) {
         this.tabs.delete(args.tab!);
-        return { value: { status: 'ok', tab: args.tab, note: 'The browser no longer had this tab; ownership released.' }, isError: false };
+        return { value: { status: 'ok', tab: args.tab, note: refused ? 'Nothing answers at the endpoint; ownership released. Behind a dropped tunnel the tab may still be open.'
+          : 'The browser no longer had this tab; ownership released.' }, isError: false };
       }
       // external: An unreachable browser invalidates its tabs.
       const origin = dispatched ? this.tabs.get(args.tab ?? '')?.endpoint ?? (action === 'open' ? endpoint(args.endpoint) : undefined) : undefined;
@@ -183,8 +188,8 @@ export class Controller {
         ...(partial ? this.view(partial) : {}),
         ...(dead ? { browser: 'unreachable' } : {}),
         tabs: [...this.tabs.keys()], next: { tool: 'browser_harness', arguments: { action: 'status' } },
-        recovery: dead ? `The browser at ${origin} does not answer: it closed or crashed, and its tabs went with it. Start the isolated browser again (${installation().start}), open a new tab on the endpoint it prints, and read the page state there; do not replay effects.`
-          : dispatched ? 'Do not replay an effect. Read the owned tab state first; closed/stale sessions never retarget.' : 'Correct input before executing.' }, isError: true };
+        recovery: dead ? `The browser at ${origin} does not answer: it closed or crashed, and its tabs went with it. ${this.start ? 'Open a new tab without endpoint: that starts the isolated browser again' : `Start the isolated browser again (${installation().start}), open a new tab on the endpoint it prints`}, and read the page state there; do not replay effects.`
+          : dispatched ? 'Do not replay an effect. Read the owned tab state first; closed/stale sessions never retarget.' : 'Nothing reached a page. Correct the input, or the cause the message names, before executing.' }, isError: true };
     } finally {
       if (dispatched && this.tabs.has(args.tab ?? '')) this.awake.set(args.tab!, Date.now());
       release?.();
@@ -204,7 +209,12 @@ export class Controller {
   private async open(args: Args, signal: AbortSignal | undefined, dispatch: () => void): Promise<Outcome> {
     if (this.tabs.size >= 16) throw new Error('16 owned tabs already open; close an unneeded owned tab first.');
     const url = pageUrl(args.url ?? 'about:blank');
-    const origin = endpoint(args.endpoint);
+    let origin = endpoint(args.endpoint);
+    if (this.start && args.endpoint === undefined && !await this.alive(origin)) {
+      const started = await this.start().catch(error => { throw new Error(`The isolated browser did not start or answer: ${error.message}`, { cause: error }); });
+      origin = endpoint(started.endpoint);
+      if (signal?.aborted) throw new Error('Aborted before dispatch');
+    }
     dispatch();
     const result = await this.send({ action: 'open', endpoint: origin }, signal);
     if (typeof result?.target !== 'string' || typeof result?.session !== 'string') throw new Error('Bridge did not return tab identity; outcome uncertain.');

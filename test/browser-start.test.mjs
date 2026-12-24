@@ -8,6 +8,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { browserArgs, majorVersion, noDisplay, normalUserAgent, start } from '../scripts/browser.mjs';
 
+// external: A host may export its logged-in profile and proxy to every shell; start() would use them here.
+delete process.env.PI_BROWSER_HARNESS_PROFILE;
+delete process.env.PI_BROWSER_HARNESS_PROXY;
+
 
 
 const tree = fileURLToPath(new URL('./fixtures/process-tree.mjs', import.meta.url));
@@ -152,7 +156,7 @@ test('a version probe that ignores SIGTERM does not block the launch', { skip: p
   }
 });
 
-test('a fixed profile keeps its logins across starts and a stale debugging port file is never read', async () => {
+test('a fixed profile keeps its logins across starts, a stale debugging port file is never read, and a live browser without a record is reused', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'browser-start-'));
   const profile = join(dir, 'kept');
   const ready = fileURLToPath(new URL('./fixtures/ready-browser.mjs', import.meta.url));
@@ -166,5 +170,9 @@ test('a fixed profile keeps its logins across starts and a stale debugging port 
     assert.equal(result.profile, profile);
     assert.equal(readFileSync(join(profile, 'Cookies'), 'utf8'), 'login');
     assert.notEqual(result.endpoint, 'http://127.0.0.1:1');
+    rmSync(join(dir, 'browser.json'));
+    const again = await start(true, { dir, launch: () => assert.fail('the profile already has a browser'), env: { PI_BROWSER_HARNESS_PROFILE: profile } });
+    assert.deepEqual(again, { status: 'running', endpoint: result.endpoint, profile });
+    assert.equal(JSON.parse(readFileSync(join(dir, 'browser.json'), 'utf8')).endpoint, result.endpoint, 'the browser is recorded again');
   } finally { reap(dir, browser?.pid); }
 });
