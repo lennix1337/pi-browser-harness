@@ -264,13 +264,22 @@ def _positive_int(value, limit=VIEWPORT_MAX):
     return not isinstance(value, bool) and isinstance(value, int) and 1 <= value <= limit
 
 
-def validate_viewport(width=None, height=None, device_scale_factor=1, mobile=False, reset=False):
+_UNSET = object()
+
+
+def validate_viewport(width=None, height=None, device_scale_factor=_UNSET, mobile=_UNSET, reset=False):
     if not isinstance(reset, bool):
         raise ValueError("resize(reset=...) must be a boolean")
     if reset:
-        if width is not None or height is not None:
+        if width is not None or height is not None or device_scale_factor is not _UNSET or mobile is not _UNSET:
             raise ValueError("resize(reset=True) cannot be combined with width or height")
-        return None
+        return {"reset": True}
+    if width is None and height is None and device_scale_factor is _UNSET and mobile is _UNSET:
+        return {}
+    if device_scale_factor is _UNSET:
+        device_scale_factor = 1
+    if mobile is _UNSET:
+        mobile = False
     if not _positive_int(width) or not _positive_int(height):
         raise ValueError(f"resize(width, height, ...) requires positive integer width and height (1..{VIEWPORT_MAX}), or reset=True")
     if not _finite_number(device_scale_factor) or not 0 < device_scale_factor <= SCALE_FACTOR_MAX:
@@ -794,6 +803,7 @@ class Tab:
         self.interceptor = None
         self._viewport = None
         self._emulation = {}
+        self._cleared = []
         self.url = None
         self.effect = False
         self.buffer = []
@@ -808,12 +818,25 @@ class Tab:
 
     def join(self, session):
         """The same tab on a new session, with the cells' variables."""
+        cleared = []
+        if self._viewport is not None:
+            cleared.append("viewport")
+        if self._emulation:
+            cleared.append("emulation")
+        if self.interceptor is not None:
+            cleared.append("interception")
+        self._cleared = list(dict.fromkeys([*self._cleared, *cleared]))
         self.stop_interceptor()
         self._viewport = None
         self._emulation.clear()
         self.router.unregister(self.session)
         self.session, self.ended, self.inflight = session, False, {}
         self.router.register(self)
+        return cleared
+
+    def take_cleared(self):
+        cleared, self._cleared = self._cleared, []
+        return cleared
 
     # --- events ---
 
@@ -1164,7 +1187,7 @@ class Tab:
             snapshot["active"] = False
             return snapshot
 
-        def resize(width=None, height=None, device_scale_factor=1, mobile=False, reset=False):
+        def resize(width=None, height=None, device_scale_factor=_UNSET, mobile=_UNSET, reset=False):
             return tab.apply_viewport(width=width, height=height, device_scale_factor=device_scale_factor, mobile=mobile, reset=reset)
 
         def emulate(
@@ -1400,9 +1423,11 @@ class Tab:
             with contextlib.suppress(Exception):
                 self._read("Page.stopScreencast", _response_timeout=2)
 
-    def apply_viewport(self, width=None, height=None, device_scale_factor=1, mobile=False, reset=False):
+    def apply_viewport(self, width=None, height=None, device_scale_factor=_UNSET, mobile=_UNSET, reset=False):
         spec = validate_viewport(width=width, height=height, device_scale_factor=device_scale_factor, mobile=mobile, reset=reset)
-        if spec is None:
+        if not spec:
+            return dict(self._viewport) if self._viewport is not None else None
+        if spec.get("reset"):
             self.cdp("Emulation.clearDeviceMetricsOverride")
             self._viewport = None
             return {"viewport": None}

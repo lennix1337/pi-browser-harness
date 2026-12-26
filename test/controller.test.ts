@@ -392,10 +392,69 @@ test('open validates viewport and colorScheme before dispatch and forwards them 
     colorScheme: 'dark',
   });
   assert.equal(opened.isError, false);
+  assert.deepEqual(opened.value.viewport, { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  assert.equal(opened.value.colorScheme, 'dark');
   assert.equal(valid.calls.length, 2);
   assert.equal(valid.calls[0].action, 'open');
   assert.deepEqual(valid.calls[0].viewport, { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
   assert.equal(valid.calls[0].colorScheme, 'dark');
   assert.equal(valid.calls[1].action, 'exec');
   assert.equal(valid.calls[1].code, 'goto("https://example.com")');
+});
+
+test('reconnect attaches a note naming cleared overrides on screenshot, exec, and state, and notes lost prior overrides on worker restart', async () => {
+  let step = 0;
+  const controller = new Controller(async request => {
+    if (request.action === 'open') {
+      return {
+        target: 'owned',
+        session: 's0',
+        viewport: { width: 390, height: 844, deviceScaleFactor: 1, mobile: false },
+        colorScheme: 'dark',
+      };
+    }
+    step++;
+    if (request.action === 'screenshot') {
+      return {
+        data: Buffer.from('JPG').toString('base64'),
+        format: 'jpeg',
+        width: 390,
+        height: 844,
+        url: 'https://example.com/',
+        session: `s${step}`,
+        kept: true,
+        cleared: ['viewport', 'emulation'],
+      };
+    }
+    if (request.action === 'exec') {
+      return {
+        ...ok('ok'),
+        session: `s${step}`,
+        kept: true,
+        cleared: ['viewport', 'emulation', 'interception'],
+      };
+    }
+    return {
+      ...ok('state'),
+      session: `s${step}`,
+      kept: false,
+      cleared: [],
+    };
+  });
+
+  const opened = await controller.execute({ action: 'open', viewport: { width: 390, height: 844 }, colorScheme: 'dark' });
+  assert.deepEqual(opened.value.viewport, { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+  assert.equal(opened.value.colorScheme, 'dark');
+
+  const shot = await controller.execute({ action: 'screenshot', tab: 'owned' });
+  assert.equal(shot.isError, false);
+  assert.match(shot.value.note, /made again.*variables kept; cleared overrides: viewport, emulation\./);
+
+  const cell = await controller.execute({ action: 'exec', tab: 'owned', code: '1' });
+  assert.equal(cell.isError, false);
+  assert.match(cell.value.note, /made again.*variables kept; cleared overrides: viewport, emulation, interception\./);
+
+  const st = await controller.execute({ action: 'state', tab: 'owned' });
+  assert.equal(st.isError, false);
+  assert.match(st.value.note, /made again.*variables lost; prior overrides were lost\./);
 });

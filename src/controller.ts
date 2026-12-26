@@ -198,13 +198,14 @@ export class Controller {
         return { value: { status: 'ok', tab: args.tab }, isError: false };
       }
       if (action === 'screenshot') {
-        this.joined(args.tab!, result);
+        const reconnected = this.joined(args.tab!, result);
         if (typeof result?.data !== 'string' || result.data.length > 6 * 1024 * 1024) throw new Error('Screenshot missing or exceeds 6 MiB.');
-        return { value: { status: 'ok', tab: args.tab, ...(result.url ? { url: result.url } : {}), format: 'jpeg', width: result.width, height: result.height },
+        return { value: { status: 'ok', tab: args.tab, ...(result.url ? { url: result.url } : {}), format: 'jpeg', width: result.width, height: result.height,
+          ...(reconnected ? { note: this.reconnectNote(result) } : {}) },
           image: result.data, mimeType: 'image/jpeg', isError: false };
       }
       const outcome = this.cell(args.tab!, result);
-      if (this.joined(args.tab!, result)) outcome.value.note = `The connection to this tab had ended and was made again: same tab and page, variables ${result.kept ? 'kept' : 'lost'}.`;
+      if (this.joined(args.tab!, result)) outcome.value.note = this.reconnectNote(result);
       return outcome;
     } catch (error) {
       // external: A tab already closed in Chromium must be released locally to avoid a stale ownership slot.
@@ -252,6 +253,14 @@ export class Controller {
     return true;
   }
 
+  private reconnectNote(result: any): string {
+    const cleared = Array.isArray(result?.cleared) ? result.cleared.filter((item: unknown): item is string => typeof item === 'string' && item.length > 0) : [];
+    const base = `The connection to this tab had ended and was made again: same tab and page, variables ${result?.kept ? 'kept' : 'lost'}`;
+    if (cleared.length) return `${base}; cleared overrides: ${cleared.join(', ')}.`;
+    if (!result?.kept) return `${base}; prior overrides were lost.`;
+    return `${base}.`;
+  }
+
   private cell(tab: string, result: any): Outcome {
     if (typeof result?.status !== 'string' || typeof result?.output !== 'string') throw new Error('Bridge returned a malformed cell result; outcome uncertain.');
     const status = result.status;
@@ -281,7 +290,12 @@ export class Controller {
     this.tabs.set(result.target, { endpoint: origin, target: result.target, session: result.session, ...away });
     const tab = result.target;
     this.awake.set(tab, Date.now());
-    const opened = { endpoint: origin, ...away, ...(host !== undefined ? { profile: result.profile ?? 'unknown' } : {}), exec: 'allowed',
+    const appliedViewport = result.viewport ?? viewport;
+    const appliedColorScheme = result.colorScheme ?? colorScheme;
+    const opened = { endpoint: origin, ...away, ...(host !== undefined ? { profile: result.profile ?? 'unknown' } : {}),
+      ...(appliedViewport !== undefined ? { viewport: appliedViewport } : {}),
+      ...(appliedColorScheme !== undefined ? { colorScheme: appliedColorScheme } : {}),
+      exec: 'allowed',
       ...(outdated ? { outdated } : {}), note: 'exec runs Python cells on this owned tab only (goto, state, click, type, js, network, ...); it never reaches other tabs.'
         + (host === undefined ? '' : ` It is the everyday browser of ${host}, with the logins of that profile: check the account before acting.`),
       next: { tool: 'browser_harness', arguments: { action: 'state', tab } } };

@@ -249,12 +249,14 @@ class Worker:
             validate_emulate_args(color_scheme=color_scheme)
         target = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]
         tab = None
+        applied_viewport = None
+        applied_color_scheme = None
         try:
             session = self.attach(target)
             profile = profile_of(target, session) if host else None
             tab = self.tab({"target": target, "session": session, "host": host}, fresh=True)
             if validated_viewport is not None:
-                tab.apply_viewport(
+                applied_viewport = tab.apply_viewport(
                     width=validated_viewport["width"],
                     height=validated_viewport["height"],
                     device_scale_factor=validated_viewport["deviceScaleFactor"],
@@ -262,6 +264,7 @@ class Worker:
                 )
             if color_scheme is not None:
                 tab.apply_emulation(color_scheme=color_scheme)
+                applied_color_scheme = color_scheme
         except Exception:
             if tab is not None:
                 with contextlib.suppress(Exception):
@@ -270,7 +273,13 @@ class Worker:
                 cdp("Target.closeTarget", targetId=target)
             finally:
                 raise
-        return {"target": target, "session": session, **({"profile": profile} if profile else {})}
+        return {
+            "target": target,
+            "session": session,
+            **({"profile": profile} if profile else {}),
+            **({"viewport": applied_viewport} if applied_viewport is not None else {}),
+            **({"colorScheme": applied_color_scheme} if applied_color_scheme is not None else {}),
+        }
 
     def dispatch(self, request, on_output=None):
         action = request.get("action")
@@ -287,6 +296,7 @@ class Worker:
             if frozen:
                 tab.router.set_resting(tab.session, True)
             return frozen
+        cleared = tab.take_cleared()
         tab.deadline = time.monotonic() + request.get("timeout", {"state": 30, "screenshot": 80}.get(action, 30))
         if request.get("wake"):
             wake(tab)
@@ -299,7 +309,7 @@ class Worker:
                 result = tab.state(max=request.get("max", 3000))
             else:
                 result = tab.screenshot(full=bool(request.get("full")), max_width=request.get("maxWidth", 1280))
-        return {**result, "session": tab.session, "kept": kept}  # another session than asked: the tab was attached again
+        return {**result, "session": tab.session, "kept": kept, "cleared": cleared}  # another session than asked: the tab was attached again
 
     def close_tab(self, request):
         """Closing needs the target, not a live session, so a tab whose session ended can still be closed."""
