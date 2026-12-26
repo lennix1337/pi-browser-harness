@@ -522,6 +522,8 @@ class CloseAllTeardown(unittest.TestCase):
 
         def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
             events.append((session_id, method))
+            if method == "Runtime.evaluate":
+                return {"result": {"value": "hidden"}}
             return {}
 
         def fake_send(request, response_timeout=5.0):
@@ -595,7 +597,9 @@ class CloseAllTeardown(unittest.TestCase):
 
         def cleanup():
             unblock_hung.set()
-            for t in hung_threads:
+            for t in list(hung_threads) + [
+                t for t in threading.enumerate() if t.name.startswith("pi-tab-close")
+            ]:
                 t.join(timeout=2.0)
 
         self.addCleanup(cleanup)
@@ -611,6 +615,8 @@ class CloseAllTeardown(unittest.TestCase):
                 unblock_hung.wait(timeout=5.0)
                 return {}
             time.sleep(0.02)
+            if method == "Runtime.evaluate":
+                return {"result": {"value": "hidden"}}
             if method == "Page.setWebLifecycleState":
                 with lock:
                     frozen_sessions.add(session_id)
