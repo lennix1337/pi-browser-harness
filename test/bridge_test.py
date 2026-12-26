@@ -408,6 +408,7 @@ class IsolatedContext(Serve):
         answers = {
             **self.page,
             "Target.createBrowserContext": {"browserContextId": "ctx-1"},
+            "Target.getBrowserContexts": {"browserContextIds": ["ctx-1"]},
             "Target.createTarget": lambda params: {"targetId": next(created_targets)},
             "Target.attachToTarget": lambda params: {"sessionId": next(attached_sessions)},
             "Target.closeTarget": {"success": True},
@@ -437,6 +438,7 @@ class IsolatedContext(Serve):
     def test_open_reuses_controller_supplied_browser_context_id_after_worker_restart(self):
         answers = {
             **self.page,
+            "Target.getBrowserContexts": {"browserContextIds": ["ctx-from-controller"]},
             "Target.createTarget": {"targetId": "t2"},
             "Target.attachToTarget": {"sessionId": "s2"},
         }
@@ -447,6 +449,19 @@ class IsolatedContext(Serve):
             self.assertEqual(outbox[1]["result"]["browserContextId"], "ctx-from-controller")
             self.assertEqual([c for c in calls if c[0] == "Target.createBrowserContext"], [])
             self.assertIn(("Target.createTarget", None, {"url": "about:blank", "background": True, "browserContextId": "ctx-from-controller"}), calls)
+
+    def test_open_replaces_a_remembered_context_that_the_browser_no_longer_has(self):
+        answers = {
+            **self.page,
+            "Target.getBrowserContexts": {"browserContextIds": []},
+            "Target.createBrowserContext": {"browserContextId": "ctx-new"},
+            "Target.createTarget": {"targetId": "t1"},
+            "Target.attachToTarget": {"sessionId": "s1"},
+        }
+        req = {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a", "browserContextId": "ctx-gone"}
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, _, _ = self.run_worker([self.hello, req], root, answers)
+            self.assertEqual(outbox[1]["result"]["browserContextId"], "ctx-new")
 
     def test_open_disposes_new_context_on_create_target_or_attach_failure(self):
         for fail_method in ("Target.createTarget", "Target.attachToTarget"):
@@ -472,6 +487,7 @@ class IsolatedContext(Serve):
             **self.page,
             "Target.createTarget": {"targetId": "t2"},
             "Target.attachToTarget": RuntimeError("attach failed"),
+            "Target.getBrowserContexts": {"browserContextIds": ["ctx-shared"]},
             "Target.closeTarget": {"success": True},
             "Target.disposeBrowserContext": {},
         }

@@ -265,6 +265,9 @@ class Worker:
         created_ctx = False
         if validated_context is not None:
             ctx_id = browser_context_id or self.contexts.get(validated_context)
+            # A remembered context ends with its browser, which can come back on the same endpoint.
+            if ctx_id and ctx_id not in cdp("Target.getBrowserContexts")["browserContextIds"]:
+                ctx_id = None
             if not ctx_id:
                 ctx_id = cdp("Target.createBrowserContext")["browserContextId"]
                 created_ctx = True
