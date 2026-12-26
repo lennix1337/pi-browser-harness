@@ -1278,10 +1278,13 @@ class Tab:
             self._emit(line)
         return ax.Printed(updated)
 
-    def stop_interceptor(self):
+    def stop_interceptor(self, deadline=None):
         editor, self.interceptor = self.interceptor, None
         if editor is not None:
-            editor.close()
+            if deadline is None:
+                editor.close()
+            else:
+                editor.close(deadline=deadline)
 
     # --- running cells ---
 
@@ -1514,13 +1517,34 @@ class Tab:
                 self._emulation.pop("has_touch", None)
         return self._emulation_summary()
 
-    def _reset_emulation(self, via_cdp, suppress_errors=True, include_viewport=False):
+    def _reset_emulation(self, via_cdp, suppress_errors=True, include_viewport=False, deadline=None):
+        timed_out = False
+
         def call(method, **params):
+            nonlocal timed_out
+            if timed_out:
+                return
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    if not suppress_errors:
+                        raise TimeoutError(f"{method} timed out")
+                    return
+                params["_response_timeout"] = min(2.0, remaining)
             if suppress_errors:
-                with contextlib.suppress(Exception):
+                try:
                     via_cdp(method, **params)
+                except TimeoutError:
+                    timed_out = True
+                except Exception:
+                    pass
             else:
-                via_cdp(method, **params)
+                try:
+                    via_cdp(method, **params)
+                except TimeoutError:
+                    timed_out = True
+                    raise
         if include_viewport and self._viewport is not None:
             call("Emulation.clearDeviceMetricsOverride")
             self._viewport = None
@@ -1538,19 +1562,22 @@ class Tab:
             call("Emulation.setTouchEmulationEnabled", enabled=False)
         self._emulation.clear()
 
-    def clear_emulation(self):
+    def clear_emulation(self, deadline=None):
         self._reset_emulation(
-            via_cdp=lambda method, **params: self.helpers.cdp(method, session_id=self.session, _response_timeout=2, **params),
+            via_cdp=lambda method, _response_timeout=2, **params: self.helpers.cdp(
+                method, session_id=self.session, _response_timeout=_response_timeout, **params
+            ),
             suppress_errors=True,
             include_viewport=True,
+            deadline=deadline,
         )
 
-    def close(self):
+    def close(self, deadline=None):
         try:
-            self.stop_interceptor()
+            self.stop_interceptor(deadline=deadline)
         finally:
             try:
-                self.clear_emulation()
+                self.clear_emulation(deadline=deadline)
             finally:
                 self.router.unregister(self.session)
                 with self.lock:

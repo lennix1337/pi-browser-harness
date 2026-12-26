@@ -4,6 +4,7 @@ Every request runs the same checks first: loopback endpoint, no redirects, adver
 self-healing of the upstream daemon under the startup lock. The cell runtime itself is in repl.py. No CLI exec or
 active-tab helpers.
 """
+from concurrent.futures import ThreadPoolExecutor, wait
 import contextlib
 import hashlib
 import json
@@ -144,22 +145,51 @@ def profile_of(target, session):
     return re.split(r"[\\/]", path.strip())[-1] or None
 
 
-def rest(tab):
+CLOSE_ALL_BUDGET = 1.5
+CLOSE_ALL_WORKERS = 8
+
+
+def rest(tab, deadline=None):
     """Stop a tab nobody acts on. The page and its state stay; `wake` or a person selecting the tab resumes it.
 
     Focus emulation goes first: while it is on, Chromium shows the tab again and drops the freeze.
     """
     from browser_harness.helpers import cdp
-    cdp("Emulation.setFocusEmulationEnabled", session_id=tab.session, enabled=False)
+
+    def call(method, default_timeout=None, **params):
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"{method} timed out")
+            params["_response_timeout"] = min(1.0, remaining)
+        elif default_timeout is not None:
+            params["_response_timeout"] = default_timeout
+        return cdp(method, session_id=tab.session, **params)
+
+    call("Emulation.setFocusEmulationEnabled", enabled=False)
     # The front tab of a window stays visible. On a desktop a person may be reading it. A Linux host is a server: its
     # virtual display has no reader, and a front tab there draws at full rate for days.
     if sys.platform != "linux" or tab.away:
         # Below the host's 3 s shutdown grace: a hung page must not get this worker killed before it ends its daemon.
-        seen = cdp("Runtime.evaluate", session_id=tab.session, expression="document.visibilityState", _response_timeout=1)
+        seen = call("Runtime.evaluate", default_timeout=1, expression="document.visibilityState")
         if seen["result"].get("value") != "hidden":
             return False
-    cdp("Page.setWebLifecycleState", session_id=tab.session, state="frozen")
+    call("Page.setWebLifecycleState", state="frozen")
     return True
+
+
+def _close_tab(tab, deadline):
+    try:
+        with contextlib.suppress(Exception):
+            tab.stop_interceptor(deadline=deadline)
+        with contextlib.suppress(Exception):
+            tab.clear_emulation(deadline=deadline)
+        # After this session no one can act on its tabs: they stay open for a person, at rest.
+        with contextlib.suppress(Exception):
+            rest(tab, deadline=deadline)
+    finally:
+        with contextlib.suppress(Exception):
+            tab.close(deadline=deadline)
 
 
 def wake(tab):
@@ -309,17 +339,28 @@ class Worker:
             tab.close()
         return cdp("Target.closeTarget", targetId=request["target"])
 
-    def close_all(self):
+    def close_all(self, budget=CLOSE_ALL_BUDGET):
         if self.router is not None:
             try:
-                for tab in self.router.snapshot():
-                    # After this session no one can act on its tabs: they stay open for a person, at rest.
-                    with contextlib.suppress(Exception):
-                        rest(tab)
+                tabs = self.router.snapshot()
+                deadline = time.monotonic() + max(0.0, budget)
+                if len(tabs) == 1:
+                    _close_tab(tabs[0], deadline)
+                elif len(tabs) > 1:
+                    pool = ThreadPoolExecutor(
+                        max_workers=min(CLOSE_ALL_WORKERS, len(tabs)),
+                        thread_name_prefix="pi-tab-close",
+                    )
+                    done_all = False
                     try:
-                        tab.close()
-                    except Exception:
-                        pass
+                        futures = {pool.submit(_close_tab, tab, deadline): tab for tab in tabs}
+                        _, not_done = wait(futures, timeout=max(0.0, deadline - time.monotonic()))
+                        done_all = not not_done
+                        for future in not_done:
+                            future.cancel()
+                            self.router.unregister(futures[future].session)
+                    finally:
+                        pool.shutdown(wait=done_all, cancel_futures=not done_all)
             finally:
                 self.router.stop()
 

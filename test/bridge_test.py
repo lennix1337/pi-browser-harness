@@ -401,5 +401,245 @@ class OpenEmulation(Serve):
                 self.assertEqual(calls, [])
 
 
+class CloseAllTeardown(unittest.TestCase):
+    def test_rest_bounds_all_cdp_timeouts_with_deadline_and_fails_fast_when_expired(self):
+        import time
+
+        seen_timeouts = []
+
+        def fake_cdp(method, session_id=None, _response_timeout=None, **params):
+            seen_timeouts.append((method, _response_timeout))
+            if method == "Runtime.evaluate":
+                return {"result": {"value": "hidden"}}
+            return {}
+
+        tab = types.SimpleNamespace(session="s1", away=True)
+        with patch("browser_harness.helpers.cdp", fake_cdp):
+            # Default deadline=None preserves original timeouts (None, 1, None).
+            self.assertTrue(bridge.rest(tab))
+            self.assertEqual(seen_timeouts, [
+                ("Emulation.setFocusEmulationEnabled", None),
+                ("Runtime.evaluate", 1),
+                ("Page.setWebLifecycleState", None),
+            ])
+
+            # With a 5.0 s deadline, every call is capped at 1.0 s.
+            seen_timeouts.clear()
+            self.assertTrue(bridge.rest(tab, deadline=time.monotonic() + 5.0))
+            self.assertEqual([m for m, _ in seen_timeouts], [
+                "Emulation.setFocusEmulationEnabled",
+                "Runtime.evaluate",
+                "Page.setWebLifecycleState",
+            ])
+            for method, timeout in seen_timeouts:
+                self.assertIsNotNone(timeout, method)
+                self.assertGreater(timeout, 0.0, method)
+                self.assertLessEqual(timeout, 1.0, method)
+
+            # With an already-expired deadline, no CDP calls are sent.
+            seen_timeouts.clear()
+            with self.assertRaises(TimeoutError):
+                bridge.rest(tab, deadline=time.monotonic() - 0.1)
+            self.assertEqual(seen_timeouts, [])
+
+    def test_clear_emulation_caps_timeout_stops_on_first_timeout_and_clears_local_state(self):
+        import repl
+        import time
+
+        calls = []
+
+        def fake_cdp(method, session_id=None, _response_timeout=None, **params):
+            calls.append((method, _response_timeout))
+            if method == "Emulation.clearDeviceMetricsOverride":
+                raise TimeoutError("timed out")
+            return {}
+
+        def fake_send(request, response_timeout=5.0):
+            return {"events": []}
+
+        with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", fake_send):
+            router = repl.Router(min_interval=0)
+            tab = repl.Tab(router, ENDPOINT, "t1", "s1")
+            tab._viewport = {"width": 800, "height": 600, "deviceScaleFactor": 1.0, "mobile": False}
+            tab._emulation = {"color_scheme": "dark", "network": "offline", "cpu_throttling_rate": 4, "has_touch": True}
+
+            tab.clear_emulation(deadline=time.monotonic() + 0.4)
+            # Stops after first TimeoutError instead of issuing 6 more CDP calls.
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "Emulation.clearDeviceMetricsOverride")
+            self.assertGreater(calls[0][1], 0.0)
+            self.assertLessEqual(calls[0][1], 0.4)
+            # Local state is still cleared.
+            self.assertIsNone(tab._viewport)
+            self.assertEqual(tab._emulation, {})
+
+            # Already-expired deadline issues zero CDP calls and still clears state.
+            calls.clear()
+            tab._viewport = {"width": 800, "height": 600, "deviceScaleFactor": 1.0, "mobile": False}
+            tab._emulation = {"color_scheme": "dark"}
+            tab.clear_emulation(deadline=time.monotonic() - 0.1)
+            self.assertEqual(calls, [])
+            self.assertIsNone(tab._viewport)
+            self.assertEqual(tab._emulation, {})
+
+    def test_interceptor_close_respects_deadline(self):
+        import interception
+        import threading
+        import time
+
+        ws_closed = []
+        sent = []
+        join_timeouts = []
+
+        class FakeWS:
+            def close(self):
+                ws_closed.append(True)
+
+        class FakeThread:
+            def is_alive(self):
+                return True
+
+            def join(self, timeout=None):
+                join_timeouts.append(timeout)
+
+        editor = object.__new__(interception.Interceptor)
+        editor.lock = threading.Lock()
+        editor.thread = FakeThread()
+        editor.session = "s1"
+        editor.fetch_enabled = True
+        editor.ws = FakeWS()
+        editor.send = lambda method, params: sent.append((method, params))
+
+        # Expired deadline skips Fetch.disable, still closes WS, and joins with 0.0.
+        editor.close(deadline=time.monotonic() - 0.1)
+        self.assertEqual(sent, [])
+        self.assertEqual(ws_closed, [True])
+        self.assertEqual(join_timeouts, [0.0])
+        self.assertFalse(editor.fetch_enabled)
+
+    def test_close_all_runs_interceptor_and_emulation_cleanup_before_rest(self):
+        events = []
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            events.append((session_id, method))
+            return {}
+
+        def fake_send(request, response_timeout=5.0):
+            return {"events": []}
+
+        class FakeInterceptor:
+            def close(self, deadline=None):
+                events.append(("s1", "interceptor.close"))
+
+        with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", fake_send):
+            worker = bridge.Worker(ENDPOINT, start_router=False)
+            tab = worker.tab({"target": "t1", "session": "s1"}, fresh=True)
+            tab.interceptor = FakeInterceptor()
+            tab._viewport = {"width": 800, "height": 600, "deviceScaleFactor": 1.0, "mobile": False}
+            tab._emulation = {"color_scheme": "dark"}
+
+            worker.close_all()
+
+            methods = [m for _, m in events]
+            self.assertIn("interceptor.close", methods)
+            self.assertIn("Emulation.clearDeviceMetricsOverride", methods)
+            self.assertIn("Emulation.setEmulatedMedia", methods)
+            self.assertIn("Page.setWebLifecycleState", methods)
+            freeze_idx = methods.index("Page.setWebLifecycleState")
+            self.assertLess(methods.index("interceptor.close"), freeze_idx)
+            self.assertLess(methods.index("Emulation.clearDeviceMetricsOverride"), freeze_idx)
+            self.assertLess(methods.index("Emulation.setEmulatedMedia"), freeze_idx)
+            self.assertEqual(worker.router.snapshot(), [])
+
+    def test_close_all_parallelizes_8_and_16_tabs_and_restores_thread_count(self):
+        import threading
+        import time
+
+        per_call_delay = 0.04
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            time.sleep(per_call_delay)
+            if method == "Runtime.evaluate":
+                return {"result": {"value": "hidden"}}
+            return {}
+
+        def fake_send(request, response_timeout=5.0):
+            return {"events": []}
+
+        for count in (8, 16):
+            with self.subTest(tabs=count):
+                baseline = threading.active_count()
+                with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", fake_send):
+                    worker = bridge.Worker(ENDPOINT, start_router=True)
+                    for i in range(count):
+                        worker.tab({"target": f"t{i}", "session": f"s{i}", "host": "remote"}, fresh=True)
+
+                    start = time.monotonic()
+                    worker.close_all(budget=1.5)
+                    elapsed = time.monotonic() - start
+
+                    # Sequential would take count * 3 * 0.04s (0.96s for 8, 1.92s for 16).
+                    # Parallel with 8 workers runs 8 tabs in ~1 wave (~0.12s) and 16 tabs in ~2 waves (~0.24s).
+                    max_expected = 0.55 if count == 8 else 0.85
+                    self.assertLess(elapsed, max_expected, f"{count} tabs took {elapsed:.3f}s")
+                    self.assertEqual(worker.router.snapshot(), [])
+                    self.assertIsNone(worker.router.thread)
+                    self.assertEqual(threading.active_count(), baseline)
+
+    def test_close_all_hung_tab_fails_fast_without_blocking_healthy_tabs_or_release_daemon(self):
+        import threading
+        import time
+
+        unblock_hung = threading.Event()
+        hung_threads = []
+
+        def cleanup():
+            unblock_hung.set()
+            for t in hung_threads:
+                t.join(timeout=2.0)
+
+        self.addCleanup(cleanup)
+        frozen_sessions = set()
+        lock = threading.Lock()
+        daemon_sent = []
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if session_id == "s-hung":
+                # Simulate a tab whose transport ignores _response_timeout and hangs.
+                with lock:
+                    hung_threads.append(threading.current_thread())
+                unblock_hung.wait(timeout=5.0)
+                return {}
+            time.sleep(0.02)
+            if method == "Page.setWebLifecycleState":
+                with lock:
+                    frozen_sessions.add(session_id)
+            return {}
+
+        def fake_send(request, response_timeout=5.0):
+            if request.get("meta") == "shutdown":
+                daemon_sent.append(request)
+                return {"ok": True}
+            return {"events": []}
+
+        with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", fake_send), \
+                patch("browser_harness._ipc.identify", return_value=None):
+            worker = bridge.Worker(ENDPOINT, start_router=True)
+            worker.tab({"target": "t-hung", "session": "s-hung"}, fresh=True)
+            for i in range(3):
+                worker.tab({"target": f"t{i}", "session": f"s{i}"}, fresh=True)
+
+            start = time.monotonic()
+            worker.close_all(budget=0.25)
+            worker.release_daemon()
+            elapsed = time.monotonic() - start
+
+            self.assertLess(elapsed, 0.8, f"hung tab delayed teardown to {elapsed:.3f}s")
+            self.assertEqual(frozen_sessions, {"s0", "s1", "s2"})
+            self.assertEqual(worker.router.snapshot(), [])
+            self.assertIsNone(worker.router.thread)
+            self.assertEqual(daemon_sent, [{"meta": "shutdown"}])
+
+
 if __name__ == "__main__":
     unittest.main()
