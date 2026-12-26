@@ -175,18 +175,46 @@ class Rules(unittest.TestCase):
             {'urlPattern': 'http://localhost:1234/v*/x', 'requestStage': 'Request', 'resourceType': 'Fetch'},
         ])
 
+    def test_cdp_patterns_normalizes_case_insensitive_resource_types(self):
+        caller_rules = [
+            {'match': {'urlPattern': 'http://localhost:1234/xhr/*', 'resourceType': 'xhr'}, 'edit': {'method': 'PUT'}},
+            {'match': {'urlPattern': 'http://localhost:1234/fetch/*', 'resourceType': 'fetch'}, 'edit': {'method': 'PUT'}},
+            {'match': {'urlPattern': 'http://localhost:1234/csp/*', 'resourceType': 'cspviolationreport'}, 'edit': {'method': 'PUT'}},
+        ]
+        rules = RuleSet(caller_rules)
+        self.assertEqual(caller_rules[0]['match']['resourceType'], 'xhr')
+        self.assertEqual(caller_rules[1]['match']['resourceType'], 'fetch')
+        self.assertEqual(rules.warnings, [])
+        self.assertEqual(rules.cdp_patterns(), [
+            {'urlPattern': 'http://localhost:1234/xhr/*', 'requestStage': 'Request', 'resourceType': 'XHR'},
+            {'urlPattern': 'http://localhost:1234/fetch/*', 'requestStage': 'Request', 'resourceType': 'Fetch'},
+            {'urlPattern': 'http://localhost:1234/fetch/*', 'requestStage': 'Request', 'resourceType': 'XHR'},
+            {'urlPattern': 'http://localhost:1234/csp/*', 'requestStage': 'Request', 'resourceType': 'CSPViolationReport'},
+        ])
+        self.assertEqual(rules.apply(event(url='http://localhost:1234/xhr/a', kind='XHR'))[1]['method'], 'PUT')
+        self.assertEqual(rules.apply(event(url='http://localhost:1234/fetch/a', kind='Fetch'))[1]['method'], 'PUT')
+        self.assertEqual(rules.apply(event(url='http://localhost:1234/csp/a', kind='CSPViolationReport'))[1]['method'], 'PUT')
+        self.assertEqual(rules.apply(event(url='http://localhost:1234/xhr/b', kind='Document'))[1], {'requestId': 'r1'})
+
     def test_cdp_patterns_falls_back_to_untyped_for_unrecognized_resource_type(self):
         rules = RuleSet([
-            {'match': {'urlPattern': 'http://localhost:1234/miscased/*', 'resourceType': 'fetch'}, 'edit': {'method': 'PUT'}},
+            {'match': {'urlPattern': 'http://localhost:1234/custom/*', 'resourceType': 'SecretCustomType'}, 'edit': {'method': 'PUT'}},
             {'match': {'urlPattern': 'http://localhost:1234/mixed/*', 'resourceType': 'Image'}, 'edit': {'method': 'GET'}},
             {'match': {'urlPattern': 'http://localhost:1234/mixed/*', 'resourceType': 'CustomType'}, 'edit': {'method': 'GET'}},
         ])
         self.assertEqual(rules.cdp_patterns(), [
-            {'urlPattern': 'http://localhost:1234/miscased/*', 'requestStage': 'Request'},
+            {'urlPattern': 'http://localhost:1234/custom/*', 'requestStage': 'Request'},
             {'urlPattern': 'http://localhost:1234/mixed/*', 'requestStage': 'Request'},
         ])
-        # RuleSet.apply still enforces exact resourceType matching in Python.
-        self.assertEqual(rules.apply(event(url='http://localhost:1234/miscased/a', kind='Fetch'))[1], {'requestId': 'r1'})
+        # RuleSet.apply still enforces exact matching for unrecognized resourceType values.
+        self.assertEqual(rules.apply(event(url='http://localhost:1234/custom/a', kind='Fetch'))[1], {'requestId': 'r1'})
+        self.assertEqual(rules.apply(event(url='http://localhost:1234/custom/a', kind='SecretCustomType'))[1]['method'], 'PUT')
+        self.assertEqual(len(rules.warnings), 2)
+        self.assertIn('rules[0]', rules.warnings[0])
+        self.assertIn('untyped', rules.warnings[0])
+        self.assertIn('rules[2]', rules.warnings[1])
+        self.assertNotIn('SecretCustomType', str(rules.warnings))
+        self.assertNotIn('CustomType', str(rules.warnings))
 
     def test_exhausted_tracks_all_rules_and_max_matches(self):
         rules = RuleSet([
@@ -234,15 +262,15 @@ class Rules(unittest.TestCase):
             ('abort int 1', [valid, {'match': m, 'abort': 1}], ('rules[1].abort', 'True'), ()),
             ('abort string', [valid, {'match': m, 'abort': 'secret-reason'}], ('rules[1].abort', 'True'), ('secret-reason',)),
             ('abort unknown key', [valid, {'match': m, 'abort': {'bogus': 1}}], ('rules[1].abort', 'bogus'), ()),
-            ('abort unknown errorReason', [valid, {'match': m, 'abort': {'errorReason': 'SecretCustomReason'}}], ('rules[1].abort.errorReason', 'ErrorReason'), ('SecretCustomReason',)),
-            ('abort non-str errorReason', [valid, {'match': m, 'abort': {'errorReason': 42}}], ('rules[1].abort.errorReason', 'ErrorReason'), ()),
+            ('abort unknown errorReason', [valid, {'match': m, 'abort': {'errorReason': 'SecretCustomReason'}}], ('rules[1].abort.errorReason', 'ErrorReason', *sorted(interception.ABORT_REASONS)), ('SecretCustomReason',)),
+            ('abort non-str errorReason', [valid, {'match': m, 'abort': {'errorReason': 42}}], ('rules[1].abort.errorReason', 'ErrorReason', *sorted(interception.ABORT_REASONS)), ()),
         ]
         for label, config, expected_parts, forbidden_parts in cases:
             with self.subTest(case=label):
                 with self.assertRaises(ValueError) as ctx:
                     validate_rules(config)
                 message = str(ctx.exception)
-                self.assertLess(len(message), 250)
+                self.assertLess(len(message), 320)
                 for part in expected_parts:
                     self.assertIn(part, message)
                 for secret in forbidden_parts:
@@ -400,6 +428,10 @@ class Transport(unittest.TestCase):
         finally:
             editor.close()
         self.assertFalse(editor.status()['active'])
+        self.assertFalse(editor.status()['fetchEnabled'])
+        self.assertTrue(editor.status()['exhausted'])
+        self.assertEqual(editor.status()['maxMatches'], [1])
+        self.assertEqual(editor.status()['warnings'], [])
         self.assertEqual(socket.sent[0]['params'], {'targetId': 'owned-target', 'flatten': True})
         self.assertTrue(all(m['sessionId'] == 'owned-session' for m in socket.sent[1:]))
         self.assertEqual([m['method'] for m in socket.sent], ['Target.attachToTarget', 'Fetch.enable', 'Fetch.continueRequest', 'Fetch.disable'])
@@ -424,6 +456,7 @@ class Transport(unittest.TestCase):
         socket.incoming.put(json.dumps({'method': 'Target.detachedFromTarget', 'params': {'sessionId': 'owned-session'}}))
         editor.thread.join(2)
         self.assertFalse(editor.status()['active'])
+        self.assertFalse(editor.status()['fetchEnabled'])
         self.assertTrue(socket.closed)
 
     def test_fetch_enable_uses_deduplicated_rule_patterns_and_preserves_last_resource_type_diagnostic(self):
@@ -477,15 +510,32 @@ class Transport(unittest.TestCase):
         rules = [{'match': {'urlPattern': 'http://localhost:1234/api/save*'}, 'edit': {'postData': 'edited'}, 'maxMatches': 2}]
         editor = self.make(socket, rules)
         try:
+            armed = editor.status()
+            self.assertTrue(armed['active'])
+            self.assertTrue(armed['fetchEnabled'])
+            self.assertFalse(armed['exhausted'])
+            self.assertEqual(armed['matches'], [0])
+            self.assertEqual(armed['maxMatches'], [2])
+            self.assertEqual(armed['warnings'], [])
             socket.paused(ev=event(url='http://localhost:1234/api/save'))
             self.assertTrue(socket.continued.wait(2))
+            partial = editor.status()
+            self.assertTrue(partial['active'])
+            self.assertTrue(partial['fetchEnabled'])
+            self.assertFalse(partial['exhausted'])
+            self.assertEqual(partial['matches'], [1])
+            self.assertEqual(partial['maxMatches'], [2])
             self.assertEqual(sum(m['method'] == 'Fetch.disable' for m in socket.sent), 0)
             socket.continued.clear()
             socket.paused(ev=event(url='http://localhost:1234/api/save'))
             self.assertTrue(socket.disabled.wait(2))
             status = editor.status()
             self.assertTrue(status['active'])
+            self.assertFalse(status['fetchEnabled'])
+            self.assertTrue(status['exhausted'])
             self.assertEqual(status['matches'], [2])
+            self.assertEqual(status['maxMatches'], [2])
+            self.assertEqual(status['warnings'], [])
             self.assertEqual([item['outcome'] for item in status['events']], ['continued', 'continued'])
             self.assertEqual(sum(m['method'] == 'Fetch.disable' for m in socket.sent), 1)
         finally:
@@ -595,7 +645,11 @@ class Transport(unittest.TestCase):
 
             status = editor.status()
             self.assertTrue(status['active'])
+            self.assertFalse(status['fetchEnabled'])
+            self.assertTrue(status['exhausted'])
             self.assertEqual(status['matches'], [1, 1])
+            self.assertEqual(status['maxMatches'], [1, 1])
+            self.assertEqual(status['warnings'], [])
             self.assertIn('CDP Fetch dispatch', status['verification'])
             self.assertEqual(len(status['events']), 2)
             self.assertEqual(status['events'][0]['outcome'], 'fulfilled')
@@ -641,6 +695,31 @@ class Transport(unittest.TestCase):
                 self.assertNotIn('secret', str(status))
                 self.assertEqual(sum(m['method'] == method for m in socket.sent), 1)
                 self.assertEqual(sum(m['method'] == 'Fetch.disable' for m in socket.sent), 0)
+
+    def test_status_surfaces_unrecognized_resource_type_warnings_without_leaking_value(self):
+        socket = Socket()
+        rules = [
+            {'match': {'urlPattern': 'http://localhost:1234/a/*', 'resourceType': 'xhr'}, 'edit': {'method': 'PUT'}},
+            {'match': {'urlPattern': 'http://localhost:1234/b/*', 'resourceType': 'SecretCustomKind'}, 'edit': {'method': 'PUT'}},
+        ]
+        editor = self.make(socket, rules)
+        try:
+            enable = socket.sent[1]
+            self.assertEqual(enable['method'], 'Fetch.enable')
+            self.assertEqual(enable['params'], {'patterns': [
+                {'urlPattern': 'http://localhost:1234/a/*', 'requestStage': 'Request', 'resourceType': 'XHR'},
+                {'urlPattern': 'http://localhost:1234/b/*', 'requestStage': 'Request'},
+            ]})
+            status = editor.status()
+            self.assertTrue(status['active'])
+            self.assertTrue(status['fetchEnabled'])
+            self.assertFalse(status['exhausted'])
+            self.assertEqual(status['maxMatches'], [1, 1])
+            self.assertEqual(len(status['warnings']), 1)
+            self.assertIn('rules[1]', status['warnings'][0])
+            self.assertNotIn('SecretCustomKind', str(status))
+        finally:
+            editor.close()
 
 
 if __name__ == '__main__':
