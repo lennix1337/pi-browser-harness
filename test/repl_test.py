@@ -600,6 +600,29 @@ class WebMCP(unittest.TestCase):
         self.assertEqual(tab.run("webmcp_call('ok', object())")["status"], "error")
         self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
 
+    def test_find_searches_past_the_state_budget_and_prints_only_when_alone(self):
+        _, _, tab = make_tab(self)
+
+        class LargePage(FakeAx):
+            def state(self, max=3000):
+                lines = [f'[{i}] button "Open Item {i}"' for i in range(1, 500)]
+                lines[300] = '[777] button "Update Billing Card"'
+                lines.insert(400, "filler " * 200 + "Total due" + " filler" * 200)
+                out = "\n".join(["[state] Shop | http://127.0.0.1/", *lines, "[/state]"])
+                self.log(out)
+                return repl.ax.Printed(out)
+
+        tab._ax = LargePage(tab._ax_cdp, tab._emit)
+        out = tab.run('find("billing card", context=1)')["output"].rstrip()
+        self.assertEqual(out.split("\n"), ["[state] Shop | http://127.0.0.1/", '[300] button "Open Item 300"',
+                                           '[777] button "Update Billing Card"', '[302] button "Open Item 302"', "[/state]"])
+        near = tab.run('find(r"total\\s+due", regex=True, context=0)')["output"]
+        self.assertIn("Total due", near)
+        self.assertLess(len(near), 600)
+        self.assertIn("more matching lines", tab.run('find("Open Item", max=200)')["output"])
+        self.assertIn("no matches", tab.run('find("absent")')["output"])
+        self.assertEqual(tab.run('s = find("Billing")\n"[777]" in s')["output"].strip(), "True")
+
     def test_state_adds_webmcp_line_only_when_tools_exist(self):
         harness, _, tab = make_tab(self)
         harness.answers["Runtime.evaluate"] = {"result": {"value": []}}

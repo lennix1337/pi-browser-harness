@@ -1143,14 +1143,19 @@ class Tab:
         def state(max=3000):
             return tab._state(max=max)
 
-        def state_text(*args, **kwargs):
-            current = tab.namespace.get("state")
-            if current is not state:
-                return current(*args, **kwargs)
-            text = tab._state(*args, **kwargs)
-            if tab.buffer and tab.buffer[-1] == f"{text}\n":
-                tab.buffer.pop()
-            return text
+        def find(query, regex=False, context=2, max=3000):
+            return tab._find(query, regex=regex, context=context, max=max)
+
+        def unprinted(name, helper):
+            def text_only(*args, **kwargs):
+                current = tab.namespace.get(name)
+                if current is not helper:
+                    return current(*args, **kwargs)
+                text = helper(*args, **kwargs)
+                if tab.buffer and tab.buffer[-1] == f"{text}\n":
+                    tab.buffer.pop()
+                return text
+            return text_only
 
         def click(id):
             tab.effect = True
@@ -1429,9 +1434,9 @@ class Tab:
         def cdp(method, session_id=None, **params):
             return tab.cdp(method, session_id=session_id, **params)
 
-        return {"__name__": "__cell__", "__builtins__": __builtins__, "__bu_echo": echo, "__bu_state": state_text, "json": json, "re": re, "time": time,
+        return {"__name__": "__cell__", "__builtins__": __builtins__, "__bu_echo": echo, "__bu_state": unprinted("state", state), "__bu_find": unprinted("find", find), "json": json, "re": re, "time": time,
                 "math": math, "cdp": cdp, "goto": goto, "back": back, "forward": forward, "reload": reload,
-                "state": state, "click": click, "type": type_, "press": press,
+                "state": state, "find": find, "click": click, "type": type_, "press": press,
                 "scroll": scroll, "upload": upload, "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
                 "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
@@ -1502,6 +1507,40 @@ class Tab:
             self._emit(line)
         return ax.Printed(updated)
 
+    def _find(self, query, regex=False, context=2, max=3000):
+        """The lines of the whole state() that match, with their neighbours: the ids are state()'s own, so click(id) works."""
+        if not isinstance(query, str) or not query:
+            raise ValueError("find(query) needs a non-empty string")
+        pattern = re.compile(query if regex else re.escape(query), re.IGNORECASE)
+        mark = len(self.buffer)
+        lines = str(self.ax.state(max=sys.maxsize)).split("\n")[:-1]  # without [/state]
+        del self.buffer[mark:]
+        top = 1
+        while top < len(lines) and lines[top].startswith("[dialog "):
+            top += 1
+        head, body = lines[:top], lines[top:]
+        hits = {i for i, line in enumerate(body) if pattern.search(line)}
+        shown = sorted({j for i in hits for j in range(i - context, i + context + 1) if 0 <= j < len(body)} | hits)
+        out, size, last = [], 0, None
+        for i in shown:
+            line = body[i]
+            # Text between controls is joined into one line, which can be most of a page: keep what is around the match.
+            if len(line) > 400 and not re.match(r"\*?\[\d+\]", line):
+                match = pattern.search(line)
+                start = builtins.max(0, match.start() - 150) if match else 0
+                line = f"{'…' if start else ''}{line[start:start + 400]}{'…' if start + 400 < len(line) else ''}"
+            if last is not None and i > last + 1:
+                line = f"---\n{line}"
+            size += len(line) + 1
+            if out and size > max:
+                out.append(f"... {sum(h >= i for h in hits)} more matching lines (narrow the query or raise max)")
+                break
+            out.append(line)
+            last = i
+        text = ax.well_formed("\n".join([*head, *(out or [f"(no matches for {query!r})"]), "[/state]"]))
+        self._emit(text)
+        return ax.Printed(text)
+
     def stop_interceptor(self, deadline=None):
         editor, self.interceptor = self.interceptor, None
         if editor is not None:
@@ -1514,11 +1553,11 @@ class Tab:
 
     def _compile(self, code):
         tree = ast.parse(code, "<cell>", "exec")
-        # state() prints the page when it stands alone; a cell that stores or searches it gets the text, not the print.
+        # state() and find() print when they stand alone; a cell that stores or searches one gets the text, not the print.
         alone = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr)}
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "state" and id(node) not in alone:
-                node.func.id = "__bu_state"
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("state", "find") and id(node) not in alone:
+                node.func.id = f"__bu_{node.func.id}"
         if tree.body and isinstance(tree.body[-1], ast.Expr):
             last = tree.body[-1]
             call = ast.Call(ast.Name("__bu_echo", ast.Load()), [last.value], [])
