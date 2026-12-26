@@ -1156,12 +1156,23 @@ class Tab:
             return tab.interceptor.status()
 
         def intercept_status():
-            return tab.interceptor.status() if tab.interceptor else {"active": False, "events": [], "matches": []}
+            if tab.interceptor:
+                return tab.interceptor.status()
+            return {
+                "active": False,
+                "fetchEnabled": False,
+                "exhausted": False,
+                "events": [],
+                "matches": [],
+                "maxMatches": [],
+                "warnings": [],
+            }
 
         def intercept_stop():
             snapshot = intercept_status()
             tab.stop_interceptor()
             snapshot["active"] = False
+            snapshot["fetchEnabled"] = False
             return snapshot
 
         def resize(width=None, height=None, device_scale_factor=1, mobile=False, reset=False):

@@ -932,6 +932,95 @@ class Interception(unittest.TestCase):
         self.assertIn("after setup", result["error"])
         self.assertIsNotNone(tab.interceptor)
 
+    def test_intercept_status_and_stop_include_exhaustion_fields_and_warnings(self):
+        import json
+
+        _, _, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+        self.addCleanup(tab.close)
+
+        idle = tab.run("import json\nprint(json.dumps(intercept_status()))")
+        self.assertEqual(idle["status"], "ok")
+        self.assertEqual(json.loads(idle["output"]), {
+            "active": False,
+            "fetchEnabled": False,
+            "exhausted": False,
+            "events": [],
+            "matches": [],
+            "maxMatches": [],
+            "warnings": [],
+        })
+
+        idle_stop = tab.run("print(json.dumps(intercept_stop()))")
+        self.assertEqual(idle_stop["status"], "ok")
+        self.assertEqual(json.loads(idle_stop["output"]), {
+            "active": False,
+            "fetchEnabled": False,
+            "exhausted": False,
+            "events": [],
+            "matches": [],
+            "maxMatches": [],
+            "warnings": [],
+        })
+
+        socket = self._mock_socket()
+        with patch("websockets.sync.client.connect", return_value=socket):
+            started = tab.run(
+                "print(json.dumps(intercept(["
+                "{'match': {'urlPattern': 'http://localhost:1234/*', 'resourceType': 'SecretKind'}, 'edit': {'method': 'PUT'}, 'maxMatches': 2}"
+                "])))"
+            )
+        self.assertEqual(started["status"], "ok")
+        armed = json.loads(started["output"])
+        self.assertTrue(armed["active"])
+        self.assertTrue(armed["fetchEnabled"])
+        self.assertFalse(armed["exhausted"])
+        self.assertEqual(armed["matches"], [0])
+        self.assertEqual(armed["maxMatches"], [2])
+        self.assertEqual(len(armed["warnings"]), 1)
+        self.assertIn("rules[0]", armed["warnings"][0])
+        self.assertNotIn("SecretKind", started["output"])
+
+        stopped = tab.run("print(json.dumps(intercept_stop()))")
+        self.assertEqual(stopped["status"], "ok")
+        snap = json.loads(stopped["output"])
+        self.assertFalse(snap["active"])
+        self.assertFalse(snap["fetchEnabled"])
+        self.assertFalse(snap["exhausted"])
+        self.assertEqual(snap["matches"], [0])
+        self.assertEqual(snap["maxMatches"], [2])
+        self.assertEqual(len(snap["warnings"]), 1)
+        self.assertIsNone(tab.interceptor)
+
+        # Also verify intercept_stop preserves exhausted=True while forcing active/fetchEnabled=False.
+        socket2 = self._mock_socket()
+        with patch("websockets.sync.client.connect", return_value=socket2):
+            tab.run("intercept([{'match': {'urlPattern': 'http://localhost:1234/*'}, 'fulfill': {'status': 500}, 'maxMatches': 1}])")
+        socket2.incoming.put(json.dumps({
+            "method": "Fetch.requestPaused",
+            "sessionId": "owned-session",
+            "params": {"requestId": "r1", "resourceType": "Fetch", "request": {"url": "http://localhost:1234/a", "method": "GET", "headers": {}}},
+        }))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            st = tab.interceptor.status()
+            if st["exhausted"] and not st["fetchEnabled"]:
+                break
+            time.sleep(0.01)
+        after_exhaust = json.loads(tab.run("print(json.dumps(intercept_status()))")["output"])
+        self.assertTrue(after_exhaust["active"])
+        self.assertFalse(after_exhaust["fetchEnabled"])
+        self.assertTrue(after_exhaust["exhausted"])
+        self.assertEqual(after_exhaust["matches"], [1])
+        self.assertEqual(after_exhaust["maxMatches"], [1])
+
+        stopped_exhausted = json.loads(tab.run("print(json.dumps(intercept_stop()))")["output"])
+        self.assertFalse(stopped_exhausted["active"])
+        self.assertFalse(stopped_exhausted["fetchEnabled"])
+        self.assertTrue(stopped_exhausted["exhausted"])
+        self.assertEqual(stopped_exhausted["matches"], [1])
+        self.assertEqual(stopped_exhausted["maxMatches"], [1])
+        self.assertEqual(stopped_exhausted["warnings"], [])
+
 
 class EmulationHelpers(unittest.TestCase):
     def test_resize_applies_and_resets_device_metrics_on_owned_session(self):
