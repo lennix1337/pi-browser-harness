@@ -6,6 +6,7 @@ from fnmatch import fnmatchcase
 import json
 import re
 import threading
+import time
 from urllib.parse import urlsplit, urlunsplit
 
 TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
@@ -435,15 +436,18 @@ class Interceptor:
                     'events': [dict(item) for item in self.journal], 'error': self.error, 'observed': self.observed, 'lastResourceType': self.last_type,
                     'verification': 'CDP Fetch dispatch only; verify the page behavior, server response, and resulting state separately.'}
 
-    def close(self):
+    def close(self, deadline=None):
         try:
             future = None
+            fetch_timeout = 3 if deadline is None else min(3, deadline - time.monotonic())
             with self.lock:
                 if self.thread.is_alive() and self.session and self.fetch_enabled:
                     self.fetch_enabled = False
-                    future = self.send('Fetch.disable', {})
+                    if fetch_timeout > 0:
+                        future = self.send('Fetch.disable', {})
             if future is not None:
-                future.result(timeout=3)
+                future.result(timeout=fetch_timeout)
         finally:
             self.ws.close()
-            self.thread.join(timeout=3)
+            join_timeout = 3 if deadline is None else max(0.0, min(3, deadline - time.monotonic()))
+            self.thread.join(timeout=join_timeout)
