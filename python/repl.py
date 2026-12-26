@@ -47,7 +47,7 @@ BLOCKED_OS = {"system", "popen", "startfile", "execv", "execve", "execl", "execl
               "posix_spawn", "posix_spawnp"}
 BLOCKED_NAMES = {"_send", "__import__"}
 BLOCKED_METHODS = {"Storage.getCookies", "Network.getAllCookies"}
-READ_METHOD = re.compile(r"^[A-Za-z]+\.(get\w*|query\w*|describe\w*|resolve\w*|search\w*|captureScreenshot|enable|disable)$")
+READ_METHOD = re.compile(r"^[A-Za-z]+\.(get\w*|query\w*|describe\w*|resolve\w*|search\w*|captureScreenshot|printToPDF|enable|disable)$")
 
 
 class Refused(Exception):
@@ -409,6 +409,138 @@ def validate_emulate_args(
             raise ValueError("emulate(has_touch=...) must be a boolean")
         plan["has_touch"] = has_touch
     return plan
+
+
+SCREENSHOT_FORMATS = frozenset({"jpeg", "png", "webp"})
+SCREENSHOT_EXTENSIONS = {"jpeg": "jpg", "png": "png", "webp": "webp"}
+SCREENSHOT_MAX_WIDTH_MIN = 100
+SCREENSHOT_MAX_WIDTH_MAX = 4096
+SELECTOR_MAX = 4096
+
+_ELEMENT_BOX_JS = r"""function() {
+  const e = this.nodeType === Node.ELEMENT_NODE ? this : this.parentElement;
+  if (!e || !e.isConnected) throw Error('Target detached');
+  const r = e.getBoundingClientRect();
+  if (!r.width || !r.height) throw Error('Target has zero size');
+  let x = r.x, y = r.y;
+  let w = e.ownerDocument.defaultView;
+  while (w && w.frameElement) {
+    const f = w.frameElement, fr = f.getBoundingClientRect(), cs = getComputedStyle(f);
+    x += fr.x + f.clientLeft + parseFloat(cs.paddingLeft);
+    y += fr.y + f.clientTop + parseFloat(cs.paddingTop);
+    w = w.parent;
+  }
+  if (w) {
+    x += w.scrollX || 0;
+    y += w.scrollY || 0;
+  }
+  return {x, y, width: r.width, height: r.height};
+}"""
+
+_SELECTOR_BOX_JS = (
+    r"""(sel) => {
+  const e = document.querySelector(sel);
+  if (!e) throw Error('No element matches selector: ' + sel);
+  return ("""
+    + _ELEMENT_BOX_JS
+    + r""").call(e);
+}"""
+)
+
+
+def validate_screenshot_args(
+    full=False,
+    max_width=1280,
+    id=None,
+    selector=None,
+    format="jpeg",
+    quality=None,
+    omit_background=False,
+):
+    if not isinstance(full, bool):
+        raise ValueError("screenshot(full=...) must be a boolean")
+    if isinstance(max_width, bool) or not isinstance(max_width, int) or not SCREENSHOT_MAX_WIDTH_MIN <= max_width <= SCREENSHOT_MAX_WIDTH_MAX:
+        raise ValueError(f"screenshot(max_width=...) must be an integer in {SCREENSHOT_MAX_WIDTH_MIN}..{SCREENSHOT_MAX_WIDTH_MAX}")
+    if id is not None and (isinstance(id, bool) or not isinstance(id, int) or id < 1):
+        raise ValueError("screenshot(id=...) must be a positive integer")
+    if selector is not None and (not isinstance(selector, str) or not selector.strip() or len(selector) > SELECTOR_MAX):
+        raise ValueError(f"screenshot(selector=...) must be a non-empty string up to {SELECTOR_MAX} characters")
+    if id is not None and selector is not None:
+        raise ValueError("screenshot() accepts either id or selector, not both")
+    if full and (id is not None or selector is not None):
+        raise ValueError("screenshot(full=True) cannot be combined with id or selector")
+    if not isinstance(format, str) or format not in SCREENSHOT_FORMATS:
+        raise ValueError("screenshot(format=...) must be 'jpeg', 'png', or 'webp'")
+    if quality is not None:
+        if format == "png":
+            raise ValueError("screenshot(quality=...) is not supported for png format")
+        if isinstance(quality, bool) or not isinstance(quality, int) or not 0 <= quality <= 100:
+            raise ValueError("screenshot(quality=...) must be an integer in 0..100")
+    if not isinstance(omit_background, bool):
+        raise ValueError("screenshot(omit_background=...) must be a boolean")
+    return {
+        "full": full,
+        "max_width": max_width,
+        "id": id,
+        "selector": selector,
+        "format": format,
+        "quality": quality,
+        "omit_background": omit_background,
+    }
+
+
+def validate_pdf_args(
+    landscape=False,
+    display_header_footer=False,
+    print_background=False,
+    scale=1.0,
+    paper_width=None,
+    paper_height=None,
+    margin_top=None,
+    margin_bottom=None,
+    margin_left=None,
+    margin_right=None,
+    page_ranges=None,
+    prefer_css_page_size=False,
+):
+    for name, value in (
+        ("landscape", landscape),
+        ("display_header_footer", display_header_footer),
+        ("print_background", print_background),
+        ("prefer_css_page_size", prefer_css_page_size),
+    ):
+        if not isinstance(value, bool):
+            raise ValueError(f"pdf({name}=...) must be a boolean")
+    if not _finite_number(scale) or not 0.1 <= scale <= 2.0:
+        raise ValueError("pdf(scale=...) must be a finite number in [0.1, 2.0]")
+    params = {
+        "landscape": landscape,
+        "displayHeaderFooter": display_header_footer,
+        "printBackground": print_background,
+        "scale": float(scale),
+        "preferCSSPageSize": prefer_css_page_size,
+    }
+    for py_name, cdp_name in (("paper_width", "paperWidth"), ("paper_height", "paperHeight")):
+        value = paper_width if py_name == "paper_width" else paper_height
+        if value is not None:
+            if not _finite_number(value) or value <= 0:
+                raise ValueError(f"pdf({py_name}=...) must be a positive finite number")
+            params[cdp_name] = float(value)
+    for py_name, cdp_name, value in (
+        ("margin_top", "marginTop", margin_top),
+        ("margin_bottom", "marginBottom", margin_bottom),
+        ("margin_left", "marginLeft", margin_left),
+        ("margin_right", "marginRight", margin_right),
+    ):
+        if value is not None:
+            if not _finite_number(value) or value < 0:
+                raise ValueError(f"pdf({py_name}=...) must be a non-negative finite number")
+            params[cdp_name] = float(value)
+    if page_ranges is not None:
+        if not isinstance(page_ranges, str) or len(page_ranges) > 256:
+            raise ValueError("pdf(page_ranges=...) must be a string up to 256 characters")
+        params["pageRanges"] = page_ranges
+    return params
 
 
 MODIFIERS = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
@@ -1194,13 +1326,65 @@ class Tab:
                 reset=reset,
             )
 
-        def screenshot(full=False):
-            shot = tab.screenshot(full=full, max_width=1280)
+        def screenshot(
+            full=False,
+            max_width=1280,
+            id=None,
+            selector=None,
+            format="jpeg",
+            quality=None,
+            omit_background=False,
+        ):
+            shot = tab.screenshot(
+                full=full,
+                max_width=max_width,
+                id=id,
+                selector=selector,
+                format=format,
+                quality=quality,
+                omit_background=omit_background,
+            )
             directory = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness")) / "shots"
             directory.mkdir(parents=True, exist_ok=True)
-            path = directory / f"{tab.target[:12]}-{int(time.time() * 1000)}.jpg"
+            ext = SCREENSHOT_EXTENSIONS[shot["format"]]
+            path = directory / f"{tab.target[:12]}-{int(time.time() * 1000)}.{ext}"
             path.write_bytes(base64.b64decode(shot["data"]))
             print(f"[screenshot] {path}")
+            return ax.Printed(str(path))
+
+        def pdf(
+            landscape=False,
+            display_header_footer=False,
+            print_background=False,
+            scale=1.0,
+            paper_width=None,
+            paper_height=None,
+            margin_top=None,
+            margin_bottom=None,
+            margin_left=None,
+            margin_right=None,
+            page_ranges=None,
+            prefer_css_page_size=False,
+        ):
+            doc = tab.pdf(
+                landscape=landscape,
+                display_header_footer=display_header_footer,
+                print_background=print_background,
+                scale=scale,
+                paper_width=paper_width,
+                paper_height=paper_height,
+                margin_top=margin_top,
+                margin_bottom=margin_bottom,
+                margin_left=margin_left,
+                margin_right=margin_right,
+                page_ranges=page_ranges,
+                prefer_css_page_size=prefer_css_page_size,
+            )
+            directory = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness")) / "pdfs"
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / f"{tab.target[:12]}-{int(time.time() * 1000)}.pdf"
+            path.write_bytes(base64.b64decode(doc["data"]))
+            print(f"[pdf] {path}")
             return ax.Printed(str(path))
 
         def cdp(method, session_id=None, **params):
@@ -1212,7 +1396,7 @@ class Tab:
                 "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
                 "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop,
-                "resize": resize, "emulate": emulate, "screenshot": screenshot}
+                "resize": resize, "emulate": emulate, "screenshot": screenshot, "pdf": pdf}
 
     def _read(self, method, **params):
         return self._raw(method, params)
@@ -1372,17 +1556,119 @@ class Tab:
                 failure = error
         return self._finish("error", self._describe(failure)) if failure else self._finish("ok")
 
-    def screenshot(self, full=False, max_width=1280):
-        metrics = self._read("Page.getLayoutMetrics")
-        viewport = metrics.get("cssVisualViewport") or {}
-        content = metrics.get("cssContentSize") or {}
-        width = float(content.get("width") or viewport.get("clientWidth") or 1280) if full else float(viewport.get("clientWidth") or 1280)
-        height = float(content.get("height") or viewport.get("clientHeight") or 800) if full else float(viewport.get("clientHeight") or 800)
-        scale = min(1.0, max_width / max(width, height))
-        params = {"format": "jpeg", "quality": 80, "captureBeyondViewport": bool(full),
-                  "clip": {"x": 0, "y": 0, "width": width, "height": height, "scale": scale}}
-        shot = self._capture(params)
-        return {"data": shot["data"], "format": "jpeg", "width": round(width * scale), "height": round(height * scale), "url": self._page_url()}
+    def _element_box(self, id=None, selector=None):
+        if id is not None:
+            resolved = self._read("DOM.resolveNode", backendNodeId=id)
+            object_id = (resolved.get("object") or {}).get("objectId")
+            if not object_id:
+                raise RuntimeError(f"Element [{id}] is detached or could not be resolved")
+            result = self._read("Runtime.callFunctionOn", objectId=object_id, functionDeclaration=_ELEMENT_BOX_JS, returnByValue=True)
+        else:
+            expr = f"({_SELECTOR_BOX_JS})({json.dumps(selector)})"
+            result = self._read("Runtime.evaluate", expression=expr, returnByValue=True)
+        if result.get("exceptionDetails"):
+            details = result["exceptionDetails"]
+            msg = (details.get("exception") or {}).get("description") or details.get("text", "exception")
+            raise RuntimeError(msg)
+        box = (result.get("result") or {}).get("value")
+        if not isinstance(box, dict):
+            raise RuntimeError("Element bounding box could not be measured")
+        x, y, width, height = box.get("x"), box.get("y"), box.get("width"), box.get("height")
+        if not all(_finite_number(v) for v in (x, y, width, height)) or width <= 0 or height <= 0:
+            raise RuntimeError("Target has zero size")
+        return float(x), float(y), float(width), float(height)
+
+    def screenshot(
+        self,
+        full=False,
+        max_width=1280,
+        id=None,
+        selector=None,
+        format="jpeg",
+        quality=None,
+        omit_background=False,
+    ):
+        opts = validate_screenshot_args(
+            full=full,
+            max_width=max_width,
+            id=id,
+            selector=selector,
+            format=format,
+            quality=quality,
+            omit_background=omit_background,
+        )
+        if opts["id"] is not None or opts["selector"] is not None:
+            x, y, width, height = self._element_box(id=opts["id"], selector=opts["selector"])
+            capture_beyond = True
+        else:
+            metrics = self._read("Page.getLayoutMetrics")
+            viewport = metrics.get("cssVisualViewport") or {}
+            content = metrics.get("cssContentSize") or {}
+            x, y = 0.0, 0.0
+            width = float(content.get("width") or viewport.get("clientWidth") or 1280) if opts["full"] else float(viewport.get("clientWidth") or 1280)
+            height = float(content.get("height") or viewport.get("clientHeight") or 800) if opts["full"] else float(viewport.get("clientHeight") or 800)
+            capture_beyond = bool(opts["full"])
+        scale = min(1.0, opts["max_width"] / max(width, height))
+        params = {
+            "format": opts["format"],
+            "captureBeyondViewport": capture_beyond,
+            "clip": {"x": x, "y": y, "width": width, "height": height, "scale": scale},
+        }
+        if opts["quality"] is not None:
+            params["quality"] = opts["quality"]
+        elif opts["format"] == "jpeg":
+            params["quality"] = 80
+        if opts["omit_background"]:
+            self._read("Emulation.setDefaultBackgroundColorOverride", color={"r": 0, "g": 0, "b": 0, "a": 0})
+            try:
+                shot = self._capture(params)
+            finally:
+                with contextlib.suppress(Exception):
+                    self._read("Emulation.setDefaultBackgroundColorOverride")
+        else:
+            shot = self._capture(params)
+        return {"data": shot["data"], "format": opts["format"], "width": round(width * scale), "height": round(height * scale), "url": self._page_url()}
+
+    def pdf(
+        self,
+        landscape=False,
+        display_header_footer=False,
+        print_background=False,
+        scale=1.0,
+        paper_width=None,
+        paper_height=None,
+        margin_top=None,
+        margin_bottom=None,
+        margin_left=None,
+        margin_right=None,
+        page_ranges=None,
+        prefer_css_page_size=False,
+    ):
+        params = validate_pdf_args(
+            landscape=landscape,
+            display_header_footer=display_header_footer,
+            print_background=print_background,
+            scale=scale,
+            paper_width=paper_width,
+            paper_height=paper_height,
+            margin_top=margin_top,
+            margin_bottom=margin_bottom,
+            margin_left=margin_left,
+            margin_right=margin_right,
+            page_ranges=page_ranges,
+            prefer_css_page_size=prefer_css_page_size,
+        )
+        try:
+            result = self._read("Page.printToPDF", _response_timeout=CAPTURE_RETRY_TIMEOUT, **params)
+        except Exception as error:
+            msg = str(error)
+            if any(token in msg.lower() for token in ("not implemented", "headless", "printtopdf")):
+                raise RuntimeError(f"Page.printToPDF failed (PDF export requires a headless browser): {msg}") from None
+            raise
+        data = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(data, str) or not data:
+            raise RuntimeError("Page.printToPDF returned no PDF data")
+        return {"data": data, "url": self._page_url()}
 
     def _capture(self, params):
         """A capture waits for a frame, and Chromium draws none for a tab that is not the front tab of its window: every second

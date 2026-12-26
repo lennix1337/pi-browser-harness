@@ -298,7 +298,15 @@ class Worker:
             elif action == "state":
                 result = tab.state(max=request.get("max", 3000))
             else:
-                result = tab.screenshot(full=bool(request.get("full")), max_width=request.get("maxWidth", 1280))
+                result = tab.screenshot(
+                    full=request.get("full", False),
+                    max_width=request.get("maxWidth", 1280),
+                    id=request.get("elementId"),
+                    selector=request.get("selector"),
+                    format=request.get("format", "jpeg"),
+                    quality=request.get("quality"),
+                    omit_background=request.get("omitBackground", False),
+                )
         return {**result, "session": tab.session, "kept": kept}  # another session than asked: the tab was attached again
 
     def close_tab(self, request):
