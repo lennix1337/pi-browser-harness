@@ -694,5 +694,128 @@ class CloseAllTeardown(unittest.TestCase):
             self.assertEqual(daemon_sent, [{"meta": "shutdown"}])
 
 
+class IsolatedContext(Serve):
+    def test_open_creates_reuses_and_disposes_browser_context_on_last_tab_close(self):
+        created_targets = iter(["t1", "t2"])
+        attached_sessions = iter(["s1", "s2"])
+        answers = {
+            **self.page,
+            "Target.createBrowserContext": {"browserContextId": "ctx-1"},
+            "Target.getBrowserContexts": {"browserContextIds": ["ctx-1"]},
+            "Target.createTarget": lambda params: {"targetId": next(created_targets)},
+            "Target.attachToTarget": lambda params: {"sessionId": next(attached_sessions)},
+            "Target.closeTarget": {"success": True},
+            "Target.disposeBrowserContext": {},
+        }
+        messages = [
+            self.hello,
+            {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a"},
+            {"id": 2, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a"},
+            {"id": 3, "action": "close", "endpoint": ENDPOINT, "target": "t1", "session": "s1", "browserContextId": "ctx-1"},
+            {"id": 4, "action": "close", "endpoint": ENDPOINT, "target": "t2", "session": "s2", "browserContextId": "ctx-1", "disposeBrowserContext": True},
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(messages, root, answers)
+            self.assertEqual(outbox[1]["result"], {"target": "t1", "session": "s1", "isolatedContext": "user-a", "browserContextId": "ctx-1"})
+            self.assertEqual(outbox[2]["result"], {"target": "t2", "session": "s2", "isolatedContext": "user-a", "browserContextId": "ctx-1"})
+            create_ctx_calls = [c for c in calls if c[0] == "Target.createBrowserContext"]
+            self.assertEqual(len(create_ctx_calls), 1)
+            create_target_calls = [params for method, _, params in calls if method == "Target.createTarget"]
+            self.assertEqual(create_target_calls, [
+                {"url": "about:blank", "background": True, "browserContextId": "ctx-1"},
+                {"url": "about:blank", "background": True, "browserContextId": "ctx-1"},
+            ])
+            dispose_calls = [params for method, _, params in calls if method == "Target.disposeBrowserContext"]
+            self.assertEqual(dispose_calls, [{"browserContextId": "ctx-1"}])
+
+    def test_open_reuses_controller_supplied_browser_context_id_after_worker_restart(self):
+        answers = {
+            **self.page,
+            "Target.getBrowserContexts": {"browserContextIds": ["ctx-from-controller"]},
+            "Target.createTarget": {"targetId": "t2"},
+            "Target.attachToTarget": {"sessionId": "s2"},
+        }
+        req = {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a", "browserContextId": "ctx-from-controller"}
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker([self.hello, req], root, answers)
+            self.assertTrue(outbox[1]["ok"])
+            self.assertEqual(outbox[1]["result"]["browserContextId"], "ctx-from-controller")
+            self.assertEqual([c for c in calls if c[0] == "Target.createBrowserContext"], [])
+            self.assertIn(("Target.createTarget", None, {"url": "about:blank", "background": True, "browserContextId": "ctx-from-controller"}), calls)
+
+    def test_open_replaces_a_remembered_context_that_the_browser_no_longer_has(self):
+        answers = {
+            **self.page,
+            "Target.getBrowserContexts": {"browserContextIds": []},
+            "Target.createBrowserContext": {"browserContextId": "ctx-new"},
+            "Target.createTarget": {"targetId": "t1"},
+            "Target.attachToTarget": {"sessionId": "s1"},
+        }
+        req = {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a", "browserContextId": "ctx-gone"}
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, _, _ = self.run_worker([self.hello, req], root, answers)
+            self.assertEqual(outbox[1]["result"]["browserContextId"], "ctx-new")
+
+    def test_open_disposes_new_context_on_create_target_or_attach_failure(self):
+        for fail_method in ("Target.createTarget", "Target.attachToTarget"):
+            with self.subTest(fail_method=fail_method), tempfile.TemporaryDirectory() as root:
+                answers = {
+                    **self.page,
+                    "Target.createBrowserContext": {"browserContextId": "ctx-rollback"},
+                    "Target.createTarget": RuntimeError("create failed") if fail_method == "Target.createTarget" else {"targetId": "t1"},
+                    "Target.attachToTarget": RuntimeError("attach failed") if fail_method == "Target.attachToTarget" else {"sessionId": "s1"},
+                    "Target.closeTarget": {"success": True},
+                    "Target.disposeBrowserContext": {},
+                }
+                _, outbox, calls, _ = self.run_worker(
+                    [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "temp"}],
+                    root,
+                    answers,
+                )
+                self.assertFalse(outbox[1]["ok"])
+                self.assertIn(("Target.disposeBrowserContext", None, {"browserContextId": "ctx-rollback"}), calls)
+
+    def test_open_does_not_dispose_reused_context_on_failure(self):
+        answers = {
+            **self.page,
+            "Target.createTarget": {"targetId": "t2"},
+            "Target.attachToTarget": RuntimeError("attach failed"),
+            "Target.getBrowserContexts": {"browserContextIds": ["ctx-shared"]},
+            "Target.closeTarget": {"success": True},
+            "Target.disposeBrowserContext": {},
+        }
+        req = {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a", "browserContextId": "ctx-shared"}
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker([self.hello, req], root, answers)
+            self.assertFalse(outbox[1]["ok"])
+            self.assertEqual([c for c in calls if c[0] == "Target.disposeBrowserContext"], [])
+
+    def test_open_skips_profile_of_for_isolated_host_tabs_and_validates_context_name(self):
+        answers = {
+            **self.page,
+            "Target.createBrowserContext": {"browserContextId": "ctx-host"},
+            "Target.createTarget": {"targetId": "t-host"},
+            "Target.attachToTarget": {"sessionId": "s-host"},
+        }
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(
+                [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT, "host": "desk", "isolatedContext": "clean"}],
+                root,
+                answers,
+            )
+            self.assertTrue(outbox[1]["ok"])
+            self.assertNotIn("profile", outbox[1]["result"])
+            self.assertEqual([c for c in calls if c[0] == "Page.navigate"], [])
+
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(
+                [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "bad name!"}],
+                root,
+                answers,
+            )
+            self.assertFalse(outbox[1]["ok"])
+            self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

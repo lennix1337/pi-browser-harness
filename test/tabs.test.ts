@@ -191,3 +191,31 @@ test('multiple stale local tabs on a dead loopback endpoint are all removed on E
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('TabRecord stores and preserves isolatedContext metadata across opened, used, and closeUnused', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'browser-tabs-isolated-'));
+  const closed: string[] = [];
+  const server = createServer((request, response) => {
+    closed.push(request.url!.replace('/json/close/', ''));
+    response.end('Target is closing');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const tab = tabId(99);
+  const file = join(dir, `${tab}.json`);
+  try {
+    const record = new TabRecord(dir);
+    record.opened(tab, { endpoint, url: 'https://example.com/start', isolatedContext: 'user-a' });
+    record.used(tab, 'https://example.com/next');
+    const saved = JSON.parse(await import('node:fs').then(fs => fs.readFileSync(file, 'utf8')));
+    assert.deepEqual(saved, { endpoint, url: 'https://example.com/next', isolatedContext: 'user-a' });
+    const aged = Date.now() / 1000 - CLOSE_AFTER_MS / 1000 - 1;
+    utimesSync(file, aged, aged);
+    assert.deepEqual(await record.closeUnused(), [tab]);
+    assert.deepEqual(closed, [tab]);
+    assert.equal(existsSync(file), false);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

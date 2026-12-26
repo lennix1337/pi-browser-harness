@@ -458,3 +458,120 @@ test('reconnect attaches a note naming cleared overrides on screenshot, exec, an
   assert.equal(st.isError, false);
   assert.match(st.value.note, /made again.*variables lost; prior overrides were lost\./);
 });
+
+test('open validates isolatedContext before dispatch and treats default as default context', async () => {
+  const { controller, calls } = fixture();
+  const invalid: unknown[] = [
+    { action: 'open', isolatedContext: '' },
+    { action: 'open', isolatedContext: 'user a' },
+    { action: 'open', isolatedContext: '../escape' },
+    { action: 'open', isolatedContext: 'user.a' },
+    { action: 'open', isolatedContext: 'a'.repeat(65) },
+    { action: 'open', isolatedContext: 42 },
+  ];
+  for (const args of invalid) {
+    const res = await controller.execute(args as Args);
+    assert.equal(res.isError, true, JSON.stringify(args));
+    assert.equal(res.value.status, 'invalid_input', JSON.stringify(args));
+  }
+  assert.equal(calls.length, 0);
+
+  const def = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'default' });
+  assert.equal(def.isError, false);
+  assert.equal(def.value.isolatedContext, undefined);
+  assert.equal(calls[0].isolatedContext, undefined);
+  assert.equal(calls[0].browserContextId, undefined);
+  assert.equal((await controller.execute({ action: 'status' })).value.contexts, undefined);
+});
+
+test('isolatedContext tracks browserContextId per (endpoint, name), surfaces status metadata, and disposes only on last tab close', async () => {
+  const calls: Request[] = [];
+  let seq = 0;
+  let ctxSeq = 0;
+  const controller = new Controller(async request => {
+    calls.push(request);
+    if (request.action === 'open') {
+      const target = `tab-${++seq}`;
+      const browserContextId = request.isolatedContext
+        ? (request.browserContextId ?? `ctx-${++ctxSeq}`)
+        : undefined;
+      return {
+        target,
+        session: `s-${seq}`,
+        ...(request.isolatedContext ? { isolatedContext: request.isolatedContext, browserContextId } : {}),
+      };
+    }
+    if (request.action === 'close') return { success: true };
+    return ok('done');
+  });
+
+  const a1 = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'user-a' });
+  assert.equal(a1.isError, false);
+  assert.equal(a1.value.isolatedContext, 'user-a');
+  assert.equal(calls[0].isolatedContext, 'user-a');
+  assert.equal(calls[0].browserContextId, undefined);
+
+  const a2 = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'user-a' });
+  assert.equal(a2.isError, false);
+  assert.equal(a2.value.isolatedContext, 'user-a');
+  assert.equal(calls[1].browserContextId, 'ctx-1');
+
+  const b1 = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'user-b' });
+  assert.equal(b1.isError, false);
+  assert.equal(calls[2].browserContextId, undefined);
+
+  const otherEndpoint = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9555', isolatedContext: 'user-a' });
+  assert.equal(otherEndpoint.isError, false);
+  assert.equal(calls[3].browserContextId, undefined);
+
+  const status = await controller.execute({ action: 'status' });
+  assert.deepEqual(status.value.contexts, {
+    'tab-1': 'user-a',
+    'tab-2': 'user-a',
+    'tab-3': 'user-b',
+    'tab-4': 'user-a',
+  });
+
+  const closeA1 = await controller.execute({ action: 'close', tab: 'tab-1' });
+  assert.equal(closeA1.isError, false);
+  assert.equal(calls[4].disposeBrowserContext, undefined);
+
+  const closeA2 = await controller.execute({ action: 'close', tab: 'tab-2' });
+  assert.equal(closeA2.isError, false);
+  assert.equal(calls[5].disposeBrowserContext, true);
+  assert.equal(calls[5].browserContextId, 'ctx-1');
+
+  const a3 = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'user-a' });
+  assert.equal(a3.isError, false);
+  assert.equal(calls[6].browserContextId, undefined);
+});
+
+test('host open with isolatedContext marks profile isolated and does not claim everyday logins', async () => {
+  const controller = new Controller(
+    async request => ({ target: 'tab-h', session: 's-h', isolatedContext: request.isolatedContext, browserContextId: 'ctx-h' }),
+    async () => true,
+    undefined,
+    async () => 'http://127.0.0.1:19222',
+  );
+  const res = await controller.execute({ action: 'open', host: 'desk', isolatedContext: 'signup-test' });
+  assert.equal(res.isError, false);
+  assert.equal(res.value.profile, 'isolated');
+  assert.equal(res.value.isolatedContext, 'signup-test');
+  assert.match(res.value.note, /isolated context "signup-test" on desk/);
+  assert.doesNotMatch(res.value.note, /logins of that profile/);
+});
+
+test('TAB_GONE on the last tab in an isolatedContext clears the cached browserContextId', async () => {
+  const calls: Request[] = [];
+  let seq = 0;
+  const controller = new Controller(async request => {
+    calls.push(request);
+    if (request.action === 'open') return { target: `t-${++seq}`, session: `s-${seq}`, isolatedContext: request.isolatedContext, browserContextId: `ctx-${seq}` };
+    throw new Error('{"code":-32602,"message":"No target with given id found"}');
+  });
+  await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'ephemeral' });
+  const gone = await controller.execute({ action: 'state', tab: 't-1' });
+  assert.equal(gone.isError, true);
+  await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'ephemeral' });
+  assert.equal(calls[2].browserContextId, undefined);
+});
