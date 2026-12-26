@@ -57,7 +57,7 @@ function run(testFile, change = () => {}) {
     const result = testFile.endsWith('.py')
       ? spawnSync(join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'), [testFile], { cwd: home, encoding: 'utf8', timeout: 30000 })
       : spawnSync(process.execPath, ['--import', 'tsx', '--test', testFile], { cwd: home, encoding: 'utf8', timeout: 30000 });
-    return { status: result.status, output: result.stdout + result.stderr };
+    return { status: result.status, output: result.error ? `${result.error.message}\n${result.stdout ?? ''}${result.stderr ?? ''}` : result.stdout + result.stderr };
   } finally { rmSync(home, { recursive: true, force: true }); }
 }
 function assertPassesWithoutMutation(testFile) {

@@ -468,7 +468,7 @@ class CloseAllTeardown(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][0], "Emulation.clearDeviceMetricsOverride")
             self.assertGreater(calls[0][1], 0.0)
-            self.assertLessEqual(calls[0][1], 0.4)
+            self.assertLessEqual(calls[0][1], 0.4 + 1e-9)
             # Local state is still cleared.
             self.assertIsNone(tab._viewport)
             self.assertEqual(tab._emulation, {})
