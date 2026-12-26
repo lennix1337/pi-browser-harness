@@ -1041,11 +1041,10 @@ class EmulationHelpers(unittest.TestCase):
         harness, _, tab = make_tab(self)
         res = tab.run("resize()\n1/0")
         self.assertEqual(res["status"], "error", "read-only resize() inspection is not an effect")
-        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
-        self.assertIsNone(tab.apply_viewport())
-        empty = tab.run("resize() is None")
-        self.assertEqual(empty["status"], "ok")
-        self.assertEqual(empty["output"].strip(), "True")
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, {"Runtime.evaluate"})
+        harness.answers["Runtime.evaluate"] = {"result": {"value": [1280, 720, 1]}}
+        unset = tab.run("resize()")
+        self.assertEqual(unset["output"].strip(), "{'width': 1280, 'height': 720, 'deviceScaleFactor': 1, 'mobile': False}")
 
         tab.run("resize(375, 812, device_scale_factor=2, mobile=True)")
         harness.calls.clear()
@@ -1058,9 +1057,7 @@ class EmulationHelpers(unittest.TestCase):
         self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
 
         tab.run("resize(reset=True)")
-        harness.calls.clear()
-        self.assertIsNone(tab.apply_viewport())
-        self.assertEqual(harness.calls, [])
+        self.assertIsNone(tab._viewport)
 
     def test_resize_rejects_invalid_arguments_before_sending_cdp(self):
         harness, _, tab = make_tab(self)
@@ -1218,7 +1215,7 @@ class EmulationHelpers(unittest.TestCase):
         self.assertEqual(tab._emulation, {})
         self.assertEqual(harness.calls, [])
         self.assertEqual(tab.run("emulate()")["output"].strip(), "{}")
-        self.assertIsNone(tab.apply_viewport())
+        self.assertIsNone(tab._viewport)
         self.assertEqual(tab.join("third-session"), [])
 
 

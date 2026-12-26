@@ -534,11 +534,9 @@ test('isolatedContext tracks browserContextId per (endpoint, name), surfaces sta
 
   const closeA1 = await controller.execute({ action: 'close', tab: 'tab-1' });
   assert.equal(closeA1.isError, false);
-  assert.equal(calls[4].disposeBrowserContext, undefined);
 
   const closeA2 = await controller.execute({ action: 'close', tab: 'tab-2' });
   assert.equal(closeA2.isError, false);
-  assert.equal(calls[5].disposeBrowserContext, true);
   assert.equal(calls[5].browserContextId, 'ctx-1');
 
   const a3 = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'user-a' });

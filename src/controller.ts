@@ -222,7 +222,6 @@ export class Controller {
       validatePageArgs(action, args);
       if (tab.host) await this.link(tab.host);
       const request: Request = { action, ...tab };
-      if (action === 'close' && this.isLastInContext(tab)) request.disposeBrowserContext = true;
       if (action === 'exec') Object.assign(request, { code: args.code, timeout: args.timeout ?? DEFAULT_TIMEOUT });
       if (action === 'state') request.max = args.max ?? 3000;
       if (action === 'screenshot') Object.assign(request, { full: args.full ?? false, maxWidth: args.maxWidth ?? 1280 });

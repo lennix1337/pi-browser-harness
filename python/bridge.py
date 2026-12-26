@@ -155,7 +155,6 @@ def profile_of(target, session):
 
 
 CLOSE_ALL_BUDGET = 1.5
-CLOSE_ALL_WORKERS = 8
 
 
 def rest(tab, deadline=None):
@@ -217,7 +216,6 @@ class Worker:
         self.router = None
         self.daemon = None
         self.contexts = {}
-        self.context_tabs = {}
 
     def _router(self):
         if self.router is None:
@@ -336,7 +334,6 @@ class Worker:
             raise
         if validated_context is not None and ctx_id is not None:
             self.contexts[validated_context] = ctx_id
-            self.context_tabs.setdefault(ctx_id, set()).add(target)
         return {
             "target": target,
             "session": session,
@@ -391,21 +388,11 @@ class Worker:
             tab.close()
         result = cdp("Target.closeTarget", targetId=target)
         ctx_id = request.get("browserContextId")
-        if ctx_id is None:
-            for candidate, targets in self.context_tabs.items():
-                if target in targets:
-                    ctx_id = candidate
-                    break
-        if ctx_id is not None:
-            remaining = self.context_tabs.get(ctx_id)
-            if remaining is not None:
-                remaining.discard(target)
-            if "disposeBrowserContext" in request:
-                should_dispose = bool(request["disposeBrowserContext"])
-            else:
-                should_dispose = not remaining
-            if should_dispose and isinstance(result, dict) and result.get("success") is True:
-                self.context_tabs.pop(ctx_id, None)
+        if ctx_id is not None and isinstance(result, dict) and result.get("success") is True:
+            # Ask the browser: it has every page of the context, this worker only what it opened since it started.
+            # The closed tab can still be listed for a moment.
+            if not any(info["type"] == "page" and info.get("browserContextId") == ctx_id and info["targetId"] != target
+                       for info in cdp("Target.getTargets")["targetInfos"]):
                 for name in [key for key, value in self.contexts.items() if value == ctx_id]:
                     self.contexts.pop(name, None)
                 with contextlib.suppress(Exception):
@@ -421,8 +408,9 @@ class Worker:
                 if len(tabs) == 1:
                     _close_tab(tabs[0], deadline)
                 elif len(tabs) > 1:
+                    # One thread per tab: a hung tab must not keep another from starting before the deadline.
                     pool = ThreadPoolExecutor(
-                        max_workers=min(CLOSE_ALL_WORKERS, len(tabs)),
+                        max_workers=len(tabs),
                         thread_name_prefix="pi-tab-close",
                     )
                     done_all = False

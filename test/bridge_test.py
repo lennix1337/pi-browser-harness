@@ -408,6 +408,8 @@ class OpenEmulation(Serve):
                 return {"data": "AAAA"}
             if method == "Accessibility.getFullAXTree":
                 return {"nodes": []}
+            if method == "Runtime.evaluate":
+                return {"result": {"value": [800, 600, 1]}}
             return {}
 
         def fake_send(request, response_timeout=5.0):
@@ -426,9 +428,9 @@ class OpenEmulation(Serve):
             self.assertTrue(shot["kept"])
             self.assertEqual(shot["cleared"], ["viewport", "emulation", "interception"])
 
-            second = worker.dispatch({"action": "exec", "target": "owned", "session": "s1", "code": "resize() is None"})
+            second = worker.dispatch({"action": "exec", "target": "owned", "session": "s1", "code": "resize()['width']"})
             self.assertEqual(second["cleared"], [])
-            self.assertEqual(second["output"].strip(), "True")
+            self.assertEqual(second["output"].strip(), "800")
 
             tab.apply_viewport(width=800, height=600)
             tab.ended = True
@@ -628,12 +630,38 @@ class CloseAllTeardown(unittest.TestCase):
                     elapsed = time.monotonic() - start
 
                     # Sequential would take count * 3 * 0.04s (0.96s for 8, 1.92s for 16).
-                    # Parallel with 8 workers runs 8 tabs in ~1 wave (~0.12s) and 16 tabs in ~2 waves (~0.24s).
+                    # Parallel runs every tab at once (~0.12s).
                     max_expected = 0.55 if count == 8 else 0.85
                     self.assertLess(elapsed, max_expected, f"{count} tabs took {elapsed:.3f}s")
                     self.assertEqual(worker.router.snapshot(), [])
                     self.assertIsNone(worker.router.thread)
                     self.assertEqual(threading.active_count(), baseline)
+
+    def test_close_all_reaches_the_ninth_tab_when_eight_others_hang(self):
+        import threading
+
+        unblock, frozen = threading.Event(), []
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if session_id != "s8":
+                unblock.wait(timeout=5.0)
+                return {}
+            if method == "Page.setWebLifecycleState":
+                frozen.append(session_id)
+            return {"result": {"value": "hidden"}}
+
+        with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", lambda request, response_timeout=5.0: {"events": []}):
+            worker = bridge.Worker(ENDPOINT, start_router=True)
+            for i in range(9):
+                worker.tab({"target": f"t{i}", "session": f"s{i}", "host": "remote"}, fresh=True)
+            try:
+                worker.close_all(budget=0.5)
+                self.assertEqual(frozen, ["s8"])
+            finally:
+                unblock.set()
+                for thread in threading.enumerate():
+                    if thread.name.startswith("pi-tab-close"):
+                        thread.join(timeout=2.0)
 
     def test_close_all_hung_tab_fails_fast_without_blocking_healthy_tabs_or_release_daemon(self):
         import threading
@@ -706,13 +734,15 @@ class IsolatedContext(Serve):
             "Target.attachToTarget": lambda params: {"sessionId": next(attached_sessions)},
             "Target.closeTarget": {"success": True},
             "Target.disposeBrowserContext": {},
+            "Target.getTargets": lambda params: {"targetInfos": next(listings)},
         }
+        listings = iter([[{"type": "page", "targetId": "t2", "browserContextId": "ctx-1"}], []])
         messages = [
             self.hello,
             {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a"},
             {"id": 2, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a"},
             {"id": 3, "action": "close", "endpoint": ENDPOINT, "target": "t1", "session": "s1", "browserContextId": "ctx-1"},
-            {"id": 4, "action": "close", "endpoint": ENDPOINT, "target": "t2", "session": "s2", "browserContextId": "ctx-1", "disposeBrowserContext": True},
+            {"id": 4, "action": "close", "endpoint": ENDPOINT, "target": "t2", "session": "s2", "browserContextId": "ctx-1"},
         ]
         with tempfile.TemporaryDirectory() as root:
             _, outbox, calls, _ = self.run_worker(messages, root, answers)
@@ -742,6 +772,25 @@ class IsolatedContext(Serve):
             self.assertEqual(outbox[1]["result"]["browserContextId"], "ctx-from-controller")
             self.assertEqual([c for c in calls if c[0] == "Target.createBrowserContext"], [])
             self.assertIn(("Target.createTarget", None, {"url": "about:blank", "background": True, "browserContextId": "ctx-from-controller"}), calls)
+
+    def test_close_after_worker_restart_keeps_a_context_that_still_has_a_page(self):
+        answers = {
+            **self.page,
+            "Target.getBrowserContexts": {"browserContextIds": ["ctx-1"]},
+            "Target.createTarget": {"targetId": "t2"},
+            "Target.attachToTarget": {"sessionId": "s2"},
+            "Target.closeTarget": {"success": True},
+            "Target.getTargets": {"targetInfos": [{"type": "page", "targetId": "t1", "browserContextId": "ctx-1"}]},
+        }
+        messages = [
+            self.hello,
+            {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a", "browserContextId": "ctx-1"},
+            {"id": 2, "action": "close", "endpoint": ENDPOINT, "target": "t2", "session": "s2", "browserContextId": "ctx-1"},
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(messages, root, answers)
+            self.assertTrue(outbox[2]["ok"])
+            self.assertEqual([c for c in calls if c[0] == "Target.disposeBrowserContext"], [])
 
     def test_open_replaces_a_remembered_context_that_the_browser_no_longer_has(self):
         answers = {

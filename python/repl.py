@@ -429,6 +429,8 @@ SELECTOR_MAX = 4096
 _ELEMENT_BOX_JS = r"""function() {
   const e = this.nodeType === Node.ELEMENT_NODE ? this : this.parentElement;
   if (!e || !e.isConnected) throw Error('Target detached');
+  // Capturing beyond the viewport does not scroll a panel: what it hides has to be scrolled into it.
+  e.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
   const r = e.getBoundingClientRect();
   if (!r.width || !r.height) throw Error('Target has zero size');
   let x = r.x, y = r.y;
@@ -1726,7 +1728,11 @@ class Tab:
     def apply_viewport(self, width=None, height=None, device_scale_factor=_UNSET, mobile=_UNSET, reset=False):
         spec = validate_viewport(width=width, height=height, device_scale_factor=device_scale_factor, mobile=mobile, reset=reset)
         if not spec:
-            return dict(self._viewport) if self._viewport is not None else None
+            if self._viewport is not None:
+                return dict(self._viewport)
+            size = self._read("Runtime.evaluate", expression="[innerWidth, innerHeight, devicePixelRatio]", returnByValue=True)
+            width, height, scale = size["result"]["value"]
+            return {"width": width, "height": height, "deviceScaleFactor": scale, "mobile": False}
         if spec.get("reset"):
             self.cdp("Emulation.clearDeviceMetricsOverride")
             self._viewport = None
