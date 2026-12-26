@@ -426,67 +426,6 @@ SCREENSHOT_MAX_WIDTH_MIN = 100
 SCREENSHOT_MAX_WIDTH_MAX = 4096
 SELECTOR_MAX = 4096
 
-_ELEMENT_BOX_JS = r"""function() {
-  const e = this.nodeType === Node.ELEMENT_NODE ? this : this.parentElement;
-  if (!e || !e.isConnected) throw Error('Target detached');
-  // Capturing beyond the viewport does not scroll a panel: what it hides has to be scrolled into it.
-  e.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
-  const r = e.getBoundingClientRect();
-  if (!r.width || !r.height) throw Error('Target has zero size');
-  let x = r.x, y = r.y, width = r.width, height = r.height, cut = false;
-  // An element larger than a panel or a frame is drawn only where that shows it: the rest of its box is its neighbours.
-  const keep = (left, top, right, bottom) => {
-    const l = Math.max(x, left), t = Math.max(y, top), w = Math.min(x + width, right) - l, h = Math.min(y + height, bottom) - t;
-    cut = cut || w < width - 1 || h < height - 1;
-    x = l; y = t; width = w; height = h;
-  };
-  // A transform scales the rect, not the client* and offset* lengths.
-  const scale = (n, b) => [n.offsetWidth ? b.width / n.offsetWidth : 1, n.offsetHeight ? b.height / n.offsetHeight : 1];
-  const panels = node => {
-    let position = getComputedStyle(node).position;
-    for (let p = node.parentElement; p && position !== 'fixed'; p = p.parentElement) {
-      const d = p.ownerDocument;
-      if (p === d.body || p === d.documentElement) return;
-      const s = getComputedStyle(p);
-      if (position === 'absolute' && s.position === 'static') continue;
-      position = s.position;
-      const b = p.getBoundingClientRect(), [kx, ky] = scale(p, b), left = b.x + p.clientLeft * kx, top = b.y + p.clientTop * ky;
-      if (s.overflowX !== 'visible') keep(left, -Infinity, left + p.clientWidth * kx, Infinity);
-      if (s.overflowY !== 'visible') keep(-Infinity, top, Infinity, top + p.clientHeight * ky);
-    }
-  };
-  panels(e);
-  let w = e.ownerDocument.defaultView;
-  while (w && w.frameElement) {
-    const f = w.frameElement, fr = f.getBoundingClientRect(), cs = getComputedStyle(f);
-    keep(0, 0, w.innerWidth, w.innerHeight);
-    const [kx, ky] = scale(f, fr);
-    x = fr.x + (f.clientLeft + parseFloat(cs.paddingLeft) + x) * kx;
-    y = fr.y + (f.clientTop + parseFloat(cs.paddingTop) + y) * ky;
-    width *= kx;
-    height *= ky;
-    panels(f);
-    w = w.parent;
-  }
-  if (width <= 0 || height <= 0) throw Error('Target is hidden by its scroll panel');
-  if (w) {
-    x += w.scrollX || 0;
-    y += w.scrollY || 0;
-  }
-  return {x, y, width, height, cut};
-}"""
-
-_SELECTOR_BOX_JS = (
-    r"""(sel) => {
-  const e = document.querySelector(sel);
-  if (!e) throw Error('No element matches selector: ' + sel);
-  return ("""
-    + _ELEMENT_BOX_JS
-    + r""").call(e);
-}"""
-)
-
-
 def validate_screenshot_args(
     full=False,
     max_width=1280,
@@ -1411,8 +1350,6 @@ class Tab:
             path = directory / f"{tab.target[:12]}-{int(time.time() * 1000)}.{ext}"
             path.write_bytes(base64.b64decode(shot["data"]))
             print(f"[screenshot] {path}")
-            if shot.get("cut"):
-                print("[screenshot] only the part of the element its panel shows; scroll the panel to capture the rest")
             return ax.Printed(str(path))
 
         def pdf(
@@ -1623,26 +1560,32 @@ class Tab:
         return self._finish("error", self._describe(failure)) if failure else self._finish("ok")
 
     def _element_box(self, id=None, selector=None):
+        """The page rectangle the screen shows for the element: its content quads, limited to the visible area."""
+        hint = "an element inside a cross-site iframe cannot be captured alone: use screenshot(full=True)"
         if id is not None:
-            resolved = self._read("DOM.resolveNode", backendNodeId=id)
-            object_id = (resolved.get("object") or {}).get("objectId")
+            object_id = (self._read("DOM.resolveNode", backendNodeId=id).get("object") or {}).get("objectId")
             if not object_id:
-                raise RuntimeError(f"Element [{id}] is detached or could not be resolved")
-            result = self._read("Runtime.callFunctionOn", objectId=object_id, functionDeclaration=_ELEMENT_BOX_JS, returnByValue=True)
+                raise RuntimeError(f"Element [{id}] is detached or could not be resolved; {hint}")
         else:
-            expr = f"({_SELECTOR_BOX_JS})({json.dumps(selector)})"
-            result = self._read("Runtime.evaluate", expression=expr, returnByValue=True)
-        if result.get("exceptionDetails"):
-            details = result["exceptionDetails"]
-            msg = (details.get("exception") or {}).get("description") or details.get("text", "exception")
-            raise RuntimeError(msg)
-        box = (result.get("result") or {}).get("value")
-        if not isinstance(box, dict):
-            raise RuntimeError("Element bounding box could not be measured")
-        x, y, width, height = box.get("x"), box.get("y"), box.get("width"), box.get("height")
-        if not all(_finite_number(v) for v in (x, y, width, height)) or width <= 0 or height <= 0:
+            result = self._read("Runtime.evaluate", expression=f"document.querySelector({json.dumps(selector)})")
+            details = result.get("exceptionDetails")
+            if details:
+                raise RuntimeError((details.get("exception") or {}).get("description") or details.get("text", "exception"))
+            object_id = (result.get("result") or {}).get("objectId")
+            if not object_id:
+                raise RuntimeError(f"No element matches selector: {selector}; {hint}")
+        self._read("DOM.scrollIntoViewIfNeeded", objectId=object_id)
+        quads = self._read("DOM.getContentQuads", objectId=object_id).get("quads")
+        if not quads:
             raise RuntimeError("Target has zero size")
-        return float(x), float(y), float(width), float(height), bool(box.get("cut"))
+        view = self._read("Page.getLayoutMetrics")["cssVisualViewport"]
+        xs, ys = [x for quad in quads for x in quad[::2]], [y for quad in quads for y in quad[1::2]]
+        left, top = max(min(xs), view["offsetX"]), max(min(ys), view["offsetY"])
+        width = min(max(xs), view["offsetX"] + view["clientWidth"]) - left
+        height = min(max(ys), view["offsetY"] + view["clientHeight"]) - top
+        if width <= 0 or height <= 0:
+            raise RuntimeError("Target is outside the visible page")
+        return left - view["offsetX"] + view["pageX"], top - view["offsetY"] + view["pageY"], width, height
 
     def screenshot(
         self,
@@ -1664,13 +1607,13 @@ class Tab:
             omit_background=omit_background,
         )
         if opts["id"] is not None or opts["selector"] is not None:
-            x, y, width, height, cut = self._element_box(id=opts["id"], selector=opts["selector"])
-            capture_beyond = True
+            x, y, width, height = self._element_box(id=opts["id"], selector=opts["selector"])
+            capture_beyond = False
         else:
             metrics = self._read("Page.getLayoutMetrics")
             viewport = metrics.get("cssVisualViewport") or {}
             content = metrics.get("cssContentSize") or {}
-            x, y, cut = 0.0, 0.0, False
+            x, y = 0.0, 0.0
             width = float(content.get("width") or viewport.get("clientWidth") or 1280) if opts["full"] else float(viewport.get("clientWidth") or 1280)
             height = float(content.get("height") or viewport.get("clientHeight") or 800) if opts["full"] else float(viewport.get("clientHeight") or 800)
             capture_beyond = bool(opts["full"])
@@ -1693,7 +1636,7 @@ class Tab:
                     self._read("Emulation.setDefaultBackgroundColorOverride")
         else:
             shot = self._capture(params)
-        return {"data": shot["data"], "format": opts["format"], "width": round(width * scale), "height": round(height * scale), "url": self._page_url(), **({"cut": True} if cut else {})}
+        return {"data": shot["data"], "format": opts["format"], "width": round(width * scale), "height": round(height * scale), "url": self._page_url()}
 
     def pdf(
         self,

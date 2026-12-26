@@ -111,11 +111,6 @@ export class Controller {
   constructor(private send: Transport, private alive: Probe = cdpAlive, private start?: Start, private link: Link = tunnel) {}
 
 
-  private tabContexts(): Record<string, string> | undefined {
-    const entries = [...this.tabs.entries()].filter(([, tab]) => tab.isolatedContext !== undefined).map(([id, tab]) => [id, tab.isolatedContext!] as const);
-    return entries.length ? Object.fromEntries(entries) : undefined;
-  }
-
   /** The browser context of an isolated tab, for the record that outlives this session. */
   contextOf(tabId: string): string | undefined {
     return this.tabs.get(tabId)?.browserContextId;
@@ -202,8 +197,7 @@ export class Controller {
       const stray = Object.keys(args).find(key => !accepted.includes(key));
       if (stray !== undefined) throw new Error(`Unknown field "${stray}" for ${action}; accepts: ${accepted.join(', ')}.`);
       if (action === 'status') {
-        const contexts = this.tabContexts();
-        return { value: { status: 'ok', ...installation(), tabs: [...this.tabs.keys()], ...(contexts ? { contexts } : {}), browsers: await this.browsers() }, isError: false };
+        return { value: { status: 'ok', ...installation(), tabs: [...this.tabs.keys()], browsers: await this.browsers() }, isError: false };
       }
       if (action === 'read') return { value: { status: 'ok', ...this.read(args) }, isError: false };
       if (signal?.aborted) throw new Error('Aborted before dispatch');

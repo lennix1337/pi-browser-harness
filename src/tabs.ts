@@ -67,7 +67,8 @@ export class TabRecord {
         for (const tab of kept) {
           const browserContextId = contexts.get(tab)!;
           const used = targetInfos.some(info => info.type === 'page' && info.browserContextId === browserContextId && !closed.includes(info.targetId));
-          if (!used && left.delete(browserContextId)) await call('Target.disposeBrowserContext', { browserContextId });
+          if (used) { this.defer(tab, now); continue; }
+          if (left.delete(browserContextId)) await call('Target.disposeBrowserContext', { browserContextId });
           this.forget(tab);
         }
       } finally { socket.close(); }

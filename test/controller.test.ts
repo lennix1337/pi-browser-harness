@@ -481,7 +481,6 @@ test('open validates isolatedContext before dispatch and treats default as defau
   assert.equal(def.value.isolatedContext, undefined);
   assert.equal(calls[0].isolatedContext, undefined);
   assert.equal(calls[0].browserContextId, undefined);
-  assert.equal((await controller.execute({ action: 'status' })).value.contexts, undefined);
 });
 
 test('isolatedContext tracks browserContextId per (endpoint, name), surfaces status metadata, and disposes only on last tab close', async () => {
@@ -524,13 +523,6 @@ test('isolatedContext tracks browserContextId per (endpoint, name), surfaces sta
   assert.equal(otherEndpoint.isError, false);
   assert.equal(calls[3].browserContextId, undefined);
 
-  const status = await controller.execute({ action: 'status' });
-  assert.deepEqual(status.value.contexts, {
-    'tab-1': 'user-a',
-    'tab-2': 'user-a',
-    'tab-3': 'user-b',
-    'tab-4': 'user-a',
-  });
 
   const closeA1 = await controller.execute({ action: 'close', tab: 'tab-1' });
   assert.equal(closeA1.isError, false);

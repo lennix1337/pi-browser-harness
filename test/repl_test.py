@@ -1220,40 +1220,17 @@ class EmulationHelpers(unittest.TestCase):
 
 
 class ScreenshotAndPdf(unittest.TestCase):
-    def test_element_screenshot_by_id_resolves_node_and_clips_beyond_viewport(self):
+    def test_element_screenshot_clips_the_content_quads_to_the_visible_page(self):
         harness, _, tab = make_tab(self)
         harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-42"}}
-        harness.answers["Runtime.callFunctionOn"] = {"result": {"value": {"x": 120.5, "y": 450.0, "width": 300, "height": 200}}}
+        harness.answers["DOM.getContentQuads"] = {"quads": [[100, 500, 400, 500, 400, 900, 100, 900]]}
+        harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 1000, "clientWidth": 800, "clientHeight": 600}}
         harness.answers["Page.captureScreenshot"] = {"data": "UE5H"}
-        shot = tab.screenshot(id=42, format="png", max_width=1280)
-        self.assertEqual(shot["format"], "png")
-        self.assertEqual(shot["width"], 300)
-        self.assertEqual(shot["height"], 200)
-        self.assertIn(("DOM.resolveNode", "owned-session", {"backendNodeId": 42}), harness.calls)
-        call_fn = [p for m, _, p in harness.calls if m == "Runtime.callFunctionOn"][0]
-        self.assertEqual(call_fn["objectId"], "obj-42")
-        self.assertIn("frameElement", call_fn["functionDeclaration"])
+        shot = tab.screenshot(id=42, format="png")
+        self.assertEqual((shot["width"], shot["height"]), (300, 100))
+        self.assertIn(("DOM.scrollIntoViewIfNeeded", "owned-session", {"objectId": "obj-42"}), harness.calls)
         capture = [p for m, _, p in harness.calls if m == "Page.captureScreenshot"][0]
-        self.assertEqual(capture["format"], "png")
-        self.assertNotIn("quality", capture)
-        self.assertTrue(capture["captureBeyondViewport"])
-        self.assertEqual(capture["clip"], {"x": 120.5, "y": 450.0, "width": 300.0, "height": 200.0, "scale": 1.0})
-
-    def test_element_screenshot_by_selector_and_webp_quality(self):
-        harness, _, tab = make_tab(self)
-        harness.answers["Runtime.evaluate"] = {"result": {"value": {"x": 10, "y": 20, "width": 2000, "height": 1000}}}
-        harness.answers["Page.captureScreenshot"] = {"data": "V0VCUA=="}
-        shot = tab.screenshot(selector="#hero .card", format="webp", quality=75, max_width=1000)
-        self.assertEqual(shot["format"], "webp")
-        self.assertEqual(shot["width"], 1000)
-        self.assertEqual(shot["height"], 500)
-        eval_call = [p for m, _, p in harness.calls if m == "Runtime.evaluate"][0]
-        self.assertIn('"#hero .card"', eval_call["expression"])
-        capture = [p for m, _, p in harness.calls if m == "Page.captureScreenshot"][0]
-        self.assertEqual(capture["format"], "webp")
-        self.assertEqual(capture["quality"], 75)
-        self.assertTrue(capture["captureBeyondViewport"])
-        self.assertAlmostEqual(capture["clip"]["scale"], 0.5)
+        self.assertEqual(capture["clip"], {"x": 100, "y": 1500, "width": 300, "height": 100, "scale": 1.0})
 
     def test_omit_background_sets_and_clears_override_even_on_failure(self):
         harness, _, tab = make_tab(self)
@@ -1301,7 +1278,7 @@ class ScreenshotAndPdf(unittest.TestCase):
             tab.screenshot(id=99)
 
         harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-1"}}
-        harness.answers["Runtime.callFunctionOn"] = {"result": {"value": {"x": 0, "y": 0, "width": 0, "height": 50}}}
+        harness.answers["DOM.getContentQuads"] = {"quads": []}
         with self.assertRaisesRegex(RuntimeError, "zero size"):
             tab.screenshot(id=99)
 

@@ -222,10 +222,6 @@ try {
   const isoA1 = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'user-a' })).details.tab;
   const isoA2 = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'user-a' })).details.tab;
   const isoB = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'user-b' })).details.tab;
-  const isoStatus = (await call('task-owner', { action: 'status' })).details;
-  assert.equal(isoStatus.contexts[isoA1], 'user-a');
-  assert.equal(isoStatus.contexts[isoA2], 'user-a');
-  assert.equal(isoStatus.contexts[isoB], 'user-b');
   await cell('task-owner', isoA1, `js("document.cookie='who=alice; path=/'; localStorage.setItem('who','alice')")`);
   await cell('task-owner', isoB, `js("document.cookie='who=bob; path=/'; localStorage.setItem('who','bob')")`);
   assert.deepEqual(await run('task-owner', isoA2, '({cookie:document.cookie,storage:localStorage.getItem("who")})'), { cookie: 'who=alice', storage: 'alice' }, 'two tabs in the same isolatedContext share cookies and localStorage');
@@ -246,14 +242,29 @@ try {
     return crashController.contextOf(crashTab!)!;
   };
   const context = await openSwept();
-  const panel = '<div style="height:100px;width:200px;overflow:auto"><div style="height:900px"></div><div id=low style="height:50px;width:100px"></div><div id=tall style="height:400px;width:100px"></div></div>';
-  await crashCell(`js(${JSON.stringify(`document.body.innerHTML = ${JSON.stringify(panel)}`)})`);
   assert.equal(await crashCell('print(resize()["width"] == js("Math.round(visualViewport.width)"))'), 'True\n');
-  assert.doesNotMatch(await crashCell('screenshot(selector="#low")'), /only the part/, 'a panel is scrolled to the element');
-  assert.match(await crashCell('screenshot(selector="#tall")'), /only the part/, 'an element larger than its panel is cut and says so');
-  await crashCell('js("document.body.firstElementChild.style.cssText += \';transform:scale(0.5);transform-origin:0 0\'")');
-  const half = await crashCell('import struct\np = screenshot(selector="#tall", format="png")\nprint(struct.unpack(">II", open(p, "rb").read(24)[16:]))');
-  assert.match(half, /\(50, 50\)/, 'a scaled panel is cut where it shows');
+  const red = 'width:100px;height:50px;background:rgb(255,0,0);border:0;padding:0;margin:0;display:block;color:transparent';
+  const button = (name: string) => `<body style=margin:7px><button style="${red}">${name}</button>`;
+  const framed = createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(button('Far')); });
+  await new Promise<void>(resolve => framed.listen(0, resolve));
+  const farPort = (framed.address() as any).port;
+  const html = `<div style=height:1500px></div><div id=plain style="${red}"></div>`
+    + `<div style="height:100px;width:200px;overflow:auto;transform:scale(0.5);transform-origin:0 0"><div style=height:900px></div><div id=inpanel style="${red}"></div></div>`
+    + `<iframe srcdoc='${button('Near')}'></iframe><iframe src="http://127.0.0.1:${farPort}/"></iframe><iframe src="http://localhost:${farPort}/"></iframe><div style=height:1500px></div>`;
+  await crashCell(`js(${JSON.stringify(`document.body.innerHTML = ${JSON.stringify(html)}`)})\nimport time\ntime.sleep(1)`);
+  const look = `import base64\ndef look(**target):\n    data = base64.b64encode(open(screenshot(format="png", **target), "rb").read()).decode()\n    print(js("(async () => { const i = new Image(); i.src = 'data:image/png;base64," + data + "'; await i.decode(); const c = new OffscreenCanvas(i.width, i.height).getContext('2d'); c.drawImage(i, 0, 0); return [i.width, i.height, ...[[1, 1], [i.width - 2, i.height - 2]].map(([x, y]) => c.getImageData(x, y, 1, 1).data[0] + '/' + c.getImageData(x, y, 1, 1).data[1])].join() })()"))`;
+  await crashCell(look);
+  assert.match(await crashCell('look(selector="#plain")'), /^100,50,255\/0,255\/0$/m, 'a plain element');
+  assert.match(await crashCell('look(selector="#inpanel")'), /^50,25,255\/0,255\/0$/m, 'an element in a scaled panel');
+  const framedState = await crashCell('print(state(max=8000))');
+  assert.equal(framedState.match(/button "Far"/g)?.length, 1, 'a cross-site frame gives no id, so nothing is measured in another page');
+  for (const name of ['Near', 'Far']) {
+    const id = nodeId(framedState, 'button', name);
+    assert.ok(id, framedState);
+    assert.match(await crashCell(`look(id=${id})`), /^100,50,255\/0,255\/0$/m, `an element in the ${name} iframe`);
+  }
+  framed.closeAllConnections();
+  framed.close();
   const record = new TabRecord(join(home, 'swept-tabs'));
   record.opened(crashTab!, { endpoint, url: base + '/form', context });
   assert.deepEqual(await record.closeUnused(Date.now() + CLOSE_AFTER_MS + 1000), [crashTab]);

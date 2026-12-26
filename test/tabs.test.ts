@@ -196,11 +196,12 @@ test('a closed tab keeps its record until the browser confirms its context is go
   const dir = mkdtempSync(join(tmpdir(), 'browser-tabs-context-'));
   const real = globalThis.WebSocket;
   let refuse = true;
+  let popup = true;
   globalThis.WebSocket = class extends EventTarget {
     constructor() { super(); setImmediate(() => this.dispatchEvent(new Event('open'))); }
     send(text: string) {
       const { method } = JSON.parse(text);
-      const result = method === 'Target.getTargets' ? { targetInfos: [] } : { browserContextIds: ['ctx'] };
+      const result = method === 'Target.getTargets' ? { targetInfos: popup ? [{ type: 'page', targetId: 'popup', browserContextId: 'ctx' }] : [] } : { browserContextIds: ['ctx'] };
       const data = JSON.stringify(method === 'Target.disposeBrowserContext' && refuse ? { error: { message: 'refused' } } : { result });
       setImmediate(() => this.dispatchEvent(new MessageEvent('message', { data })));
     }
@@ -215,9 +216,12 @@ test('a closed tab keeps its record until the browser confirms its context is go
     assert.ok(existsSync(file));
     const later = () => Date.now() + CLOSE_AFTER_MS + 1000;
     await record.closeUnused(later());
+    assert.ok(existsSync(file), 'a popup still uses the context');
+    popup = false;
+    await record.closeUnused(later() + CLOSE_AFTER_MS);
     assert.ok(existsSync(file), 'a refused disposal is asked again');
     refuse = false;
-    await record.closeUnused(later() + CLOSE_AFTER_MS);
+    await record.closeUnused(later() + 2 * CLOSE_AFTER_MS);
     assert.ok(!existsSync(file));
   } finally {
     globalThis.WebSocket = real;
