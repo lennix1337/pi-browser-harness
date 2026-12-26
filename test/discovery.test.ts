@@ -23,13 +23,6 @@ test('the tool definition stays compact: seven actions, one cell field, at most 
     assert.deepEqual(schema.properties.action.enum, ['status', 'open', 'exec', 'state', 'screenshot', 'close', 'read']);
     for (const gone of ['expression', 'node', 'text', 'filter', 'rules']) assert.equal(schema.properties[gone], undefined, gone);
     assert.ok(schema.properties.code && schema.properties.timeout);
-    assert.equal(schema.properties.viewport.type, 'object');
-    assert.equal(schema.properties.viewport.additionalProperties, false);
-    assert.deepEqual(schema.properties.viewport.required, ['width', 'height']);
-    assert.equal(schema.properties.viewport.properties.width.type, 'integer');
-    assert.equal(schema.properties.viewport.properties.height.type, 'integer');
-    assert.equal(schema.properties.viewport.properties.deviceScaleFactor.type, 'number');
-    assert.equal(schema.properties.viewport.properties.mobile.type, 'boolean');
   } finally { cleanup(); }
 });
 
