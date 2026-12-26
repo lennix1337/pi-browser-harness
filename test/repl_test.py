@@ -249,6 +249,81 @@ class Cells(unittest.TestCase):
                 self.assertEqual(tab.run(f"goto({url!r})")["status"], "error")
         self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
 
+    def test_back_and_forward_traverse_history_and_settle(self):
+        harness, _, tab = make_tab(self)
+        settles = []
+        tab.ax.settle = lambda cap_ms=800, quiet_ms=80, since=0: settles.append((cap_ms, since)) or {"why": "quiet"}
+        harness.answers["Page.getNavigationHistory"] = {
+            "currentIndex": 1,
+            "entries": [
+                {"id": 10, "url": "https://example.com/one"},
+                {"id": 20, "url": "https://example.com/two"},
+                {"id": 30, "url": "https://example.com/three"},
+            ],
+        }
+        back_res = tab.run("res = back(settle_ms=1200)\nassert str(res) == 'https://example.com/one'")
+        self.assertEqual(back_res["status"], "ok", back_res.get("error"))
+        self.assertIn("[ok] back https://example.com/one", back_res["output"])
+        self.assertIn('[1] button "Save"', back_res["output"])
+        nav_calls = [p for m, _, p in harness.calls if m == "Page.navigateToHistoryEntry"]
+        self.assertEqual(nav_calls, [{"entryId": 10}])
+        self.assertEqual(settles[-1][0], 1200)
+
+        fwd_res = tab.run("res = forward(settle_ms=900)\nassert str(res) == 'https://example.com/three'")
+        self.assertEqual(fwd_res["status"], "ok", fwd_res.get("error"))
+        self.assertIn("[ok] forward https://example.com/three", fwd_res["output"])
+        self.assertIn('[1] button "Save"', fwd_res["output"])
+        nav_calls = [p for m, _, p in harness.calls if m == "Page.navigateToHistoryEntry"]
+        self.assertEqual(nav_calls, [{"entryId": 10}, {"entryId": 30}])
+        self.assertEqual(settles[-1][0], 900)
+
+    def test_back_and_forward_errors_at_bounds_and_empty_history_leave_effect_false(self):
+        cases = [
+            ("back()", {"currentIndex": 0, "entries": [{"id": 1, "url": "https://example.com/"}]}),
+            ("forward()", {"currentIndex": 0, "entries": [{"id": 1, "url": "https://example.com/"}]}),
+            ("back()", {"currentIndex": -1, "entries": []}),
+            ("forward()", {"currentIndex": -1, "entries": []}),
+            ("back()", {"currentIndex": 0, "entries": []}),
+            ("forward()", {"currentIndex": 1, "entries": [{"id": 1, "url": "https://example.com/a"}, {"id": 2, "url": "https://example.com/b"}]}),
+        ]
+        for code, history in cases:
+            with self.subTest(code=code, history=history):
+                harness, _, tab = make_tab(self)
+                harness.answers["Page.getNavigationHistory"] = history
+                res = tab.run(code)
+                self.assertEqual(res["status"], "error")
+                self.assertFalse(tab.effect)
+                self.assertNotIn("Page.navigateToHistoryEntry", harness.methods())
+                self.assertIn("Page.getNavigationHistory", harness.methods())
+
+    def test_reload_default_and_ignore_cache_true_and_invalid_arg(self):
+        harness, _, tab = make_tab(self)
+        settles = []
+        tab.ax.settle = lambda cap_ms=800, quiet_ms=80, since=0: settles.append((cap_ms, since)) or {"why": "quiet"}
+
+        default_res = tab.run("r = reload()\nassert str(r) == 'reload'")
+        self.assertEqual(default_res["status"], "ok", default_res.get("error"))
+        self.assertIn("[ok] reload\n", default_res["output"])
+        self.assertIn('[1] button "Save"', default_res["output"])
+
+        hard_res = tab.run("r = reload(ignore_cache=True, settle_ms=1500)\nassert str(r) == 'reload'")
+        self.assertEqual(hard_res["status"], "ok", hard_res.get("error"))
+        self.assertIn("[ok] reload (ignore_cache=True)", hard_res["output"])
+        self.assertIn('[1] button "Save"', hard_res["output"])
+
+        reload_calls = [p for m, _, p in harness.calls if m == "Page.reload"]
+        self.assertEqual(reload_calls, [{"ignoreCache": False}, {"ignoreCache": True}])
+        self.assertEqual(settles[-1][0], 1500)
+
+        for bad in ["1", "0", "'true'", "None"]:
+            with self.subTest(bad=bad):
+                bad_harness, _, bad_tab = make_tab(self)
+                res = bad_tab.run(f"reload(ignore_cache={bad})")
+                self.assertEqual(res["status"], "error")
+                self.assertIn("ValueError", res["error"])
+                self.assertFalse(bad_tab.effect)
+                self.assertEqual(set(bad_harness.methods()) - {"Target.getTargetInfo"}, set())
+
     def test_upload_needs_existing_files(self):
         _, _, tab = make_tab(self)
         self.assertEqual(tab.run("upload(4, '/definitely/not/here.txt')")["status"], "error")
@@ -1233,6 +1308,33 @@ class ScreenshotAndPdf(unittest.TestCase):
         capture = [p for m, _, p in harness.calls if m == "Page.captureScreenshot"][0]
         self.assertEqual(capture["clip"], {"x": 100, "y": 1500, "width": 300, "height": 100, "scale": 1.0})
         self.assertEqual((capture["format"], capture["quality"]), ("webp", 75))
+
+    def test_viewport_screenshot_uses_visual_viewport_scroll_offsets(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["Page.getLayoutMetrics"] = {
+            "cssVisualViewport": {"pageX": 120, "pageY": 1200.5, "clientWidth": 1000, "clientHeight": 800},
+            "cssContentSize": {"width": 2000, "height": 3000},
+        }
+        harness.answers["Page.captureScreenshot"] = {"data": "AAAA"}
+        tab.screenshot(full=False, max_width=1280)
+        capture = [p for m, _, p in harness.calls if m == "Page.captureScreenshot"][-1]
+        self.assertFalse(capture["captureBeyondViewport"])
+        self.assertEqual((capture["clip"]["x"], capture["clip"]["y"]), (120.0, 1200.5))
+
+        tab.screenshot(full=True, max_width=1280)
+        full_capture = [p for m, _, p in harness.calls if m == "Page.captureScreenshot"][-1]
+        self.assertTrue(full_capture["captureBeyondViewport"])
+        self.assertEqual((full_capture["clip"]["x"], full_capture["clip"]["y"]), (0.0, 0.0))
+
+    def test_viewport_screenshot_defaults_missing_scroll_offsets_to_zero(self):
+        for viewport in ({"clientWidth": 800, "clientHeight": 600}, {"pageX": None, "pageY": None, "clientWidth": 800, "clientHeight": 600}):
+            with self.subTest(viewport=viewport):
+                harness, _, tab = make_tab(self)
+                harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": viewport}
+                harness.answers["Page.captureScreenshot"] = {"data": "AAAA"}
+                tab.screenshot(full=False, max_width=1280)
+                capture = [p for m, _, p in harness.calls if m == "Page.captureScreenshot"][-1]
+                self.assertEqual((capture["clip"]["x"], capture["clip"]["y"]), (0.0, 0.0))
 
     def test_omit_background_sets_and_clears_override_even_on_failure(self):
         harness, _, tab = make_tab(self)

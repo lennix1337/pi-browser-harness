@@ -81,7 +81,7 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
   });
   pi.registerTool({
     name: 'browser_harness', label: 'Browser Harness',
-    description: 'Browser. open: tab. exec: Python cell. Helpers: goto(u) state() click(id) type(id,t) press(k) scroll(dy) upload(id,p) js(e) webmcp_tools() webmcp_call(name, args) wait_for(x) wait_for_network_idle() network(**criteria) network_detail(id) network_body(id) intercept(r) intercept_status() intercept_stop() dialog(a) resize(w,h) emulate(**o) styles(id,selector,computed_properties,page,page_size) screenshot() pdf() cdp(m,**p). See skill.',
+    description: 'Browser. open: tab. exec: Python cell. Helpers: goto(u) back() forward() reload(ignore_cache=False) state() click(id) type(id,t) press(k) scroll(dy) upload(id,p) js(e) webmcp_tools() webmcp_call(name, args) wait_for(x) wait_for_network_idle() network(**criteria) network_detail(id) network_body(id) intercept(r) intercept_status() intercept_stop() dialog(a) resize(w,h) emulate(**o) styles(id,sel,**o) screenshot() pdf() cdp(m,**p). read: output. See skill.',
     parameters: Type.Object({
       action: Type.Optional(Type.Unsafe<string>({ type: 'string', enum: ['status', 'open', 'exec', 'state', 'screenshot', 'close', 'read'], default: 'status', description: 'action' })),
       endpoint: Type.Optional(Type.String({ description: 'CDP (browser.json)' })),
