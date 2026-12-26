@@ -4,7 +4,6 @@ Every request runs the same checks first: loopback endpoint, no redirects, adver
 self-healing of the upstream daemon under the startup lock. The cell runtime itself is in repl.py. No CLI exec or
 active-tab helpers.
 """
-from concurrent.futures import ThreadPoolExecutor, wait
 import contextlib
 import hashlib
 import json
@@ -13,6 +12,7 @@ import re
 from pathlib import Path
 import signal
 import sys
+import threading
 import time
 from urllib.error import URLError
 from urllib.parse import urlparse
@@ -377,7 +377,8 @@ class Worker:
                 result = tab.state(max=request.get("max", 3000))
             else:
                 result = tab.screenshot(full=bool(request.get("full")), max_width=request.get("maxWidth", 1280))
-        return {**result, "session": tab.session, "kept": kept, "cleared": cleared}  # another session than asked: the tab was attached again
+        # Another session than asked: the tab was attached again. The controller keeps `overrides` to name them after a lost worker.
+        return {**result, "session": tab.session, "kept": kept, "cleared": cleared, "overrides": tab.overrides()}
 
     def close_tab(self, request):
         """Closing needs the target, not a live session, so a tab whose session ended can still be closed."""
@@ -405,24 +406,14 @@ class Worker:
             try:
                 tabs = self.router.snapshot()
                 deadline = time.monotonic() + max(0.0, budget)
-                if len(tabs) == 1:
-                    _close_tab(tabs[0], deadline)
-                elif len(tabs) > 1:
-                    # One thread per tab: a hung tab must not keep another from starting before the deadline.
-                    pool = ThreadPoolExecutor(
-                        max_workers=len(tabs),
-                        thread_name_prefix="pi-tab-close",
-                    )
-                    done_all = False
-                    try:
-                        futures = {pool.submit(_close_tab, tab, deadline): tab for tab in tabs}
-                        _, not_done = wait(futures, timeout=max(0.0, deadline - time.monotonic()))
-                        done_all = not not_done
-                        for future in not_done:
-                            future.cancel()
-                            self.router.unregister(futures[future].session)
-                    finally:
-                        pool.shutdown(wait=done_all, cancel_futures=not done_all)
+                # One daemon thread per tab: a hung one neither delays the others nor keeps the process alive at exit.
+                closing = [(threading.Thread(target=_close_tab, args=(tab, deadline), name="pi-tab-close", daemon=True), tab) for tab in tabs]
+                for thread, _ in closing:
+                    thread.start()
+                for thread, tab in closing:
+                    thread.join(max(0.0, deadline - time.monotonic()))
+                    if thread.is_alive():
+                        self.router.unregister(tab.session)
             finally:
                 self.router.stop()
 

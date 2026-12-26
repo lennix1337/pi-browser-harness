@@ -433,19 +433,42 @@ _ELEMENT_BOX_JS = r"""function() {
   e.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
   const r = e.getBoundingClientRect();
   if (!r.width || !r.height) throw Error('Target has zero size');
-  let x = r.x, y = r.y;
+  let x = r.x, y = r.y, width = r.width, height = r.height, cut = false;
+  // An element larger than a panel or a frame is drawn only where that shows it: the rest of its box is its neighbours.
+  const keep = (left, top, right, bottom) => {
+    const l = Math.max(x, left), t = Math.max(y, top), w = Math.min(x + width, right) - l, h = Math.min(y + height, bottom) - t;
+    cut = cut || w < width - 1 || h < height - 1;
+    x = l; y = t; width = w; height = h;
+  };
+  const panels = node => {
+    let position = getComputedStyle(node).position;
+    for (let p = node.parentElement; p && position !== 'fixed'; p = p.parentElement) {
+      const d = p.ownerDocument;
+      if (p === d.body || p === d.documentElement) return;
+      const s = getComputedStyle(p);
+      if (position === 'absolute' && s.position === 'static') continue;
+      position = s.position;
+      const b = p.getBoundingClientRect(), left = b.x + p.clientLeft, top = b.y + p.clientTop;
+      if (s.overflowX !== 'visible') keep(left, -Infinity, left + p.clientWidth, Infinity);
+      if (s.overflowY !== 'visible') keep(-Infinity, top, Infinity, top + p.clientHeight);
+    }
+  };
+  panels(e);
   let w = e.ownerDocument.defaultView;
   while (w && w.frameElement) {
     const f = w.frameElement, fr = f.getBoundingClientRect(), cs = getComputedStyle(f);
+    keep(0, 0, w.innerWidth, w.innerHeight);
     x += fr.x + f.clientLeft + parseFloat(cs.paddingLeft);
     y += fr.y + f.clientTop + parseFloat(cs.paddingTop);
+    panels(f);
     w = w.parent;
   }
+  if (width <= 0 || height <= 0) throw Error('Target is hidden by its scroll panel');
   if (w) {
     x += w.scrollX || 0;
     y += w.scrollY || 0;
   }
-  return {x, y, width: r.width, height: r.height};
+  return {x, y, width, height, cut};
 }"""
 
 _SELECTOR_BOX_JS = (
@@ -952,21 +975,18 @@ class Tab:
 
     def join(self, session):
         """The same tab on a new session, with the cells' variables."""
-        cleared = []
-        if self._viewport is not None:
-            cleared.append("viewport")
-        if self._emulation:
-            cleared.append("emulation")
-        if self.interceptor is not None:
-            cleared.append("interception")
-        self._cleared = list(dict.fromkeys([*self._cleared, *cleared]))
+        self._cleared = list(dict.fromkeys([*self._cleared, *self.overrides()]))
         self.stop_interceptor()
         self._viewport = None
         self._emulation.clear()
         self.router.unregister(self.session)
         self.session, self.ended, self.inflight = session, False, {}
         self.router.register(self)
-        return cleared
+
+    def overrides(self):
+        """What this worker holds on the tab and a new session starts without."""
+        active = {"viewport": self._viewport is not None, "emulation": bool(self._emulation), "interception": self.interceptor is not None}
+        return [name for name, on in active.items() if on]
 
     def take_cleared(self):
         cleared, self._cleared = self._cleared, []
@@ -1386,6 +1406,8 @@ class Tab:
             path = directory / f"{tab.target[:12]}-{int(time.time() * 1000)}.{ext}"
             path.write_bytes(base64.b64decode(shot["data"]))
             print(f"[screenshot] {path}")
+            if shot.get("cut"):
+                print("[screenshot] only the part of the element its panel shows; scroll the panel to capture the rest")
             return ax.Printed(str(path))
 
         def pdf(
@@ -1615,7 +1637,7 @@ class Tab:
         x, y, width, height = box.get("x"), box.get("y"), box.get("width"), box.get("height")
         if not all(_finite_number(v) for v in (x, y, width, height)) or width <= 0 or height <= 0:
             raise RuntimeError("Target has zero size")
-        return float(x), float(y), float(width), float(height)
+        return float(x), float(y), float(width), float(height), bool(box.get("cut"))
 
     def screenshot(
         self,
@@ -1637,13 +1659,13 @@ class Tab:
             omit_background=omit_background,
         )
         if opts["id"] is not None or opts["selector"] is not None:
-            x, y, width, height = self._element_box(id=opts["id"], selector=opts["selector"])
+            x, y, width, height, cut = self._element_box(id=opts["id"], selector=opts["selector"])
             capture_beyond = True
         else:
             metrics = self._read("Page.getLayoutMetrics")
             viewport = metrics.get("cssVisualViewport") or {}
             content = metrics.get("cssContentSize") or {}
-            x, y = 0.0, 0.0
+            x, y, cut = 0.0, 0.0, False
             width = float(content.get("width") or viewport.get("clientWidth") or 1280) if opts["full"] else float(viewport.get("clientWidth") or 1280)
             height = float(content.get("height") or viewport.get("clientHeight") or 800) if opts["full"] else float(viewport.get("clientHeight") or 800)
             capture_beyond = bool(opts["full"])
@@ -1666,7 +1688,7 @@ class Tab:
                     self._read("Emulation.setDefaultBackgroundColorOverride")
         else:
             shot = self._capture(params)
-        return {"data": shot["data"], "format": opts["format"], "width": round(width * scale), "height": round(height * scale), "url": self._page_url()}
+        return {"data": shot["data"], "format": opts["format"], "width": round(width * scale), "height": round(height * scale), "url": self._page_url(), **({"cut": True} if cut else {})}
 
     def pdf(
         self,
@@ -1730,8 +1752,8 @@ class Tab:
         if not spec:
             if self._viewport is not None:
                 return dict(self._viewport)
-            size = self._read("Runtime.evaluate", expression="[innerWidth, innerHeight, devicePixelRatio]", returnByValue=True)
-            width, height, scale = size["result"]["value"]
+            expression = "[Math.round(visualViewport.width), Math.round(visualViewport.height), devicePixelRatio]"  # a pinch zoom shrinks it
+            width, height, scale = self._read("Runtime.evaluate", expression=expression, returnByValue=True)["result"]["value"]
             return {"width": width, "height": height, "deviceScaleFactor": scale, "mobile": False}
         if spec.get("reset"):
             self.cdp("Emulation.clearDeviceMetricsOverride")

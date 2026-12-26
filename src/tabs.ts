@@ -8,7 +8,7 @@ export const CLOSE_AFTER_MS = 24 * 60 * 60_000;
 
 const ID = /^[0-9A-F]{32}$/;
 const CLOSE_CONCURRENCY = 5;
-type Entry = { endpoint: string; host?: string; url?: string };
+type Entry = { endpoint: string; host?: string; url?: string; context?: string };
 
 async function runBounded<T>(items: T[], limit: number, work: (item: T) => Promise<void>) {
   let next = 0;
@@ -40,6 +40,36 @@ export class TabRecord {
     return this.request(origin + path, { signal: AbortSignal.timeout(5000), redirect: 'error' });
   }
 
+  /** The bridge's check when it closes a tab: an isolated context the browser shows no other page in is disposed. */
+  private async dispose(origin: string, contexts: Set<string>, closed: string[]) {
+    if (!contexts.size) return;
+    try {
+      const { webSocketDebuggerUrl } = await (await this.ask(origin, '/json/version')).json() as { webSocketDebuggerUrl: string };
+      const socket = new WebSocket(webSocketDebuggerUrl);
+      let id = 0;
+      const next = (type: 'open' | 'message') => new Promise<any>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('timeout')), 5000);
+        socket.addEventListener(type, event => { clearTimeout(timer); resolve(event); }, { once: true });
+        socket.addEventListener('error', () => { clearTimeout(timer); reject(new Error('socket')); }, { once: true });
+      });
+      const call = async (method: string, params = {}) => {
+        const reply = next('message');
+        socket.send(JSON.stringify({ id: ++id, method, params }));
+        return JSON.parse((await reply).data).result;
+      };
+      try {
+        await next('open');
+        const { targetInfos } = await call('Target.getTargets') as { targetInfos: { type: string; targetId: string; browserContextId?: string }[] };
+        for (const browserContextId of contexts) {
+          if (targetInfos.some(info => info.type === 'page' && info.browserContextId === browserContextId && !closed.includes(info.targetId))) continue;
+          await call('Target.disposeBrowserContext', { browserContextId });
+        }
+      } finally { socket.close(); }
+    } catch {
+      // external: A browser that stopped answering takes its contexts with it when it ends.
+    }
+  }
+
   opened(tab: string, entry: Entry) {
     if (!ID.test(tab)) return;
     mkdirSync(this.dir, { recursive: true });
@@ -61,10 +91,12 @@ export class TabRecord {
     try { names = readdirSync(this.dir); } catch { return []; }
     const remote = new Map<string, { tab: string; url: string }[]>();
     const local = new Map<string, string[]>();
+    const contexts = new Map<string, string>();
     for (const tab of names.map(name => name.replace(/\.json$/, '')).filter(name => ID.test(name))) {
       try {
         if (now - statSync(this.file(tab)).mtimeMs < CLOSE_AFTER_MS) continue;
         const entry = this.entry(tab);
+        if (entry.context) contexts.set(tab, entry.context);
         if (entry.host) {
           const group = remote.get(entry.host) ?? [];
           group.push({ tab, url: entry.url ?? 'about:blank' });
@@ -114,6 +146,7 @@ export class TabRecord {
         if (closed) { this.closed(tab); done.push(tab); }
         else this.defer(tab, now);
       });
+      await this.dispose(origin, new Set(toClose.filter(tab => done.includes(tab)).flatMap(tab => contexts.get(tab) ?? [])), done);
     }
 
     for (const [origin, tabs] of local) {
@@ -130,6 +163,7 @@ export class TabRecord {
           else this.defer(tab, now);
         }
       });
+      if (!gone) await this.dispose(origin, new Set(tabs.filter(tab => done.includes(tab)).flatMap(tab => contexts.get(tab) ?? [])), done);
     }
 
     return done;

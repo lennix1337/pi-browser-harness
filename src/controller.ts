@@ -101,7 +101,7 @@ const BROWSER_GONE = /Connection refused|WinError 10061/i;
 // external: A lost worker destroys its tab cell namespaces.
 const WORKER_LOST = /Deadline exceeded|Aborted|worker|Bridge|exited/i;
 export class Controller {
-  private tabs = new Map<string, { endpoint: string; target: string; session: string; host?: string; isolatedContext?: string; browserContextId?: string }>();
+  private tabs = new Map<string, { endpoint: string; target: string; session: string; host?: string; isolatedContext?: string; browserContextId?: string; overrides?: string[] }>();
   private contexts = new Map<string, string>();
   private receipts = new Map<string, string>();
   /** When each running tab last had an action. A resting tab has no entry. */
@@ -116,21 +116,14 @@ export class Controller {
     return entries.length ? Object.fromEntries(entries) : undefined;
   }
 
-  private isLastInContext(tab: { endpoint: string; target: string; isolatedContext?: string }): boolean {
-    if (!tab.isolatedContext) return false;
-    for (const [id, other] of this.tabs) {
-      if (id !== tab.target && other.endpoint === tab.endpoint && other.isolatedContext === tab.isolatedContext) return false;
-    }
-    return true;
+  /** The browser context of an isolated tab, for the record that outlives this session. */
+  contextOf(tabId: string): string | undefined {
+    return this.tabs.get(tabId)?.browserContextId;
   }
 
   private releaseTab(tabId: string) {
-    const owned = this.tabs.get(tabId);
     this.tabs.delete(tabId);
     this.awake.delete(tabId);
-    if (owned?.isolatedContext && this.isLastInContext(owned)) {
-      this.contexts.delete(contextKey(owned.endpoint, owned.isolatedContext));
-    }
   }
 
   private async browsers() {
@@ -235,14 +228,15 @@ export class Controller {
         return { value: { status: 'ok', tab: args.tab }, isError: false };
       }
       if (action === 'screenshot') {
-        const reconnected = this.joined(args.tab!, result);
+        const note = this.rejoined(args.tab!, result);
         if (typeof result?.data !== 'string' || result.data.length > 6 * 1024 * 1024) throw new Error('Screenshot missing or exceeds 6 MiB.');
         return { value: { status: 'ok', tab: args.tab, ...(result.url ? { url: result.url } : {}), format: 'jpeg', width: result.width, height: result.height,
-          ...(reconnected ? { note: this.reconnectNote(result) } : {}) },
+          ...(note ? { note } : {}) },
           image: result.data, mimeType: 'image/jpeg', isError: false };
       }
       const outcome = this.cell(args.tab!, result);
-      if (this.joined(args.tab!, result)) outcome.value.note = this.reconnectNote(result);
+      const note = this.rejoined(args.tab!, result);
+      if (note) outcome.value.note = note;
       return outcome;
     } catch (error) {
       // external: A tab already closed in Chromium must be released locally to avoid a stale ownership slot.
@@ -282,16 +276,16 @@ export class Controller {
   }
 
 
-  /** Whether the bridge had to attach to the tab again, because its connection to the browser had ended. */
-  private joined(tab: string, result: any): boolean {
+  /** The note for a tab the bridge had to attach to again, because its connection to the browser had ended. */
+  private rejoined(tab: string, result: any): string | undefined {
     const owned = this.tabs.get(tab);
-    if (!owned || typeof result?.session !== 'string' || result.session === owned.session) return false;
+    if (!owned) return undefined;
+    const names = (list: unknown) => Array.isArray(list) ? list.filter((item): item is string => typeof item === 'string' && item.length > 0) : [];
+    const before = owned.overrides ?? [];
+    if (Array.isArray(result?.overrides)) owned.overrides = names(result.overrides);
+    if (typeof result?.session !== 'string' || result.session === owned.session) return undefined;
     owned.session = result.session;
-    return true;
-  }
-
-  private reconnectNote(result: any): string {
-    const cleared = Array.isArray(result?.cleared) ? result.cleared.filter((item: unknown): item is string => typeof item === 'string' && item.length > 0) : [];
+    const cleared = names(result.cleared).length || result.kept ? names(result.cleared) : before;
     const base = `The connection to this tab had ended and was made again: same tab and page, variables ${result?.kept ? 'kept' : 'lost'}`;
     if (cleared.length) return `${base}; cleared overrides: ${cleared.join(', ')}.`;
     if (!result?.kept) return `${base}; prior overrides were lost.`;
@@ -343,6 +337,7 @@ export class Controller {
       ...away,
       ...(isolatedContext ? { isolatedContext } : {}),
       ...(browserContextId ? { browserContextId } : {}),
+      overrides: [...(result.viewport ? ['viewport'] : []), ...(result.colorScheme ? ['emulation'] : [])],
     });
     const tab = result.target;
     this.awake.set(tab, Date.now());

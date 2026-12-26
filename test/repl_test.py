@@ -1205,8 +1205,7 @@ class EmulationHelpers(unittest.TestCase):
         closed = []
         tab.interceptor = types.SimpleNamespace(close=lambda: closed.append(True))
         harness.calls.clear()
-        cleared = tab.join("reconnected-session")
-        self.assertEqual(cleared, ["viewport", "emulation", "interception"])
+        tab.join("reconnected-session")
         self.assertEqual(tab.take_cleared(), ["viewport", "emulation", "interception"])
         self.assertEqual(tab.take_cleared(), [])
         self.assertEqual(closed, [True])
@@ -1216,7 +1215,8 @@ class EmulationHelpers(unittest.TestCase):
         self.assertEqual(harness.calls, [])
         self.assertEqual(tab.run("emulate()")["output"].strip(), "{}")
         self.assertIsNone(tab._viewport)
-        self.assertEqual(tab.join("third-session"), [])
+        tab.join("third-session")
+        self.assertEqual(tab.take_cleared(), [])
 
 
 class ScreenshotAndPdf(unittest.TestCase):

@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { BridgeSession } from '../src/bridge-worker.ts';
 import { installation } from '../src/client.ts';
 import { Controller } from '../src/controller.ts';
+import { CLOSE_AFTER_MS, TabRecord } from '../src/tabs.ts';
 import { load } from './loader.ts';
 
 const home = mkdtempSync(join(process.env.RUNNER_TEMP ?? tmpdir(), 'pi-browser-real-'));
@@ -237,6 +238,25 @@ try {
   assert.deepEqual(await run('task-owner', isoAReopened, '({cookie:document.cookie,storage:localStorage.getItem("who")})'), { cookie: '', storage: null }, 'reopening isolatedContext after closing its last tab starts clean');
   await call('task-owner', { action: 'close', tab: isoAReopened });
   await call('task-owner', { action: 'close', tab: isoB });
+
+  const openSwept = async () => {
+    const reply = await crashController.execute({ action: 'open', endpoint, url: base + '/form', isolatedContext: 'swept' });
+    assert.equal(reply.isError, false, JSON.stringify(reply.value));
+    crashTab = reply.value.tab!;
+    return crashController.contextOf(crashTab!)!;
+  };
+  const context = await openSwept();
+  const panel = '<div style="height:100px;width:200px;overflow:auto"><div style="height:900px"></div><div id=low style="height:50px;width:100px"></div><div id=tall style="height:400px;width:100px"></div></div>';
+  await crashCell(`js(${JSON.stringify(`document.body.innerHTML = ${JSON.stringify(panel)}`)})`);
+  assert.equal(await crashCell('print(resize()["width"] == js("Math.round(visualViewport.width)"))'), 'True\n');
+  assert.doesNotMatch(await crashCell('screenshot(selector="#low")'), /only the part/, 'a panel is scrolled to the element');
+  assert.match(await crashCell('screenshot(selector="#tall")'), /only the part/, 'an element larger than its panel is cut and says so');
+  const record = new TabRecord(join(home, 'swept-tabs'));
+  record.opened(crashTab!, { endpoint, url: base + '/form', context });
+  assert.deepEqual(await record.closeUnused(Date.now() + CLOSE_AFTER_MS + 1000), [crashTab]);
+  assert.notEqual(await openSwept(), context, 'the daily cleanup disposed the context its tab left empty');
+  assert.equal((await crashController.execute({ action: 'close', tab: crashTab })).isError, false);
+  crashTab = undefined;
 
   const image = await call('task-owner', { action: 'screenshot', tab: mainTab });
   const jpeg = image.content.find((block: any) => block.type === 'image');

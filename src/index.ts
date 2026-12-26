@@ -114,7 +114,7 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
       const result = await controller.execute(params, signal, text => update?.({ content: [{ type: 'text', text: text.length > 1500 ? `...${text.slice(-1500)}` : text }], details: { status: 'running' } }));
       if (busy) used();
       const { tab, endpoint, host, url } = result.value;
-      if (params.action === 'open' && tab) opened.opened(tab, { endpoint, host, url });
+      if (params.action === 'open' && tab) opened.opened(tab, { endpoint, host, url, context: controller.contextOf(tab) });
       else if (params.action === 'close' && !result.isError) opened.closed(params.tab!);
       else if (busy && params.tab) opened.used(params.tab, url);
       const content: ({ type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string })[] = [{ type: 'text', text: render(result.value) }];

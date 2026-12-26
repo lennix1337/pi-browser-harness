@@ -657,6 +657,8 @@ class CloseAllTeardown(unittest.TestCase):
             try:
                 worker.close_all(budget=0.5)
                 self.assertEqual(frozen, ["s8"])
+                hung = [thread for thread in threading.enumerate() if thread.name == "pi-tab-close"]
+                self.assertTrue(hung and all(thread.daemon for thread in hung), "a hung close must not hold the process at exit")
             finally:
                 unblock.set()
                 for thread in threading.enumerate():

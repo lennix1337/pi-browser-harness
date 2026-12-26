@@ -456,7 +456,7 @@ test('reconnect attaches a note naming cleared overrides on screenshot, exec, an
 
   const st = await controller.execute({ action: 'state', tab: 'owned' });
   assert.equal(st.isError, false);
-  assert.match(st.value.note, /made again.*variables lost; prior overrides were lost\./);
+  assert.match(st.value.note, /made again.*variables lost; cleared overrides: viewport, emulation\./);
 });
 
 test('open validates isolatedContext before dispatch and treats default as default context', async () => {
@@ -541,7 +541,7 @@ test('isolatedContext tracks browserContextId per (endpoint, name), surfaces sta
 
   const a3 = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'user-a' });
   assert.equal(a3.isError, false);
-  assert.equal(calls[6].browserContextId, undefined);
+  assert.equal(calls[6].browserContextId, 'ctx-1', 'the bridge asks the browser whether it still exists');
 });
 
 test('host open with isolatedContext marks profile isolated and does not claim everyday logins', async () => {
@@ -557,19 +557,4 @@ test('host open with isolatedContext marks profile isolated and does not claim e
   assert.equal(res.value.isolatedContext, 'signup-test');
   assert.match(res.value.note, /isolated context "signup-test" on desk/);
   assert.doesNotMatch(res.value.note, /logins of that profile/);
-});
-
-test('TAB_GONE on the last tab in an isolatedContext clears the cached browserContextId', async () => {
-  const calls: Request[] = [];
-  let seq = 0;
-  const controller = new Controller(async request => {
-    calls.push(request);
-    if (request.action === 'open') return { target: `t-${++seq}`, session: `s-${seq}`, isolatedContext: request.isolatedContext, browserContextId: `ctx-${seq}` };
-    throw new Error('{"code":-32602,"message":"No target with given id found"}');
-  });
-  await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'ephemeral' });
-  const gone = await controller.execute({ action: 'state', tab: 't-1' });
-  assert.equal(gone.isError, true);
-  await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'ephemeral' });
-  assert.equal(calls[2].browserContextId, undefined);
 });
