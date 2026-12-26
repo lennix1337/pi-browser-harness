@@ -101,7 +101,7 @@ const BROWSER_GONE = /Connection refused|WinError 10061/i;
 // external: A lost worker destroys its tab cell namespaces.
 const WORKER_LOST = /Deadline exceeded|Aborted|worker|Bridge|exited/i;
 export class Controller {
-  private tabs = new Map<string, { endpoint: string; target: string; session: string; host?: string; isolatedContext?: string; browserContextId?: string; overrides?: string[] }>();
+  private tabs = new Map<string, { endpoint: string; target: string; session: string; host?: string; browserContextId?: string; overrides?: string[] }>();
   private contexts = new Map<string, string>();
   private receipts = new Map<string, string>();
   /** When each running tab last had an action. A resting tab has no entry. */
@@ -330,7 +330,6 @@ export class Controller {
       target: result.target,
       session: result.session,
       ...away,
-      ...(isolatedContext ? { isolatedContext } : {}),
       ...(browserContextId ? { browserContextId } : {}),
       overrides: [...(result.viewport ? ['viewport'] : []), ...(result.colorScheme ? ['emulation'] : [])],
     });

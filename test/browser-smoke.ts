@@ -265,6 +265,29 @@ try {
   }
   framed.closeAllConnections();
   framed.close();
+  await crashCell('screenshot(selector="#plain")');
+  const clear = await crashCell('import base64\np = screenshot(omit_background=True)\nprint(p[-4:], js("(async () => { const i = new Image(); i.src = \'data:image/png;base64," + base64.b64encode(open(p, \'rb\').read()).decode() + "\'; await i.decode(); const c = new OffscreenCanvas(i.width, i.height).getContext(\'2d\'); c.drawImage(i, 0, 0); return c.getImageData(1, 1, 1, 1).data[3] })()"))');
+  assert.match(clear, /^\.png 0$/m, 'omit_background alone gives a PNG with a transparent corner');
+
+  const openPopup = async () => {
+    const reply = await crashController.execute({ action: 'open', endpoint, url: base + '/form', isolatedContext: 'popup' });
+    assert.equal(reply.isError, false, JSON.stringify(reply.value));
+    crashTab = reply.value.tab!;
+  };
+  const sweptTab = crashTab!;
+  await openPopup();
+  const pageCount = async () => (await (await fetch(endpoint + '/json/list')).json() as { type: string }[]).filter(target => target.type === 'page').length;
+  const pagesBefore = await pageCount();
+  await crashCell(`cdp('Runtime.evaluate', userGesture=True, expression="document.cookie='who=carol; path=/'; window.open('/form').eval('setTimeout(() => close(), 2000)')")`);
+  assert.equal(await pageCount(), pagesBefore + 1, 'the pop-up opened');
+  assert.equal((await crashController.execute({ action: 'close', tab: crashTab })).isError, false);
+  await new Promise(resolve => setTimeout(resolve, 4000));
+  assert.equal(await pageCount(), pagesBefore - 1, 'the tab was closed and the pop-up closed itself');
+  await openPopup();
+  assert.equal(await crashCell('print(repr(js("document.cookie")))'), "''\n", 'a context left with no page is not reused');
+  assert.equal((await crashController.execute({ action: 'close', tab: crashTab })).isError, false);
+  crashTab = sweptTab;
+
   const record = new TabRecord(join(home, 'swept-tabs'));
   record.opened(crashTab!, { endpoint, url: base + '/form', context });
   assert.deepEqual(await record.closeUnused(Date.now() + CLOSE_AFTER_MS + 1000), [crashTab]);

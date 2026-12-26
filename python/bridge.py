@@ -207,6 +207,14 @@ def wake(tab):
     tab.router.set_resting(tab.session, False)
 
 
+def _has_page(context_id, closed=None):
+    """Ask the browser: it has every page of the context, this worker only what it opened since it started."""
+    from browser_harness.helpers import cdp
+
+    return any(info["type"] == "page" and info.get("browserContextId") == context_id and info["targetId"] != closed
+               for info in cdp("Target.getTargets")["targetInfos"])
+
+
 class Worker:
     """The tabs of one endpoint and the cell runtime behind them."""
 
@@ -295,6 +303,11 @@ class Worker:
             ctx_id = browser_context_id or self.contexts.get(validated_context)
             # A remembered context ends with its browser, which can come back on the same endpoint.
             if ctx_id and ctx_id not in cdp("Target.getBrowserContexts")["browserContextIds"]:
+                ctx_id = None
+            # One with no page left (its pop-up closed itself) still holds the old login.
+            elif ctx_id and not _has_page(ctx_id):
+                with contextlib.suppress(Exception):
+                    cdp("Target.disposeBrowserContext", browserContextId=ctx_id)
                 ctx_id = None
             if not ctx_id:
                 ctx_id = cdp("Target.createBrowserContext")["browserContextId"]
@@ -389,11 +402,9 @@ class Worker:
         result = cdp("Target.closeTarget", targetId=target)
         ctx_id = request.get("browserContextId")
         if ctx_id is not None and isinstance(result, dict) and result.get("success") is True:
-            # Ask the browser: it has every page of the context, this worker only what it opened since it started.
             # The closed tab can still be listed for a moment. A failure here is left to the daily cleanup.
             with contextlib.suppress(Exception):
-                if not any(info["type"] == "page" and info.get("browserContextId") == ctx_id and info["targetId"] != target
-                           for info in cdp("Target.getTargets")["targetInfos"]):
+                if not _has_page(ctx_id, closed=target):
                     cdp("Target.disposeBrowserContext", browserContextId=ctx_id)
                     for name in [key for key, value in self.contexts.items() if value == ctx_id]:
                         self.contexts.pop(name, None)

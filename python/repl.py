@@ -431,7 +431,7 @@ def validate_screenshot_args(
     max_width=1280,
     id=None,
     selector=None,
-    format="jpeg",
+    format=None,
     quality=None,
     omit_background=False,
 ):
@@ -447,6 +447,12 @@ def validate_screenshot_args(
         raise ValueError("screenshot() accepts either id or selector, not both")
     if full and (id is not None or selector is not None):
         raise ValueError("screenshot(full=True) cannot be combined with id or selector")
+    if not isinstance(omit_background, bool):
+        raise ValueError("screenshot(omit_background=...) must be a boolean")
+    if format is None:
+        format = "png" if omit_background else "jpeg"
+    elif omit_background and format == "jpeg":
+        raise ValueError("screenshot(omit_background=True) needs format 'png' or 'webp': JPEG has no transparency")
     if not isinstance(format, str) or format not in SCREENSHOT_FORMATS:
         raise ValueError("screenshot(format=...) must be 'jpeg', 'png', or 'webp'")
     if quality is not None:
@@ -454,8 +460,6 @@ def validate_screenshot_args(
             raise ValueError("screenshot(quality=...) is not supported for png format")
         if isinstance(quality, bool) or not isinstance(quality, int) or not 0 <= quality <= 100:
             raise ValueError("screenshot(quality=...) must be an integer in 0..100")
-    if not isinstance(omit_background, bool):
-        raise ValueError("screenshot(omit_background=...) must be a boolean")
     return {
         "full": full,
         "max_width": max_width,
@@ -1331,7 +1335,7 @@ class Tab:
             max_width=1280,
             id=None,
             selector=None,
-            format="jpeg",
+            format=None,
             quality=None,
             omit_background=False,
         ):
@@ -1574,8 +1578,12 @@ class Tab:
             object_id = (result.get("result") or {}).get("objectId")
             if not object_id:
                 raise RuntimeError(f"No element matches selector: {selector}; {hint}")
-        self._read("DOM.scrollIntoViewIfNeeded", objectId=object_id)
-        quads = self._read("DOM.getContentQuads", objectId=object_id).get("quads")
+        try:
+            self._read("DOM.scrollIntoViewIfNeeded", objectId=object_id)
+            quads = self._read("DOM.getContentQuads", objectId=object_id).get("quads")
+        finally:
+            with contextlib.suppress(Exception):
+                self._read("Runtime.releaseObject", objectId=object_id)
         if not quads:
             raise RuntimeError("Target has zero size")
         view = self._read("Page.getLayoutMetrics")["cssVisualViewport"]
@@ -1593,7 +1601,7 @@ class Tab:
         max_width=1280,
         id=None,
         selector=None,
-        format="jpeg",
+        format=None,
         quality=None,
         omit_background=False,
     ):

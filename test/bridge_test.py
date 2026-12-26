@@ -766,6 +766,7 @@ class IsolatedContext(Serve):
         answers = {
             **self.page,
             "Target.getBrowserContexts": {"browserContextIds": ["ctx-from-controller"]},
+            "Target.getTargets": {"targetInfos": [{"type": "page", "targetId": "t1", "browserContextId": "ctx-from-controller"}]},
             "Target.createTarget": {"targetId": "t2"},
             "Target.attachToTarget": {"sessionId": "s2"},
         }
@@ -802,6 +803,21 @@ class IsolatedContext(Serve):
         with tempfile.TemporaryDirectory() as root:
             _, outbox, _, _ = self.run_worker(messages, root, answers)
             self.assertEqual(outbox[1]["result"], {"success": True})
+
+    def test_open_replaces_a_remembered_context_with_no_page_left(self):
+        answers = {
+            **self.page,
+            "Target.getBrowserContexts": {"browserContextIds": ["ctx-old"]},
+            "Target.getTargets": {"targetInfos": []},
+            "Target.disposeBrowserContext": RuntimeError("refused"),
+            "Target.createBrowserContext": {"browserContextId": "ctx-new"},
+            "Target.createTarget": {"targetId": "t1"},
+            "Target.attachToTarget": {"sessionId": "s1"},
+        }
+        messages = [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "a", "browserContextId": "ctx-old"}]
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, _, _ = self.run_worker(messages, root, answers)
+            self.assertEqual(outbox[1]["result"]["browserContextId"], "ctx-new")
 
     def test_open_replaces_a_remembered_context_that_the_browser_no_longer_has(self):
         answers = {

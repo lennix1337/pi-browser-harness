@@ -1226,18 +1226,22 @@ class ScreenshotAndPdf(unittest.TestCase):
         harness.answers["DOM.getContentQuads"] = {"quads": [[100, 500, 400, 500, 400, 900, 100, 900]]}
         harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 1000, "clientWidth": 800, "clientHeight": 600}}
         harness.answers["Page.captureScreenshot"] = {"data": "UE5H"}
-        shot = tab.screenshot(id=42, format="png")
+        shot = tab.screenshot(id=42, format="webp", quality=75)
         self.assertEqual((shot["width"], shot["height"]), (300, 100))
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-42"}), harness.calls)
         self.assertIn(("DOM.scrollIntoViewIfNeeded", "owned-session", {"objectId": "obj-42"}), harness.calls)
         capture = [p for m, _, p in harness.calls if m == "Page.captureScreenshot"][0]
         self.assertEqual(capture["clip"], {"x": 100, "y": 1500, "width": 300, "height": 100, "scale": 1.0})
+        self.assertEqual((capture["format"], capture["quality"]), ("webp", 75))
 
     def test_omit_background_sets_and_clears_override_even_on_failure(self):
         harness, _, tab = make_tab(self)
         harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"clientWidth": 800, "clientHeight": 600}}
         harness.answers["Page.captureScreenshot"] = {"data": "UE5H"}
-        shot = tab.screenshot(format="png", omit_background=True)
+        shot = tab.screenshot(omit_background=True)
         self.assertEqual(shot["format"], "png")
+        with self.assertRaisesRegex(ValueError, "no transparency"):
+            tab.screenshot(format="jpeg", omit_background=True)
         bg_calls = [p for m, _, p in harness.calls if m == "Emulation.setDefaultBackgroundColorOverride"]
         self.assertEqual(bg_calls, [{"color": {"r": 0, "g": 0, "b": 0, "a": 0}}, {}])
 
