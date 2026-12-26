@@ -5,7 +5,8 @@ import { OutOfReach, tunnel } from './tunnel.ts';
 export type Viewport = { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean };
 export type ColorScheme = 'light' | 'dark' | 'no-preference';
 export type Args = { action?: string; endpoint?: string; host?: string; tab?: string; url?: string; viewport?: Viewport; colorScheme?: ColorScheme; isolatedContext?: string;
-  code?: string; timeout?: number; max?: number; full?: boolean; maxWidth?: number; receipt?: string; offset?: number; limit?: number };
+  code?: string; timeout?: number; max?: number; query?: string; regex?: boolean; context?: number; target?: number | string; depth?: number; boxes?: boolean;
+  full?: boolean; maxWidth?: number; receipt?: string; offset?: number; limit?: number };
 export type Progress = (text: string) => void;
 export type Transport = (request: Request, signal?: AbortSignal, progress?: Progress) => Promise<any>;
 export type Probe = (origin: string) => Promise<boolean>;
@@ -16,7 +17,7 @@ export type Outcome = { value: Record<string, any>; image?: string; mimeType?: s
 
 const fields: Record<string, string[]> = {
   status: ['action'], open: ['action', 'endpoint', 'host', 'url', 'viewport', 'colorScheme', 'isolatedContext'], exec: ['action', 'tab', 'code', 'timeout'],
-  state: ['action', 'tab', 'max'], screenshot: ['action', 'tab', 'full', 'maxWidth'], close: ['action', 'tab'],
+  state: ['action', 'tab', 'max', 'query', 'regex', 'context', 'target', 'depth', 'boxes'], screenshot: ['action', 'tab', 'full', 'maxWidth'], close: ['action', 'tab'],
   read: ['action', 'receipt', 'offset', 'limit'],
 };
 
@@ -80,7 +81,25 @@ function validatePageArgs(action: string, args: Args) {
     if (typeof args.code !== 'string' || !args.code.trim() || args.code.length > MAX_CODE) throw new Error(`Supply code (1..${MAX_CODE} characters) for the cell.`);
     if (args.timeout !== undefined && !(typeof args.timeout === 'number' && args.timeout >= 1 && args.timeout <= MAX_TIMEOUT)) throw new Error(`timeout is seconds, 1..${MAX_TIMEOUT} (default ${DEFAULT_TIMEOUT}).`);
   }
-  if (action === 'state' && args.max !== undefined && !integer(args.max, 100, 20000)) throw new Error('max is a character budget, 100..20000 (default 3000).');
+  if (action === 'state') {
+    if (args.max !== undefined && !integer(args.max, 100, 20000)) throw new Error('max is a character budget, 100..20000 (default 3000).');
+    if (args.query !== undefined && (typeof args.query !== 'string' || !args.query.length || args.query.length > 512)) {
+      throw new Error('query must be a non-empty string of 1..512 characters.');
+    }
+    if (args.regex !== undefined && typeof args.regex !== 'boolean') throw new Error('regex must be true or false.');
+    if (args.regex === true) {
+      if (args.query === undefined) throw new Error('regex: true requires a non-empty query string.');
+      try { new RegExp(args.query); } catch (err) { throw new Error(`Invalid regular expression: ${(err as Error).message}`); }
+    }
+    if (args.context !== undefined && !integer(args.context, 0, 20)) throw new Error('context must be an integer, 0..20 (default 2).');
+    if (args.target !== undefined) {
+      const validId = integer(args.target, 1, 2147483647);
+      const validSelector = typeof args.target === 'string' && args.target.trim().length > 0 && args.target.length <= 512;
+      if (!validId && !validSelector) throw new Error('target must be a positive element ID or a non-empty CSS selector (1..512 chars).');
+    }
+    if (args.depth !== undefined && !integer(args.depth, 0, 64)) throw new Error('depth must be a non-negative integer, 0..64.');
+    if (args.boxes !== undefined && typeof args.boxes !== 'boolean') throw new Error('boxes must be true or false.');
+  }
   if (action === 'screenshot') {
     if (args.full !== undefined && typeof args.full !== 'boolean') throw new Error('full must be true or false.');
     if (args.maxWidth !== undefined && !integer(args.maxWidth, 100, 4096)) throw new Error('maxWidth is pixels, 100..4096 (default 1280).');
@@ -210,7 +229,15 @@ export class Controller {
       if (tab.host) await this.link(tab.host);
       const request: Request = { action, ...tab };
       if (action === 'exec') Object.assign(request, { code: args.code, timeout: args.timeout ?? DEFAULT_TIMEOUT });
-      if (action === 'state') request.max = args.max ?? 3000;
+      if (action === 'state') {
+        request.max = args.max ?? 3000;
+        if (args.query !== undefined) request.query = args.query;
+        if (args.regex !== undefined) request.regex = args.regex;
+        if (args.context !== undefined) request.context = args.context;
+        if (args.target !== undefined) request.scope = args.target;
+        if (args.depth !== undefined) request.depth = args.depth;
+        if (args.boxes !== undefined) request.boxes = args.boxes;
+      }
       if (action === 'screenshot') Object.assign(request, { full: args.full ?? false, maxWidth: args.maxWidth ?? 1280 });
       if (action !== 'close' && !this.awake.has(args.tab!)) request.wake = true;
       dispatched = true;

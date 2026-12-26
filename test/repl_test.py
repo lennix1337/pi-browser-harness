@@ -1347,5 +1347,220 @@ class ScreenshotAndPdf(unittest.TestCase):
             tab.pdf()
 
 
+def _ax_node(node_id, role, name="", backend_id=None, child_ids=None, parent_id=None, ignored=False, props=None, value=None):
+    node = {"nodeId": node_id, "role": {"value": role}, "name": {"value": name}, "ignored": ignored}
+    if backend_id is not None:
+        node["backendDOMNodeId"] = backend_id
+    if child_ids is not None:
+        node["childIds"] = child_ids
+    if parent_id is not None:
+        node["parentId"] = parent_id
+    if props is not None:
+        node["properties"] = [{"name": k, "value": {"value": v}} for k, v in props.items()]
+    if value is not None:
+        node["value"] = {"value": value}
+    return node
+
+
+class SnapshotQueries(unittest.TestCase):
+    def _build_large_page_nodes(self):
+        nodes = [
+            _ax_node("root", "RootWebArea", "Dashboard", child_ids=["main"]),
+            _ax_node("main", "main", "", child_ids=[]),
+        ]
+        main_children = []
+        next_bid = 100
+        for i in range(120):
+            sec_id = f"sec-{i}"
+            h_id = f"h-{i}"
+            btn_id = f"b-{i}"
+            p_id = f"p-{i}"
+            t_id = f"t-{i}"
+            main_children.append(sec_id)
+            if i == 60:
+                nodes.extend([
+                    _ax_node(sec_id, "region", "Billing Settings", child_ids=[h_id, p_id, btn_id], parent_id="main"),
+                    _ax_node(h_id, "heading", "Billing & Invoices", child_ids=[], parent_id=sec_id, props={"level": 2}),
+                    _ax_node(p_id, "paragraph", "", child_ids=[t_id], parent_id=sec_id),
+                    _ax_node(t_id, "StaticText", "Manage your monthly subscription and payment method.", parent_id=p_id),
+                    _ax_node(btn_id, "button", "Update Billing Card", backend_id=777, parent_id=sec_id),
+                ])
+            else:
+                nodes.extend([
+                    _ax_node(sec_id, "section", "", child_ids=[h_id, p_id, btn_id], parent_id="main"),
+                    _ax_node(h_id, "heading", f"Section {i} Overview", child_ids=[], parent_id=sec_id, props={"level": 2}),
+                    _ax_node(p_id, "paragraph", "", child_ids=[t_id], parent_id=sec_id),
+                    _ax_node(t_id, "StaticText", f"Filler description for dashboard item {i} with extra padding text to exceed 12000 characters.", parent_id=p_id),
+                    _ax_node(btn_id, "button", f"Open Item {i}", backend_id=next_bid, parent_id=sec_id),
+                ])
+                next_bid += 1
+        nodes[1]["childIds"] = main_children
+        return nodes
+
+    def test_find_searches_full_tree_over_12000_chars_with_context_and_paths(self):
+        harness, _, tab = make_tab(self)
+        nodes = self._build_large_page_nodes()
+        full_size = sum(len(str(n)) for n in nodes)
+        self.assertGreater(full_size, 12000)
+        harness.answers["Accessibility.getFullAXTree"] = {"nodes": nodes}
+        harness.answers["Page.getFrameTree"] = {"frameTree": {"frame": {"id": "main"}, "childFrames": []}}
+
+        res = tab.run('find("Update Billing Card", context=1)')
+        self.assertEqual(res["status"], "ok")
+        out = res["output"]
+        self.assertIn('[777] button "Update Billing Card"', out)
+        self.assertIn("Manage your monthly subscription", out)
+        self.assertIn('path: main > region "Billing Settings" > ## Billing & Invoices', out)
+        self.assertEqual(tab.ax.last.get(777), ("button", "Update Billing Card"))
+
+        regex_res = tab.run('find(r"Update\\s+Billing\\s+Card", regex=True, context=1)')
+        self.assertEqual(regex_res["status"], "ok")
+        self.assertIn('[777] button "Update Billing Card"', regex_res["output"])
+
+    def test_find_ast_return_versus_print_and_webmcp_injection(self):
+        harness, _, tab = make_tab(self)
+        nodes = [
+            _ax_node("root", "RootWebArea", "Shop", child_ids=["h1", "b1"]),
+            _ax_node("h1", "heading", "Cart", parent_id="root", props={"level": 1}),
+            _ax_node("b1", "button", "Checkout Now", backend_id=55, parent_id="root"),
+        ]
+        harness.answers["Accessibility.getFullAXTree"] = {"nodes": nodes}
+        harness.answers["Page.getFrameTree"] = {"frameTree": {"frame": {"id": "main"}, "childFrames": []}}
+
+        orig_cdp = harness.cdp
+
+        def custom_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate" and "modelContext" in params.get("expression", ""):
+                return {"result": {"value": [{"name": "checkout_cart", "description": "", "inputSchema": {}}]}}
+            return orig_cdp(method, session_id=session_id, _response_timeout=_response_timeout, **params)
+
+        with patch.object(harness.helpers, "cdp", custom_cdp):
+            printed = tab.run('find("Checkout")')
+            self.assertEqual(printed["status"], "ok")
+            self.assertIn("webmcp: checkout_cart", printed["output"])
+            self.assertIn('[55] button "Checkout Now"', printed["output"])
+
+            captured = tab.run('s = find("Checkout")\nlen(s) > 0')
+            self.assertEqual(captured["status"], "ok")
+            self.assertEqual(captured["output"].strip(), "True")
+
+    def test_state_target_id_and_selector_scoping_with_depth_cap(self):
+        harness, _, tab = make_tab(self)
+        nodes = [
+            _ax_node("root", "RootWebArea", "App", child_ids=["nav", "modal_wrap"]),
+            _ax_node("nav", "navigation", "Top", child_ids=["nav_link"], parent_id="root"),
+            _ax_node("nav_link", "link", "Home", backend_id=10, parent_id="nav"),
+            _ax_node("modal_wrap", "generic", "", backend_id=200, ignored=True, child_ids=["dlg"], parent_id="root"),
+            _ax_node("dlg", "dialog", "Confirm Delete", backend_id=201, child_ids=["dlg_btn", "deep_box"], parent_id="modal_wrap"),
+            _ax_node("dlg_btn", "button", "Confirm", backend_id=202, parent_id="dlg"),
+            _ax_node("deep_box", "section", "", child_ids=["deep_btn"], parent_id="dlg"),
+            _ax_node("deep_btn", "button", "Nested Deep", backend_id=203, parent_id="deep_box"),
+        ]
+        harness.answers["Accessibility.getFullAXTree"] = {"nodes": nodes}
+        harness.answers["Page.getFrameTree"] = {"frameTree": {"frame": {"id": "main"}, "childFrames": []}}
+
+        scoped_id = tab.run("state(target=201, depth=1)")
+        self.assertEqual(scoped_id["status"], "ok")
+        self.assertIn('[202] button "Confirm"', scoped_id["output"])
+        self.assertNotIn("Home", scoped_id["output"])
+        self.assertNotIn("Nested Deep", scoped_id["output"])
+
+        orig_cdp = harness.cdp
+
+        def selector_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate" and "querySelector" in params.get("expression", ""):
+                return {"result": {"objectId": "obj-modal"}}
+            if method == "DOM.describeNode":
+                return {"node": {"backendNodeId": 200}}
+            return orig_cdp(method, session_id=session_id, _response_timeout=_response_timeout, **params)
+
+        with patch.object(harness.helpers, "cdp", selector_cdp):
+            scoped_css = tab.run('state(target="#modal", depth=2)')
+        self.assertEqual(scoped_css["status"], "ok")
+        self.assertIn('[202] button "Confirm"', scoped_css["output"])
+        self.assertIn('[203] button "Nested Deep"', scoped_css["output"])
+        self.assertNotIn("Home", scoped_css["output"])
+
+    def test_state_boxes_attaches_viewport_coords_and_skips_detached_or_zero_size(self):
+        harness, _, tab = make_tab(self)
+        nodes = [
+            _ax_node("root", "RootWebArea", "BoxPage", child_ids=["b1", "b2", "b3"]),
+            _ax_node("b1", "button", "Visible", backend_id=301, parent_id="root"),
+            _ax_node("b2", "button", "ZeroSize", backend_id=302, parent_id="root"),
+            _ax_node("b3", "button", "Detached", backend_id=303, parent_id="root"),
+        ]
+        harness.answers["Accessibility.getFullAXTree"] = {"nodes": nodes}
+        harness.answers["Page.getFrameTree"] = {"frameTree": {"frame": {"id": "main"}, "childFrames": []}}
+        harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"offsetX": 10, "offsetY": 20, "clientWidth": 1280, "clientHeight": 800}}
+
+        orig_cdp = harness.cdp
+
+        def box_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "DOM.getContentQuads":
+                bid = params.get("backendNodeId")
+                if bid == 301:
+                    return {"quads": [[110, 220, 210, 220, 210, 260, 110, 260]]}
+                if bid == 302:
+                    return {"quads": [[50, 50, 50, 50, 50, 50, 50, 50]]}
+                raise RuntimeError("CDP -32000: Could not find node with given id")
+            return orig_cdp(method, session_id=session_id, _response_timeout=_response_timeout, **params)
+
+        with patch.object(harness.helpers, "cdp", box_cdp):
+            res = tab.run("state(boxes=True)")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn('[301] button "Visible" box=(100,200,100,40)', res["output"])
+        self.assertIn('[302] button "ZeroSize"', res["output"])
+        self.assertNotIn('"ZeroSize" box=', res["output"])
+        self.assertIn('[303] button "Detached"', res["output"])
+        self.assertNotIn('"Detached" box=', res["output"])
+
+    def test_default_state_delegates_to_ax_and_invalid_options_fail_before_cdp(self):
+        harness, _, tab = make_tab(self)
+        default_res = tab.run("state(max=500)")
+        self.assertEqual(default_res["status"], "ok")
+        self.assertIn('[1] button "Save" (max 500)', default_res["output"])
+        self.assertNotIn("Accessibility.getFullAXTree", harness.methods())
+
+        harness.calls.clear()
+        for code in [
+            'find("[unclosed", regex=True)',
+            "state(depth=-1)",
+            'state(target="")',
+            "state(target=0)",
+            'state(boxes="yes")',
+            "state(regex=True)",
+        ]:
+            with self.subTest(code=code):
+                res = tab.run(code)
+                self.assertEqual(res["status"], "error")
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
+
+    def test_cross_origin_child_frame_failure_is_skipped_gracefully(self):
+        harness, _, tab = make_tab(self)
+        main_nodes = [
+            _ax_node("root", "RootWebArea", "Main", child_ids=["b1"]),
+            _ax_node("b1", "button", "Main Action", backend_id=401, parent_id="root"),
+        ]
+        harness.answers["Page.getFrameTree"] = {
+            "frameTree": {
+                "frame": {"id": "main"},
+                "childFrames": [{"frame": {"id": "xorigin", "url": "https://other.example/embed"}}],
+            }
+        }
+        orig_cdp = harness.cdp
+
+        def frame_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Accessibility.getFullAXTree":
+                if params.get("frameId") == "xorigin":
+                    raise RuntimeError("CDP -32000: Frame with the given id was not found.")
+                return {"nodes": main_nodes}
+            return orig_cdp(method, session_id=session_id, _response_timeout=_response_timeout, **params)
+
+        with patch.object(harness.helpers, "cdp", frame_cdp):
+            res = tab.run('find("Main Action")')
+        self.assertEqual(res["status"], "ok")
+        self.assertIn('[401] button "Main Action"', res["output"])
+
+
 if __name__ == "__main__":
     unittest.main()

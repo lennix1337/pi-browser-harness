@@ -550,3 +550,77 @@ test('host open with isolatedContext marks profile isolated and does not claim e
   assert.match(res.value.note, /isolated context "signup-test" on desk/);
   assert.doesNotMatch(res.value.note, /logins of that profile/);
 });
+
+test('state validates and forwards query, regex, context, target, depth, and boxes', async () => {
+  const { controller, calls } = fixture(() => ok('[state] App | https://example.com\n[42] button "Pay"\n[/state]'));
+  await controller.execute({ action: 'open' });
+
+  const plain = await controller.execute({ action: 'state', tab: 'owned' });
+  assert.equal(plain.isError, false);
+  assert.equal(calls[1].action, 'state');
+  assert.equal(calls[1].max, 3000);
+  assert.equal('query' in calls[1], false);
+  assert.equal('scope' in calls[1], false);
+  assert.equal('depth' in calls[1], false);
+  assert.equal('boxes' in calls[1], false);
+
+  const searched = await controller.execute({
+    action: 'state',
+    tab: 'owned',
+    max: 4000,
+    query: 'Pay|Billing',
+    regex: true,
+    context: 3,
+    target: '#checkout',
+    depth: 2,
+    boxes: true,
+  });
+  assert.equal(searched.isError, false);
+  assert.equal(calls[2].target, 'owned');
+  assert.equal(calls[2].max, 4000);
+  assert.equal(calls[2].query, 'Pay|Billing');
+  assert.equal(calls[2].regex, true);
+  assert.equal(calls[2].context, 3);
+  assert.equal(calls[2].scope, '#checkout');
+  assert.equal(calls[2].depth, 2);
+  assert.equal(calls[2].boxes, true);
+
+  const byId = await controller.execute({ action: 'state', tab: 'owned', target: 42, depth: 0, boxes: false });
+  assert.equal(byId.isError, false);
+  assert.equal(calls[3].target, 'owned');
+  assert.equal(calls[3].scope, 42);
+  assert.equal(calls[3].depth, 0);
+  assert.equal(calls[3].boxes, false);
+});
+
+test('state rejects invalid query, regex, context, target, depth, boxes, and unknown fields before dispatch', async () => {
+  const { controller, calls } = fixture();
+  await controller.execute({ action: 'open' });
+  const bad: Record<string, unknown>[] = [
+    { action: 'state', tab: 'owned', query: '' },
+    { action: 'state', tab: 'owned', query: 123 },
+    { action: 'state', tab: 'owned', query: 'x'.repeat(513) },
+    { action: 'state', tab: 'owned', regex: 'yes' },
+    { action: 'state', tab: 'owned', regex: true },
+    { action: 'state', tab: 'owned', query: '[unclosed', regex: true },
+    { action: 'state', tab: 'owned', context: -1 },
+    { action: 'state', tab: 'owned', context: 21 },
+    { action: 'state', tab: 'owned', context: 1.5 },
+    { action: 'state', tab: 'owned', target: 0 },
+    { action: 'state', tab: 'owned', target: -5 },
+    { action: 'state', tab: 'owned', target: '   ' },
+    { action: 'state', tab: 'owned', target: true },
+    { action: 'state', tab: 'owned', depth: -1 },
+    { action: 'state', tab: 'owned', depth: 65 },
+    { action: 'state', tab: 'owned', depth: '2' },
+    { action: 'state', tab: 'owned', boxes: 'yes' },
+    { action: 'state', tab: 'owned', unknownField: 1 },
+  ];
+  for (const args of bad) {
+    const res = await controller.execute(args as Args);
+    assert.equal(res.isError, true, JSON.stringify(args));
+    assert.equal(res.value.status, 'invalid_input', JSON.stringify(args));
+  }
+  assert.equal(calls.length, 1);
+});
+

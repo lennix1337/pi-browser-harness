@@ -386,7 +386,15 @@ class Worker:
                     raise ValueError("exec needs code")
                 result = tab.run(request["code"], on_output)
             elif action == "state":
-                result = tab.state(max=request.get("max", 3000))
+                result = tab.state(
+                    max=request.get("max", 3000),
+                    query=request.get("query"),
+                    regex=request.get("regex", False),
+                    context=request.get("context"),
+                    target=request.get("scope"),
+                    depth=request.get("depth"),
+                    boxes=request.get("boxes", False),
+                )
             else:
                 result = tab.screenshot(full=bool(request.get("full")), max_width=request.get("maxWidth", 1280))
         # Another session than asked: the tab was attached again. The controller keeps `overrides` to name them after a lost worker.

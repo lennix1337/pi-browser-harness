@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ax  # noqa: E402  vendored from browser-use 1.0.12, never edited
+import snapshot  # noqa: E402
 
 OUTPUT_LIMIT = 1_000_000
 PAGE_TIMEOUT = 40.0
@@ -1105,8 +1106,13 @@ class Tab:
             print(f"[ok] goto {url}")
             return ax.Printed(url)
 
-        def state(max=3000):
-            return tab._state(max=max)
+        def state(max=3000, query=None, regex=False, context=None, target=None, depth=None, boxes=False):
+            return tab._state(max=max, query=query, regex=regex, context=context, target=target, depth=depth, boxes=boxes)
+
+        def find(query, regex=False, context=2, target=None, depth=None, boxes=False, max=3000):
+            if query is None:
+                raise ValueError("find(query, ...) requires a non-empty query string")
+            return tab._state(max=max, query=query, regex=regex, context=context, target=target, depth=depth, boxes=boxes)
 
         def state_text(*args, **kwargs):
             current = tab.namespace.get("state")
@@ -1116,6 +1122,17 @@ class Tab:
             if tab.buffer and tab.buffer[-1] == f"{text}\n":
                 tab.buffer.pop()
             return text
+
+        def find_text(*args, **kwargs):
+            current = tab.namespace.get("find")
+            if current is not find:
+                return current(*args, **kwargs)
+            text = find(*args, **kwargs)
+            if tab.buffer and tab.buffer[-1] == f"{text}\n":
+                tab.buffer.pop()
+            return text
+
+        state_text._find = find_text
 
         def click(id):
             tab.effect = True
@@ -1395,7 +1412,7 @@ class Tab:
             return tab.cdp(method, session_id=session_id, **params)
 
         return {"__name__": "__cell__", "__builtins__": __builtins__, "__bu_echo": echo, "__bu_state": state_text, "json": json, "re": re, "time": time,
-                "math": math, "cdp": cdp, "goto": goto, "state": state, "click": click, "type": type_, "press": press,
+                "math": math, "cdp": cdp, "goto": goto, "state": state, "find": find, "click": click, "type": type_, "press": press,
                 "scroll": scroll, "upload": upload, "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
                 "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
@@ -1447,8 +1464,28 @@ class Tab:
             raise ValueError(f"Unknown WebMCP tool {name!r}{hint}")
         raise RuntimeError(f"WebMCP tool {name!r} failed: {outcome.get('error') or 'tool error'}")
 
-    def _state(self, max=3000):
-        out = self.ax.state(max=max)
+    def _state(self, max=3000, query=None, regex=False, context=None, target=None, depth=None, boxes=False):
+        advanced = (
+            query is not None
+            or regex is not False
+            or context is not None
+            or target is not None
+            or depth is not None
+            or boxes is not False
+        )
+        if advanced:
+            out = snapshot.query_state(
+                self,
+                max=max,
+                query=query,
+                regex=regex,
+                context=context,
+                target=target,
+                depth=depth,
+                boxes=boxes,
+            )
+        else:
+            out = self.ax.state(max=max)
         tools = self._webmcp_list(quiet=True)
         names = [ax.norm(t.get("name")) for t in tools if isinstance(t, dict) and ax.norm(t.get("name"))]
         if not names:
@@ -1481,8 +1518,14 @@ class Tab:
         # state() prints the page when it stands alone; a cell that stores or searches it gets the text, not the print.
         alone = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr)}
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "state" and id(node) not in alone:
-                node.func.id = "__bu_state"
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and id(node) not in alone:
+                if node.func.id == "state":
+                    node.func.id = "__bu_state"
+                elif node.func.id == "find":
+                    node.func = ast.copy_location(
+                        ast.Attribute(value=ast.Name("__bu_state", ast.Load()), attr="_find", ctx=ast.Load()),
+                        node.func,
+                    )
         if tree.body and isinstance(tree.body[-1], ast.Expr):
             last = tree.body[-1]
             call = ast.Call(ast.Name("__bu_echo", ast.Load()), [last.value], [])
@@ -1551,14 +1594,14 @@ class Tab:
         ended = ". The next action joins the tab again, or says that it is closed" if self.ended else ""
         return f"{type(failure).__name__}: {str(failure)[:1500]}{where}{ended}"
 
-    def state(self, max=3000):
+    def state(self, max=3000, query=None, regex=False, context=None, target=None, depth=None, boxes=False):
         self.effect = False
         self.buffer = []
         stdout = _Writer(self.buffer)
         failure = None
         with contextlib.redirect_stdout(stdout):
             try:
-                self._state(max=max)
+                self._state(max=max, query=query, regex=regex, context=context, target=target, depth=depth, boxes=boxes)
             except BaseException as error:
                 failure = error
         return self._finish("error", self._describe(failure)) if failure else self._finish("ok")

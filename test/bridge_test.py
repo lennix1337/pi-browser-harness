@@ -892,6 +892,61 @@ class IsolatedContext(Serve):
             self.assertFalse(outbox[1]["ok"])
             self.assertEqual(calls, [])
 
+    def test_state_forwards_query_scoping_depth_and_boxes_and_rejects_invalid_args(self):
+        ax_nodes = [
+            {"nodeId": "root", "role": {"value": "RootWebArea"}, "name": {"value": "App"}, "childIds": ["dlg"]},
+            {"nodeId": "dlg", "role": {"value": "dialog"}, "name": {"value": "Billing"}, "backendDOMNodeId": 500, "childIds": ["btn"]},
+            {"nodeId": "btn", "role": {"value": "button"}, "name": {"value": "Pay Invoice"}, "backendDOMNodeId": 501, "parentId": "dlg"},
+        ]
+        answers = {
+            **self.page,
+            "Accessibility.getFullAXTree": {"nodes": ax_nodes},
+            "Page.getFrameTree": {"frameTree": {"frame": {"id": "main"}, "childFrames": []}},
+            "Page.getLayoutMetrics": {"cssVisualViewport": {"offsetX": 0, "offsetY": 0, "clientWidth": 1280, "clientHeight": 800}},
+            "DOM.getContentQuads": {"quads": [[20, 40, 120, 40, 120, 72, 20, 72]]},
+            "Runtime.evaluate": lambda params: (
+                {"result": {"value": {"url": "http://127.0.0.1:8080/p", "title": "App", "ready": "complete", "idle": 500, "n": 0, "doc": 1, "files": False}}}
+                if "__buObs" in params.get("expression", "")
+                else {"result": {"value": "pay invoice"}}
+            ),
+        }
+        req = {
+            "id": 1,
+            "action": "state",
+            "endpoint": ENDPOINT,
+            "target": "owned",
+            "session": "s",
+            "max": 2500,
+            "query": "Pay",
+            "regex": False,
+            "context": 1,
+            "scope": 500,
+            "depth": 2,
+            "boxes": True,
+        }
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, _, _ = self.run_worker([self.hello, req], root, answers)
+            self.assertTrue(outbox[1]["ok"])
+            self.assertEqual(outbox[1]["result"]["status"], "ok")
+            out = outbox[1]["result"]["output"]
+            self.assertIn('[501] button "Pay Invoice" box=(20,40,100,32)', out)
+            self.assertIn('path: dialog "Billing"', out)
+
+        bad_req = {
+            "id": 1,
+            "action": "state",
+            "endpoint": ENDPOINT,
+            "target": "owned",
+            "session": "s",
+            "depth": -1,
+        }
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker([self.hello, bad_req], root, self.page)
+            self.assertTrue(outbox[1]["ok"])
+            self.assertEqual(outbox[1]["result"]["status"], "error")
+            self.assertIn("depth", outbox[1]["result"]["error"])
+            self.assertNotIn("Accessibility.getFullAXTree", [m for m, _, _ in calls])
+
 
 if __name__ == "__main__":
     unittest.main()
