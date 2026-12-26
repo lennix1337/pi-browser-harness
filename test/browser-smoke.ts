@@ -269,6 +269,17 @@ try {
   const clear = await crashCell('import base64\np = screenshot(omit_background=True)\nprint(p[-4:], js("(async () => { const i = new Image(); i.src = \'data:image/png;base64," + base64.b64encode(open(p, \'rb\').read()).decode() + "\'; await i.decode(); const c = new OffscreenCanvas(i.width, i.height).getContext(\'2d\'); c.drawImage(i, 0, 0); return c.getImageData(1, 1, 1, 1).data[3] })()"))');
   assert.match(clear, /^\.png 0$/m, 'omit_background alone gives a PNG with a transparent corner');
 
+  const bands = '<div style="height:1500px;background:rgb(255,0,0)"></div><div style="height:1500px;background:rgb(0,0,255)"></div>';
+  await crashCell(`js(${JSON.stringify(`document.body.style.margin = '0'; document.body.innerHTML = ${JSON.stringify(bands)}; window.scrollTo(0, 1600)`)})`);
+  const scrolledReplRgb = await crashCell('import base64\np = screenshot(format="png")\ndata = base64.b64encode(open(p, "rb").read()).decode()\nprint(js("(async () => { const i = new Image(); i.src = \'data:image/png;base64," + data + "\'; await i.decode(); const c = new OffscreenCanvas(i.width, i.height).getContext(\'2d\'); c.drawImage(i, 0, 0); const d = c.getImageData(Math.floor(i.width / 2), Math.floor(i.height / 2), 1, 1).data; return [d[0], d[1], d[2]].join(\'/\'); })()"))');
+  assert.match(scrolledReplRgb, /^0\/0\/255$/m, 'scrolled REPL viewport screenshot renders the scrolled blue band instead of white');
+  const scrolledAction = await crashController.execute({ action: 'screenshot', tab: crashTab });
+  assert.equal(scrolledAction.isError, false, JSON.stringify(scrolledAction.value));
+  assert.ok(scrolledAction.image);
+  const scrolledActionRgb = await crashCell(`print(js(${JSON.stringify(`(async () => { const i = new Image(); i.src = 'data:image/jpeg;base64,${scrolledAction.image}'; await i.decode(); const c = new OffscreenCanvas(i.width, i.height).getContext('2d'); c.drawImage(i, 0, 0); const d = c.getImageData(Math.floor(i.width / 2), Math.floor(i.height / 2), 1, 1).data; return [d[0], d[1], d[2]].join('/'); })()`)}))`);
+  const [r, g, b] = scrolledActionRgb.trim().split('\n').at(-1)!.split('/').map(Number);
+  assert.ok(r < 20 && g < 20 && b > 235, `scrolled tool viewport screenshot renders the scrolled blue band, got ${r}/${g}/${b}`);
+
   const openPopup = async () => {
     const reply = await crashController.execute({ action: 'open', endpoint, url: base + '/form', isolatedContext: 'popup' });
     assert.equal(reply.isError, false, JSON.stringify(reply.value));
