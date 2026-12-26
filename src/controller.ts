@@ -4,7 +4,7 @@ import { OutOfReach, tunnel } from './tunnel.ts';
 
 export type Viewport = { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean };
 export type ColorScheme = 'light' | 'dark' | 'no-preference';
-export type Args = { action?: string; endpoint?: string; host?: string; tab?: string; url?: string; viewport?: Viewport; colorScheme?: ColorScheme;
+export type Args = { action?: string; endpoint?: string; host?: string; tab?: string; url?: string; viewport?: Viewport; colorScheme?: ColorScheme; isolatedContext?: string;
   code?: string; timeout?: number; max?: number; full?: boolean; maxWidth?: number; receipt?: string; offset?: number; limit?: number };
 export type Progress = (text: string) => void;
 export type Transport = (request: Request, signal?: AbortSignal, progress?: Progress) => Promise<any>;
@@ -15,7 +15,7 @@ export type Link = (host: string) => Promise<string>;
 export type Outcome = { value: Record<string, any>; image?: string; mimeType?: string; isError: boolean };
 
 const fields: Record<string, string[]> = {
-  status: ['action'], open: ['action', 'endpoint', 'host', 'url', 'viewport', 'colorScheme'], exec: ['action', 'tab', 'code', 'timeout'],
+  status: ['action'], open: ['action', 'endpoint', 'host', 'url', 'viewport', 'colorScheme', 'isolatedContext'], exec: ['action', 'tab', 'code', 'timeout'],
   state: ['action', 'tab', 'max'], screenshot: ['action', 'tab', 'full', 'maxWidth'], close: ['action', 'tab'],
   read: ['action', 'receipt', 'offset', 'limit'],
 };
@@ -38,6 +38,17 @@ function pageUrl(value: unknown): string {
 const integer = (value: unknown, min: number, max: number) => Number.isInteger(value) && (value as number) >= min && (value as number) <= max;
 const COLOR_SCHEMES = new Set(['light', 'dark', 'no-preference']);
 const VIEWPORT_KEYS = new Set(['width', 'height', 'deviceScaleFactor', 'mobile']);
+const ISOLATED_CONTEXT = /^[A-Za-z0-9_-]{1,64}$/;
+
+function validateIsolatedContext(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !ISOLATED_CONTEXT.test(value)) {
+    throw new Error('isolatedContext must be 1..64 letters, digits, hyphens, or underscores.');
+  }
+  return value === 'default' ? undefined : value;
+}
+
+const contextKey = (origin: string, name: string) => `${origin}\0${name}`;
 
 function validateViewport(value: unknown): Viewport | undefined {
   if (value === undefined) return undefined;
@@ -90,7 +101,8 @@ const BROWSER_GONE = /Connection refused|WinError 10061/i;
 // external: A lost worker destroys its tab cell namespaces.
 const WORKER_LOST = /Deadline exceeded|Aborted|worker|Bridge|exited/i;
 export class Controller {
-  private tabs = new Map<string, { endpoint: string; target: string; session: string; host?: string }>();
+  private tabs = new Map<string, { endpoint: string; target: string; session: string; host?: string; browserContextId?: string; overrides?: string[] }>();
+  private contexts = new Map<string, string>();
   private receipts = new Map<string, string>();
   /** When each running tab last had an action. A resting tab has no entry. */
   private awake = new Map<string, number>();
@@ -98,6 +110,16 @@ export class Controller {
   /** `start` launches the isolated browser when an `open` without endpoint finds none; without it, that open fails. */
   constructor(private send: Transport, private alive: Probe = cdpAlive, private start?: Start, private link: Link = tunnel) {}
 
+
+  /** The browser context of an isolated tab, for the record that outlives this session. */
+  contextOf(tabId: string): string | undefined {
+    return this.tabs.get(tabId)?.browserContextId;
+  }
+
+  private releaseTab(tabId: string) {
+    this.tabs.delete(tabId);
+    this.awake.delete(tabId);
+  }
 
   private async browsers() {
     const origins = [...new Set([...this.tabs.values()].map(tab => tab.endpoint))];
@@ -174,7 +196,9 @@ export class Controller {
       if (!accepted) throw new Error(`Unknown action "${action}"; actions: ${Object.keys(fields).join(', ')}. Start with status; page actions require an owned tab ID.`);
       const stray = Object.keys(args).find(key => !accepted.includes(key));
       if (stray !== undefined) throw new Error(`Unknown field "${stray}" for ${action}; accepts: ${accepted.join(', ')}.`);
-      if (action === 'status') return { value: { status: 'ok', ...installation(), tabs: [...this.tabs.keys()], browsers: await this.browsers() }, isError: false };
+      if (action === 'status') {
+        return { value: { status: 'ok', ...installation(), tabs: [...this.tabs.keys()], browsers: await this.browsers() }, isError: false };
+      }
       if (action === 'read') return { value: { status: 'ok', ...this.read(args) }, isError: false };
       if (signal?.aborted) throw new Error('Aborted before dispatch');
       release = await this.turn(signal);
@@ -194,24 +218,26 @@ export class Controller {
       const result = await this.send(request, signal, onOutput);
       if (action === 'close') {
         if (result?.success !== true) throw new Error('Browser did not confirm tab closure. Inspect before retry.');
-        this.tabs.delete(args.tab!);
+        this.releaseTab(args.tab!);
         return { value: { status: 'ok', tab: args.tab }, isError: false };
       }
       if (action === 'screenshot') {
-        this.joined(args.tab!, result);
         if (typeof result?.data !== 'string' || result.data.length > 6 * 1024 * 1024) throw new Error('Screenshot missing or exceeds 6 MiB.');
-        return { value: { status: 'ok', tab: args.tab, ...(result.url ? { url: result.url } : {}), format: 'jpeg', width: result.width, height: result.height },
+        const note = this.rejoined(args.tab!, result);
+        return { value: { status: 'ok', tab: args.tab, ...(result.url ? { url: result.url } : {}), format: 'jpeg', width: result.width, height: result.height,
+          ...(note ? { note } : {}) },
           image: result.data, mimeType: 'image/jpeg', isError: false };
       }
       const outcome = this.cell(args.tab!, result);
-      if (this.joined(args.tab!, result)) outcome.value.note = `The connection to this tab had ended and was made again: same tab and page, variables ${result.kept ? 'kept' : 'lost'}.`;
+      const note = this.rejoined(args.tab!, result);
+      if (note) outcome.value.note = note;
       return outcome;
     } catch (error) {
       // external: A tab already closed in Chromium must be released locally to avoid a stale ownership slot.
 
       const refused = error instanceof Error && BROWSER_GONE.test(error.message);
       if (action === 'close' && dispatched && error instanceof Error && (refused || TAB_GONE.test(error.message))) {
-        this.tabs.delete(args.tab!);
+        this.releaseTab(args.tab!);
         return { value: { status: 'ok', tab: args.tab, note: refused ? 'Nothing answers at the endpoint; ownership released. Behind a dropped tunnel the tab may still be open.'
           : 'The browser no longer had this tab; ownership released.' }, isError: false };
       }
@@ -225,7 +251,7 @@ export class Controller {
       const dead = origin !== undefined && !await this.alive(origin);
       const text = error instanceof Error ? error.message.slice(0, 500) : 'Browser request failed.';
       if (dispatched && owned && TAB_GONE.test(text)) {
-        this.tabs.delete(args.tab!);
+        this.releaseTab(args.tab!);
         return { value: { status: 'error', tab: args.tab, message: 'This tab is closed: by a person, by its page, or by this tool after a day without use. Open a new one.' }, isError: true };
       }
       const lost = dispatched && action === 'exec' && WORKER_LOST.test(text) ? ' REPL restarted, variables lost.' : '';
@@ -244,12 +270,21 @@ export class Controller {
   }
 
 
-  /** Whether the bridge had to attach to the tab again, because its connection to the browser had ended. */
-  private joined(tab: string, result: any): boolean {
+  /** The note for a tab the bridge had to attach to again, because its connection to the browser had ended. */
+  private rejoined(tab: string, result: any): string | undefined {
     const owned = this.tabs.get(tab);
-    if (!owned || typeof result?.session !== 'string' || result.session === owned.session) return false;
+    if (!owned) return undefined;
+    const names = (list: unknown) => Array.isArray(list) ? list.filter((item): item is string => typeof item === 'string' && item.length > 0) : [];
+    const before = owned.overrides ?? [];
+    if (Array.isArray(result?.overrides)) owned.overrides = names(result.overrides);
+    if (typeof result?.session !== 'string' || result.session === owned.session) return undefined;
     owned.session = result.session;
-    return true;
+    const reported = names(result.cleared);
+    const cleared = reported.length || result.kept ? reported : before;
+    const base = `The connection to this tab had ended and was made again: same tab and page, variables ${result?.kept ? 'kept' : 'lost'}`;
+    if (cleared.length) return `${base}; cleared overrides: ${cleared.join(', ')}.`;
+    if (!result?.kept) return `${base}; prior overrides were lost.`;
+    return `${base}.`;
   }
 
   private cell(tab: string, result: any): Outcome {
@@ -266,6 +301,7 @@ export class Controller {
     const { host } = args, url = pageUrl(args.url ?? 'about:blank');
     const viewport = validateViewport(args.viewport);
     const colorScheme = validateColorScheme(args.colorScheme);
+    const isolatedContext = validateIsolatedContext(args.isolatedContext);
     if (host !== undefined && args.endpoint !== undefined) throw new Error('Use host (another PC) or endpoint (this machine), not both.');
     let origin = host !== undefined ? await this.link(host) : endpoint(args.endpoint);
     if (this.start && host === undefined && args.endpoint === undefined && !await this.alive(origin)) {
@@ -275,16 +311,49 @@ export class Controller {
     if (signal?.aborted) throw new Error('Aborted before dispatch');
     dispatch(origin);
     const away = host !== undefined ? { host } : {};
+    const existingContextId = isolatedContext ? this.contexts.get(contextKey(origin, isolatedContext)) : undefined;
     const { outdated } = runtime();
-    const result = await this.send({ action: 'open', endpoint: origin, ...away, ...(viewport ? { viewport } : {}), ...(colorScheme ? { colorScheme } : {}) }, signal);
+    const result = await this.send({
+      action: 'open',
+      endpoint: origin,
+      ...away,
+      ...(viewport ? { viewport } : {}),
+      ...(colorScheme ? { colorScheme } : {}),
+      ...(isolatedContext ? { isolatedContext } : {}),
+      ...(existingContextId ? { browserContextId: existingContextId } : {}),
+    }, signal);
     if (typeof result?.target !== 'string' || typeof result?.session !== 'string') throw new Error('Bridge did not return tab identity; outcome uncertain.');
-    this.tabs.set(result.target, { endpoint: origin, target: result.target, session: result.session, ...away });
+    const browserContextId = isolatedContext ? (typeof result.browserContextId === 'string' ? result.browserContextId : existingContextId) : undefined;
+    if (isolatedContext && browserContextId) this.contexts.set(contextKey(origin, isolatedContext), browserContextId);
+    this.tabs.set(result.target, {
+      endpoint: origin,
+      target: result.target,
+      session: result.session,
+      ...away,
+      ...(browserContextId ? { browserContextId } : {}),
+      overrides: [...(result.viewport ? ['viewport'] : []), ...(result.colorScheme ? ['emulation'] : [])],
+    });
     const tab = result.target;
     this.awake.set(tab, Date.now());
-    const opened = { endpoint: origin, ...away, ...(host !== undefined ? { profile: result.profile ?? 'unknown' } : {}), exec: 'allowed',
-      ...(outdated ? { outdated } : {}), note: 'exec runs Python cells on this owned tab only (goto, state, click, type, js, network, ...); it never reaches other tabs.'
-        + (host === undefined ? '' : ` It is the everyday browser of ${host}, with the logins of that profile: check the account before acting.`),
-      next: { tool: 'browser_harness', arguments: { action: 'state', tab } } };
+    const hostNote = host === undefined
+      ? ''
+      : isolatedContext
+        ? ` It runs in isolated context "${isolatedContext}" on ${host}, separate from the everyday profile's cookies and storage.`
+        : ` It is the everyday browser of ${host}, with the logins of that profile: check the account before acting.`;
+    const appliedViewport = result.viewport ?? viewport;
+    const appliedColorScheme = result.colorScheme ?? colorScheme;
+    const opened = {
+      endpoint: origin,
+      ...away,
+      ...(host !== undefined ? { profile: isolatedContext ? 'isolated' : (result.profile ?? 'unknown') } : {}),
+      ...(isolatedContext ? { isolatedContext } : {}),
+      ...(appliedViewport !== undefined ? { viewport: appliedViewport } : {}),
+      ...(appliedColorScheme !== undefined ? { colorScheme: appliedColorScheme } : {}),
+      exec: 'allowed',
+      ...(outdated ? { outdated } : {}),
+      note: 'exec runs Python cells on this owned tab only (goto, state, click, type, js, network, ...); it never reaches other tabs.' + hostNote,
+      next: { tool: 'browser_harness', arguments: { action: 'state', tab } },
+    };
     if (url === 'about:blank') return { value: { status: 'ok', tab, ...opened }, isError: false };
     const loaded = await this.send({ action: 'exec', ...this.tabs.get(tab)!, code: `goto(${JSON.stringify(url)})`, timeout: DEFAULT_TIMEOUT }, signal)
       .then(reply => this.cell(tab, reply), (error: Error): Outcome => ({ value: { status: 'outcome_uncertain', tab, message: `The tab is open, its page did not load: ${error.message.slice(0, 500)}` }, isError: true }));

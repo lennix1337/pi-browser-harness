@@ -81,15 +81,16 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
   });
   pi.registerTool({
     name: 'browser_harness', label: 'Browser Harness',
-    description: 'Browser control. open: tab (host/viewport/colorScheme). exec: Python cell (vars/tab). Helpers: goto(url) state() click(id) type(id,text) press(key) scroll(dy) upload(id,path) js(expr) webmcp_tools() webmcp_call(name, args) wait_for(x) wait_for_network_idle() network(**criteria) network_detail(id) network_body(id) intercept(rules) intercept_status() intercept_stop() dialog(accept) resize(w,h) emulate(**o) screenshot() cdp(m,**p). Actions print state. read pages output. See skill.',
+    description: 'Browser. open: tab (host/viewport/colorScheme). exec: Python cell (vars/tab). Helpers: goto(url) state() click(id) type(id,text) press(key) scroll(dy) upload(id,path) js(expr) webmcp_tools() webmcp_call(name, args) wait_for(x) wait_for_network_idle() network(**criteria) network_detail(id) network_body(id) intercept(rules) intercept_status() intercept_stop() dialog(accept) resize(w,h) emulate(**o) screenshot() pdf() cdp(m,**p). read pages output. See skill.',
     parameters: Type.Object({
       action: Type.Optional(Type.Unsafe<string>({ type: 'string', enum: ['status', 'open', 'exec', 'state', 'screenshot', 'close', 'read'], default: 'status', description: 'action' })),
-      endpoint: Type.Optional(Type.String({ description: 'open: CDP, default browser.json' })),
-      host: Type.Optional(Type.String({ description: 'open: ssh name' })),
+      endpoint: Type.Optional(Type.String({ description: 'CDP (browser.json)' })),
+      host: Type.Optional(Type.String({ description: 'ssh host' })),
       tab: Type.Optional(Type.String({ description: 'tab ID' })),
       url: Type.Optional(Type.String({ description: 'open: URL' })),
-      viewport: Type.Optional(Type.Unsafe<Viewport>({ type: 'object', description: 'open: {width,height,mobile?}' })),
-      colorScheme: Type.Optional(Type.Unsafe<ColorScheme>({ type: 'string', enum: ['light', 'dark', 'no-preference'], description: 'open: color' })),
+      viewport: Type.Optional(Type.Unsafe<Viewport>({ type: 'object', description: '{width,height,mobile?}' })),
+      colorScheme: Type.Optional(Type.Unsafe<ColorScheme>({ type: 'string', enum: ['light', 'dark', 'no-preference'], description: 'color' })),
+      isolatedContext: Type.Optional(Type.String({ description: 'open: context' })),
       code: Type.Optional(Type.String({ description: 'exec: Python' })),
       timeout: Type.Optional(Type.Number({ default: 30, description: 'exec: s' })),
       max: Type.Optional(Type.Integer({ default: 3000, description: 'state: chars' })),
@@ -113,7 +114,7 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
       const result = await controller.execute(params, signal, text => update?.({ content: [{ type: 'text', text: text.length > 1500 ? `...${text.slice(-1500)}` : text }], details: { status: 'running' } }));
       if (busy) used();
       const { tab, endpoint, host, url } = result.value;
-      if (params.action === 'open' && tab) opened.opened(tab, { endpoint, host, url });
+      if (params.action === 'open' && tab) opened.opened(tab, { endpoint, host, url, context: controller.contextOf(tab) });
       else if (params.action === 'close' && !result.isError) opened.closed(params.tab!);
       else if (busy && params.tab) opened.used(params.tab, url);
       const content: ({ type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string })[] = [{ type: 'text', text: render(result.value) }];

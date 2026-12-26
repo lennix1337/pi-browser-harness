@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { BridgeSession } from '../src/bridge-worker.ts';
 import { installation } from '../src/client.ts';
 import { Controller } from '../src/controller.ts';
+import { CLOSE_AFTER_MS, TabRecord } from '../src/tabs.ts';
 import { load } from './loader.ts';
 
 const home = mkdtempSync(join(process.env.RUNNER_TEMP ?? tmpdir(), 'pi-browser-real-'));
@@ -215,6 +216,82 @@ try {
   const joined = await crashController.execute({ action: 'exec', tab: crashTab, code: 'js("window.kept")' });
   assert.equal(joined.value.output, '7\n', JSON.stringify(joined.value));
   assert.match(joined.value.note, /made again: same tab and page, variables lost/);
+  assert.equal((await crashController.execute({ action: 'close', tab: crashTab })).isError, false);
+  crashTab = undefined;
+
+  const isoA1 = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'user-a' })).details.tab;
+  const isoA2 = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'user-a' })).details.tab;
+  const isoB = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'user-b' })).details.tab;
+  await cell('task-owner', isoA1, `js("document.cookie='who=alice; path=/'; localStorage.setItem('who','alice')")`);
+  await cell('task-owner', isoB, `js("document.cookie='who=bob; path=/'; localStorage.setItem('who','bob')")`);
+  assert.deepEqual(await run('task-owner', isoA2, '({cookie:document.cookie,storage:localStorage.getItem("who")})'), { cookie: 'who=alice', storage: 'alice' }, 'two tabs in the same isolatedContext share cookies and localStorage');
+  assert.deepEqual(await run('task-owner', isoB, '({cookie:document.cookie,storage:localStorage.getItem("who")})'), { cookie: 'who=bob', storage: 'bob' }, 'different isolatedContext names stay isolated');
+  assert.deepEqual(await run('task-owner', mainTab, '({cookie:document.cookie,storage:localStorage.getItem("who")})'), { cookie: '', storage: null }, 'default context stays isolated from named contexts');
+  await call('task-owner', { action: 'close', tab: isoA1 });
+  assert.deepEqual(await run('task-owner', isoA2, '({cookie:document.cookie,storage:localStorage.getItem("who")})'), { cookie: 'who=alice', storage: 'alice' }, 'closing one of two tabs preserves shared context state');
+  await call('task-owner', { action: 'close', tab: isoA2 });
+  const isoAReopened = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'user-a' })).details.tab;
+  assert.deepEqual(await run('task-owner', isoAReopened, '({cookie:document.cookie,storage:localStorage.getItem("who")})'), { cookie: '', storage: null }, 'reopening isolatedContext after closing its last tab starts clean');
+  await call('task-owner', { action: 'close', tab: isoAReopened });
+  await call('task-owner', { action: 'close', tab: isoB });
+
+  const openSwept = async () => {
+    const reply = await crashController.execute({ action: 'open', endpoint, url: base + '/form', isolatedContext: 'swept' });
+    assert.equal(reply.isError, false, JSON.stringify(reply.value));
+    crashTab = reply.value.tab!;
+    return crashController.contextOf(crashTab!)!;
+  };
+  const context = await openSwept();
+  assert.equal(await crashCell('print(resize()["width"] == js("Math.round(visualViewport.width)"))'), 'True\n');
+  const red = 'width:100px;height:50px;background:rgb(255,0,0);border:0;padding:0;margin:0;display:block;color:transparent';
+  const button = (name: string) => `<body style=margin:7px><button style="${red}">${name}</button>`;
+  const framed = createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(button('Far')); });
+  await new Promise<void>(resolve => framed.listen(0, resolve));
+  const farPort = (framed.address() as any).port;
+  const html = `<div style=height:1500px></div><div id=plain style="${red}"></div>`
+    + `<div style="height:100px;width:200px;overflow:auto;transform:scale(0.5);transform-origin:0 0"><div style=height:900px></div><div id=inpanel style="${red}"></div></div>`
+    + `<iframe srcdoc='${button('Near')}'></iframe><iframe src="http://127.0.0.1:${farPort}/"></iframe><iframe src="http://localhost:${farPort}/"></iframe><div style=height:1500px></div>`;
+  await crashCell(`js(${JSON.stringify(`document.body.innerHTML = ${JSON.stringify(html)}`)})\nimport time\ntime.sleep(1)`);
+  const look = `import base64\ndef look(**target):\n    data = base64.b64encode(open(screenshot(format="png", **target), "rb").read()).decode()\n    print(js("(async () => { const i = new Image(); i.src = 'data:image/png;base64," + data + "'; await i.decode(); const c = new OffscreenCanvas(i.width, i.height).getContext('2d'); c.drawImage(i, 0, 0); return [i.width, i.height, ...[[1, 1], [i.width - 2, i.height - 2]].map(([x, y]) => c.getImageData(x, y, 1, 1).data[0] + '/' + c.getImageData(x, y, 1, 1).data[1])].join() })()"))`;
+  await crashCell(look);
+  assert.match(await crashCell('look(selector="#plain")'), /^100,50,255\/0,255\/0$/m, 'a plain element');
+  assert.match(await crashCell('look(selector="#inpanel")'), /^50,25,255\/0,255\/0$/m, 'an element in a scaled panel');
+  const framedState = await crashCell('print(state(max=8000))');
+  assert.equal(framedState.match(/button "Far"/g)?.length, 1, 'a cross-site frame gives no id, so nothing is measured in another page');
+  for (const name of ['Near', 'Far']) {
+    const id = nodeId(framedState, 'button', name);
+    assert.ok(id, framedState);
+    assert.match(await crashCell(`look(id=${id})`), /^100,50,255\/0,255\/0$/m, `an element in the ${name} iframe`);
+  }
+  framed.closeAllConnections();
+  framed.close();
+  await crashCell('screenshot(selector="#plain")');
+  const clear = await crashCell('import base64\np = screenshot(omit_background=True)\nprint(p[-4:], js("(async () => { const i = new Image(); i.src = \'data:image/png;base64," + base64.b64encode(open(p, \'rb\').read()).decode() + "\'; await i.decode(); const c = new OffscreenCanvas(i.width, i.height).getContext(\'2d\'); c.drawImage(i, 0, 0); return c.getImageData(1, 1, 1, 1).data[3] })()"))');
+  assert.match(clear, /^\.png 0$/m, 'omit_background alone gives a PNG with a transparent corner');
+
+  const openPopup = async () => {
+    const reply = await crashController.execute({ action: 'open', endpoint, url: base + '/form', isolatedContext: 'popup' });
+    assert.equal(reply.isError, false, JSON.stringify(reply.value));
+    crashTab = reply.value.tab!;
+  };
+  const sweptTab = crashTab!;
+  await openPopup();
+  const pageCount = async () => (await (await fetch(endpoint + '/json/list')).json() as { type: string }[]).filter(target => target.type === 'page').length;
+  const pagesBefore = await pageCount();
+  await crashCell(`cdp('Runtime.evaluate', userGesture=True, expression="document.cookie='who=carol; path=/'; window.open('/form').eval('setTimeout(() => close(), 2000)')")`);
+  assert.equal(await pageCount(), pagesBefore + 1, 'the pop-up opened');
+  assert.equal((await crashController.execute({ action: 'close', tab: crashTab })).isError, false);
+  await new Promise(resolve => setTimeout(resolve, 4000));
+  assert.equal(await pageCount(), pagesBefore - 1, 'the tab was closed and the pop-up closed itself');
+  await openPopup();
+  assert.equal(await crashCell('print(repr(js("document.cookie")))'), "''\n", 'a context left with no page is not reused');
+  assert.equal((await crashController.execute({ action: 'close', tab: crashTab })).isError, false);
+  crashTab = sweptTab;
+
+  const record = new TabRecord(join(home, 'swept-tabs'));
+  record.opened(crashTab!, { endpoint, url: base + '/form', context });
+  assert.deepEqual(await record.closeUnused(Date.now() + CLOSE_AFTER_MS + 1000), [crashTab]);
+  assert.notEqual(await openSwept(), context, 'the daily cleanup disposed the context its tab left empty');
   assert.equal((await crashController.execute({ action: 'close', tab: crashTab })).isError, false);
   crashTab = undefined;
 

@@ -378,6 +378,11 @@ class OpenEmulation(Serve):
         with tempfile.TemporaryDirectory() as root:
             _, outbox, calls, _ = self.run_worker([self.hello, req, self.cell(2, "emulate()")], root, answers)
             self.assertTrue(outbox[1]["ok"])
+            self.assertEqual(
+                outbox[1]["result"]["viewport"],
+                {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True},
+            )
+            self.assertEqual(outbox[1]["result"]["colorScheme"], "dark")
             self.assertIn(
                 ("Emulation.setDeviceMetricsOverride", "s",
                  {"width": 390, "height": 844, "deviceScaleFactor": 2.0, "mobile": True}),
@@ -390,6 +395,52 @@ class OpenEmulation(Serve):
             )
             self.assertEqual(outbox[2]["result"]["output"].strip(), "{'color_scheme': 'dark'}")
 
+    def test_dispatch_returns_cleared_overrides_on_reconnect_for_exec_state_and_screenshot(self):
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Target.attachToTarget":
+                sessions[0] += 1
+                return {"sessionId": f"s{sessions[0]}"}
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"url": "http://127.0.0.1:8080/p"}}
+            if method == "Page.getLayoutMetrics":
+                return {"cssVisualViewport": {"clientWidth": 800, "clientHeight": 600}}
+            if method == "Page.captureScreenshot":
+                return {"data": "AAAA"}
+            if method == "Accessibility.getFullAXTree":
+                return {"nodes": []}
+            if method == "Runtime.evaluate":
+                return {"result": {"value": [800, 600, 1]}}
+            return {}
+
+        def fake_send(request, response_timeout=5.0):
+            return {"events": []}
+
+        sessions = [0]
+        with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", fake_send):
+            worker = bridge.Worker(ENDPOINT, start_router=False)
+            tab = worker.tab({"target": "owned", "session": "s0"}, fresh=True)
+            tab.apply_viewport(width=390, height=844, device_scale_factor=2, mobile=True)
+            tab.apply_emulation(color_scheme="dark")
+            tab.interceptor = types.SimpleNamespace(close=lambda: None)
+            tab.ended = True
+            with self.assertRaises(ValueError):
+                worker.dispatch({"action": "exec", "target": "owned", "session": "s0"})  # fails after the reattach: the list waits
+            shot = worker.dispatch({"action": "screenshot", "target": "owned", "session": "s0"})
+            self.assertEqual(shot["session"], "s1")
+            self.assertTrue(shot["kept"])
+            self.assertEqual(shot["cleared"], ["viewport", "emulation", "interception"])
+
+            second = worker.dispatch({"action": "exec", "target": "owned", "session": "s1", "code": "resize()['width']"})
+            self.assertEqual(second["cleared"], [])
+            self.assertEqual(second["output"].strip(), "800")
+
+            tab.apply_viewport(width=800, height=600)
+            tab.ended = True
+            rejoined_exec = worker.dispatch({"action": "exec", "target": "owned", "session": "s1", "code": "1"})
+            self.assertEqual(rejoined_exec["session"], "s2")
+            self.assertEqual(rejoined_exec["cleared"], ["viewport"])
+            worker.close_all()
+
     def test_open_rejects_invalid_viewport_or_color_scheme_before_creating_target(self):
         with tempfile.TemporaryDirectory() as root:
             for bad in [
@@ -399,6 +450,447 @@ class OpenEmulation(Serve):
                 _, outbox, calls, _ = self.run_worker([self.hello, bad], root)
                 self.assertFalse(outbox[1]["ok"])
                 self.assertEqual(calls, [])
+
+
+class CloseAllTeardown(unittest.TestCase):
+    def test_rest_bounds_all_cdp_timeouts_with_deadline_and_fails_fast_when_expired(self):
+        import time
+
+        seen_timeouts = []
+
+        def fake_cdp(method, session_id=None, _response_timeout=None, **params):
+            seen_timeouts.append((method, _response_timeout))
+            if method == "Runtime.evaluate":
+                return {"result": {"value": "hidden"}}
+            return {}
+
+        tab = types.SimpleNamespace(session="s1", away=True)
+        with patch("browser_harness.helpers.cdp", fake_cdp):
+            # Default deadline=None preserves original timeouts (None, 1, None).
+            self.assertTrue(bridge.rest(tab))
+            self.assertEqual(seen_timeouts, [
+                ("Emulation.setFocusEmulationEnabled", None),
+                ("Runtime.evaluate", 1),
+                ("Page.setWebLifecycleState", None),
+            ])
+
+            # With a 5.0 s deadline, every call is capped at 1.0 s.
+            seen_timeouts.clear()
+            self.assertTrue(bridge.rest(tab, deadline=time.monotonic() + 5.0))
+            self.assertEqual([m for m, _ in seen_timeouts], [
+                "Emulation.setFocusEmulationEnabled",
+                "Runtime.evaluate",
+                "Page.setWebLifecycleState",
+            ])
+            for method, timeout in seen_timeouts:
+                self.assertIsNotNone(timeout, method)
+                self.assertGreater(timeout, 0.0, method)
+                self.assertLessEqual(timeout, 1.0, method)
+
+            # With an already-expired deadline, no CDP calls are sent.
+            seen_timeouts.clear()
+            with self.assertRaises(TimeoutError):
+                bridge.rest(tab, deadline=time.monotonic() - 0.1)
+            self.assertEqual(seen_timeouts, [])
+
+    def test_clear_emulation_caps_timeout_stops_on_first_timeout_and_clears_local_state(self):
+        import repl
+        import time
+
+        calls = []
+
+        def fake_cdp(method, session_id=None, _response_timeout=None, **params):
+            calls.append((method, _response_timeout))
+            if method == "Emulation.clearDeviceMetricsOverride":
+                raise TimeoutError("timed out")
+            return {}
+
+        def fake_send(request, response_timeout=5.0):
+            return {"events": []}
+
+        with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", fake_send):
+            router = repl.Router(min_interval=0)
+            tab = repl.Tab(router, ENDPOINT, "t1", "s1")
+            tab._viewport = {"width": 800, "height": 600, "deviceScaleFactor": 1.0, "mobile": False}
+            tab._emulation = {"color_scheme": "dark", "network": "offline", "cpu_throttling_rate": 4, "has_touch": True}
+
+            tab.clear_emulation(deadline=time.monotonic() + 0.4)
+            # Stops after first TimeoutError instead of issuing 6 more CDP calls.
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "Emulation.clearDeviceMetricsOverride")
+            self.assertGreater(calls[0][1], 0.0)
+            self.assertLessEqual(calls[0][1], 0.4 + 1e-9)
+            # Local state is still cleared.
+            self.assertIsNone(tab._viewport)
+            self.assertEqual(tab._emulation, {})
+
+            # Already-expired deadline issues zero CDP calls and still clears state.
+            calls.clear()
+            tab._viewport = {"width": 800, "height": 600, "deviceScaleFactor": 1.0, "mobile": False}
+            tab._emulation = {"color_scheme": "dark"}
+            tab.clear_emulation(deadline=time.monotonic() - 0.1)
+            self.assertEqual(calls, [])
+            self.assertIsNone(tab._viewport)
+            self.assertEqual(tab._emulation, {})
+
+    def test_interceptor_close_respects_deadline(self):
+        import interception
+        import threading
+        import time
+
+        ws_closed = []
+        sent = []
+        join_timeouts = []
+
+        class FakeWS:
+            def close(self):
+                ws_closed.append(True)
+
+        class FakeThread:
+            def is_alive(self):
+                return True
+
+            def join(self, timeout=None):
+                join_timeouts.append(timeout)
+
+        editor = object.__new__(interception.Interceptor)
+        editor.lock = threading.Lock()
+        editor.thread = FakeThread()
+        editor.session = "s1"
+        editor.fetch_enabled = True
+        editor.ws = FakeWS()
+        editor.send = lambda method, params: sent.append((method, params))
+
+        # Expired deadline skips Fetch.disable, still closes WS, and joins with 0.0.
+        editor.close(deadline=time.monotonic() - 0.1)
+        self.assertEqual(sent, [])
+        self.assertEqual(ws_closed, [True])
+        self.assertEqual(join_timeouts, [0.0])
+        self.assertFalse(editor.fetch_enabled)
+
+    def test_close_all_runs_interceptor_and_emulation_cleanup_before_rest(self):
+        events = []
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            events.append((session_id, method))
+            if method == "Runtime.evaluate":
+                return {"result": {"value": "hidden"}}
+            return {}
+
+        def fake_send(request, response_timeout=5.0):
+            return {"events": []}
+
+        class FakeInterceptor:
+            def close(self, deadline=None):
+                events.append(("s1", "interceptor.close"))
+
+        with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", fake_send):
+            worker = bridge.Worker(ENDPOINT, start_router=False)
+            tab = worker.tab({"target": "t1", "session": "s1"}, fresh=True)
+            tab.interceptor = FakeInterceptor()
+            tab._viewport = {"width": 800, "height": 600, "deviceScaleFactor": 1.0, "mobile": False}
+            tab._emulation = {"color_scheme": "dark"}
+
+            worker.close_all()
+
+            methods = [m for _, m in events]
+            self.assertIn("interceptor.close", methods)
+            self.assertIn("Emulation.clearDeviceMetricsOverride", methods)
+            self.assertIn("Emulation.setEmulatedMedia", methods)
+            self.assertIn("Page.setWebLifecycleState", methods)
+            freeze_idx = methods.index("Page.setWebLifecycleState")
+            self.assertLess(methods.index("interceptor.close"), freeze_idx)
+            self.assertLess(methods.index("Emulation.clearDeviceMetricsOverride"), freeze_idx)
+            self.assertLess(methods.index("Emulation.setEmulatedMedia"), freeze_idx)
+            self.assertEqual(worker.router.snapshot(), [])
+
+    def test_close_all_parallelizes_8_and_16_tabs_and_restores_thread_count(self):
+        import threading
+        import time
+
+        per_call_delay = 0.04
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            time.sleep(per_call_delay)
+            if method == "Runtime.evaluate":
+                return {"result": {"value": "hidden"}}
+            return {}
+
+        def fake_send(request, response_timeout=5.0):
+            return {"events": []}
+
+        for count in (8, 16):
+            with self.subTest(tabs=count):
+                baseline = threading.active_count()
+                with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", fake_send):
+                    worker = bridge.Worker(ENDPOINT, start_router=True)
+                    for i in range(count):
+                        worker.tab({"target": f"t{i}", "session": f"s{i}", "host": "remote"}, fresh=True)
+
+                    start = time.monotonic()
+                    worker.close_all(budget=1.5)
+                    elapsed = time.monotonic() - start
+
+                    # Sequential would take count * 3 * 0.04s (0.96s for 8, 1.92s for 16).
+                    # Parallel runs every tab at once (~0.12s).
+                    max_expected = 0.55 if count == 8 else 0.85
+                    self.assertLess(elapsed, max_expected, f"{count} tabs took {elapsed:.3f}s")
+                    self.assertEqual(worker.router.snapshot(), [])
+                    self.assertIsNone(worker.router.thread)
+                    self.assertEqual(threading.active_count(), baseline)
+
+    def test_close_all_reaches_the_ninth_tab_when_eight_others_hang(self):
+        import threading
+
+        unblock, frozen = threading.Event(), []
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if session_id != "s8":
+                unblock.wait(timeout=5.0)
+                return {}
+            if method == "Page.setWebLifecycleState":
+                frozen.append(session_id)
+            return {"result": {"value": "hidden"}}
+
+        with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", lambda request, response_timeout=5.0: {"events": []}):
+            worker = bridge.Worker(ENDPOINT, start_router=True)
+            for i in range(9):
+                worker.tab({"target": f"t{i}", "session": f"s{i}", "host": "remote"}, fresh=True)
+            try:
+                worker.close_all(budget=0.5)
+                self.assertEqual(frozen, ["s8"])
+                hung = [thread for thread in threading.enumerate() if thread.name == "pi-tab-close"]
+                self.assertTrue(hung and all(thread.daemon for thread in hung), "a hung close must not hold the process at exit")
+            finally:
+                unblock.set()
+                for thread in threading.enumerate():
+                    if thread.name.startswith("pi-tab-close"):
+                        thread.join(timeout=2.0)
+
+    def test_close_all_hung_tab_fails_fast_without_blocking_healthy_tabs_or_release_daemon(self):
+        import threading
+        import time
+
+        unblock_hung = threading.Event()
+        hung_threads = []
+
+        def cleanup():
+            unblock_hung.set()
+            for t in list(hung_threads) + [
+                t for t in threading.enumerate() if t.name.startswith("pi-tab-close")
+            ]:
+                t.join(timeout=2.0)
+
+        self.addCleanup(cleanup)
+        frozen_sessions = set()
+        lock = threading.Lock()
+        daemon_sent = []
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if session_id == "s-hung":
+                # Simulate a tab whose transport ignores _response_timeout and hangs.
+                with lock:
+                    hung_threads.append(threading.current_thread())
+                unblock_hung.wait(timeout=5.0)
+                return {}
+            time.sleep(0.02)
+            if method == "Runtime.evaluate":
+                return {"result": {"value": "hidden"}}
+            if method == "Page.setWebLifecycleState":
+                with lock:
+                    frozen_sessions.add(session_id)
+            return {}
+
+        def fake_send(request, response_timeout=5.0):
+            if request.get("meta") == "shutdown":
+                daemon_sent.append(request)
+                return {"ok": True}
+            return {"events": []}
+
+        with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", fake_send), \
+                patch("browser_harness._ipc.identify", return_value=None):
+            worker = bridge.Worker(ENDPOINT, start_router=True)
+            worker.tab({"target": "t-hung", "session": "s-hung"}, fresh=True)
+            for i in range(3):
+                worker.tab({"target": f"t{i}", "session": f"s{i}"}, fresh=True)
+
+            start = time.monotonic()
+            worker.close_all(budget=0.25)
+            worker.release_daemon()
+            elapsed = time.monotonic() - start
+
+            self.assertLess(elapsed, 0.8, f"hung tab delayed teardown to {elapsed:.3f}s")
+            self.assertEqual(frozen_sessions, {"s0", "s1", "s2"})
+            self.assertEqual(worker.router.snapshot(), [])
+            self.assertIsNone(worker.router.thread)
+            self.assertEqual(daemon_sent, [{"meta": "shutdown"}])
+
+
+class IsolatedContext(Serve):
+    def test_open_creates_reuses_and_disposes_browser_context_on_last_tab_close(self):
+        created_targets = iter(["t1", "t2"])
+        attached_sessions = iter(["s1", "s2"])
+        answers = {
+            **self.page,
+            "Target.createBrowserContext": {"browserContextId": "ctx-1"},
+            "Target.getBrowserContexts": {"browserContextIds": ["ctx-1"]},
+            "Target.createTarget": lambda params: {"targetId": next(created_targets)},
+            "Target.attachToTarget": lambda params: {"sessionId": next(attached_sessions)},
+            "Target.closeTarget": {"success": True},
+            "Target.disposeBrowserContext": {},
+            "Target.getTargets": lambda params: {"targetInfos": next(listings)},
+        }
+        listings = iter([[{"type": "page", "targetId": "t2", "browserContextId": "ctx-1"}], []])
+        messages = [
+            self.hello,
+            {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a"},
+            {"id": 2, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a"},
+            {"id": 3, "action": "close", "endpoint": ENDPOINT, "target": "t1", "session": "s1", "browserContextId": "ctx-1"},
+            {"id": 4, "action": "close", "endpoint": ENDPOINT, "target": "t2", "session": "s2", "browserContextId": "ctx-1"},
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(messages, root, answers)
+            self.assertEqual(outbox[1]["result"], {"target": "t1", "session": "s1", "isolatedContext": "user-a", "browserContextId": "ctx-1"})
+            self.assertEqual(outbox[2]["result"], {"target": "t2", "session": "s2", "isolatedContext": "user-a", "browserContextId": "ctx-1"})
+            create_ctx_calls = [c for c in calls if c[0] == "Target.createBrowserContext"]
+            self.assertEqual(len(create_ctx_calls), 1)
+            create_target_calls = [params for method, _, params in calls if method == "Target.createTarget"]
+            self.assertEqual(create_target_calls, [
+                {"url": "about:blank", "background": True, "browserContextId": "ctx-1"},
+                {"url": "about:blank", "background": True, "browserContextId": "ctx-1"},
+            ])
+            dispose_calls = [params for method, _, params in calls if method == "Target.disposeBrowserContext"]
+            self.assertEqual(dispose_calls, [{"browserContextId": "ctx-1"}])
+
+    def test_open_reuses_controller_supplied_browser_context_id_after_worker_restart(self):
+        answers = {
+            **self.page,
+            "Target.getBrowserContexts": {"browserContextIds": ["ctx-from-controller"]},
+            "Target.getTargets": {"targetInfos": [{"type": "page", "targetId": "t1", "browserContextId": "ctx-from-controller"}]},
+            "Target.createTarget": {"targetId": "t2"},
+            "Target.attachToTarget": {"sessionId": "s2"},
+        }
+        req = {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a", "browserContextId": "ctx-from-controller"}
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker([self.hello, req], root, answers)
+            self.assertTrue(outbox[1]["ok"])
+            self.assertEqual(outbox[1]["result"]["browserContextId"], "ctx-from-controller")
+            self.assertEqual([c for c in calls if c[0] == "Target.createBrowserContext"], [])
+            self.assertIn(("Target.createTarget", None, {"url": "about:blank", "background": True, "browserContextId": "ctx-from-controller"}), calls)
+
+    def test_close_after_worker_restart_keeps_a_context_that_still_has_a_page(self):
+        answers = {
+            **self.page,
+            "Target.getBrowserContexts": {"browserContextIds": ["ctx-1"]},
+            "Target.createTarget": {"targetId": "t2"},
+            "Target.attachToTarget": {"sessionId": "s2"},
+            "Target.closeTarget": {"success": True},
+            "Target.getTargets": {"targetInfos": [{"type": "page", "targetId": "t1", "browserContextId": "ctx-1"}]},
+        }
+        messages = [
+            self.hello,
+            {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a", "browserContextId": "ctx-1"},
+            {"id": 2, "action": "close", "endpoint": ENDPOINT, "target": "t2", "session": "s2", "browserContextId": "ctx-1"},
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(messages, root, answers)
+            self.assertTrue(outbox[2]["ok"])
+            self.assertEqual([c for c in calls if c[0] == "Target.disposeBrowserContext"], [])
+
+    def test_close_succeeds_when_the_context_check_fails(self):
+        answers = {**self.page, "Target.closeTarget": {"success": True}, "Target.getTargets": RuntimeError("gone")}
+        messages = [self.hello, {"id": 1, "action": "close", "endpoint": ENDPOINT, "target": "t1", "session": "s1", "browserContextId": "ctx-1"}]
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, _, _ = self.run_worker(messages, root, answers)
+            self.assertEqual(outbox[1]["result"], {"success": True})
+
+    def test_open_replaces_a_remembered_context_with_no_page_left(self):
+        answers = {
+            **self.page,
+            "Target.getBrowserContexts": {"browserContextIds": ["ctx-old"]},
+            "Target.getTargets": {"targetInfos": []},
+            "Target.disposeBrowserContext": RuntimeError("refused"),
+            "Target.createBrowserContext": {"browserContextId": "ctx-new"},
+            "Target.createTarget": {"targetId": "t1"},
+            "Target.attachToTarget": {"sessionId": "s1"},
+        }
+        messages = [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "a", "browserContextId": "ctx-old"}]
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, _, _ = self.run_worker(messages, root, answers)
+            self.assertEqual(outbox[1]["result"]["browserContextId"], "ctx-new")
+
+    def test_open_replaces_a_remembered_context_that_the_browser_no_longer_has(self):
+        answers = {
+            **self.page,
+            "Target.getBrowserContexts": {"browserContextIds": []},
+            "Target.createBrowserContext": {"browserContextId": "ctx-new"},
+            "Target.createTarget": {"targetId": "t1"},
+            "Target.attachToTarget": {"sessionId": "s1"},
+        }
+        req = {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a", "browserContextId": "ctx-gone"}
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, _, _ = self.run_worker([self.hello, req], root, answers)
+            self.assertEqual(outbox[1]["result"]["browserContextId"], "ctx-new")
+
+    def test_open_disposes_new_context_on_create_target_or_attach_failure(self):
+        for fail_method in ("Target.createTarget", "Target.attachToTarget"):
+            with self.subTest(fail_method=fail_method), tempfile.TemporaryDirectory() as root:
+                answers = {
+                    **self.page,
+                    "Target.createBrowserContext": {"browserContextId": "ctx-rollback"},
+                    "Target.createTarget": RuntimeError("create failed") if fail_method == "Target.createTarget" else {"targetId": "t1"},
+                    "Target.attachToTarget": RuntimeError("attach failed") if fail_method == "Target.attachToTarget" else {"sessionId": "s1"},
+                    "Target.closeTarget": {"success": True},
+                    "Target.disposeBrowserContext": {},
+                }
+                _, outbox, calls, _ = self.run_worker(
+                    [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "temp"}],
+                    root,
+                    answers,
+                )
+                self.assertFalse(outbox[1]["ok"])
+                self.assertIn(("Target.disposeBrowserContext", None, {"browserContextId": "ctx-rollback"}), calls)
+
+    def test_open_does_not_dispose_reused_context_on_failure(self):
+        answers = {
+            **self.page,
+            "Target.createTarget": {"targetId": "t2"},
+            "Target.attachToTarget": RuntimeError("attach failed"),
+            "Target.getBrowserContexts": {"browserContextIds": ["ctx-shared"]},
+            "Target.closeTarget": {"success": True},
+            "Target.disposeBrowserContext": {},
+        }
+        req = {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "user-a", "browserContextId": "ctx-shared"}
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker([self.hello, req], root, answers)
+            self.assertFalse(outbox[1]["ok"])
+            self.assertEqual([c for c in calls if c[0] == "Target.disposeBrowserContext"], [])
+
+    def test_open_skips_profile_of_for_isolated_host_tabs_and_validates_context_name(self):
+        answers = {
+            **self.page,
+            "Target.createBrowserContext": {"browserContextId": "ctx-host"},
+            "Target.createTarget": {"targetId": "t-host"},
+            "Target.attachToTarget": {"sessionId": "s-host"},
+        }
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(
+                [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT, "host": "desk", "isolatedContext": "clean"}],
+                root,
+                answers,
+            )
+            self.assertTrue(outbox[1]["ok"])
+            self.assertNotIn("profile", outbox[1]["result"])
+            self.assertEqual([c for c in calls if c[0] == "Page.navigate"], [])
+
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(
+                [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "bad name!"}],
+                root,
+                answers,
+            )
+            self.assertFalse(outbox[1]["ok"])
+            self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

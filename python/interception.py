@@ -6,6 +6,7 @@ from fnmatch import fnmatchcase
 import json
 import re
 import threading
+import time
 from urllib.parse import urlsplit, urlunsplit
 
 TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
@@ -16,11 +17,13 @@ ABORT_REASONS = frozenset({
     'NameNotResolved', 'InternetDisconnected', 'AddressUnreachable',
     'BlockedByClient', 'BlockedByResponse',
 })
+ABORT_REASONS_LIST = ', '.join(sorted(ABORT_REASONS))
 CDP_RESOURCE_TYPES = frozenset({
     'Document', 'Stylesheet', 'Image', 'Media', 'Font', 'Script', 'TextTrack',
     'XHR', 'Fetch', 'Prefetch', 'EventSource', 'WebSocket', 'Manifest',
     'SignedExchange', 'Ping', 'CSPViolationReport', 'Preflight', 'FedCM', 'Other',
 })
+CDP_RESOURCE_TYPES_BY_LOWER = {name.lower(): name for name in CDP_RESOURCE_TYPES}
 SETUP_TIMEOUT = 5
 
 
@@ -147,7 +150,7 @@ def validate_rules(rules):
             elif isinstance(a, dict):
                 _check_unknown_keys(a, ('errorReason',), f'{prefix}.abort')
                 if 'errorReason' in a and (not isinstance(a['errorReason'], str) or a['errorReason'] not in ABORT_REASONS):
-                    raise ValueError(f'{prefix}.abort.errorReason must be a valid CDP Network.ErrorReason')
+                    raise ValueError(f'{prefix}.abort.errorReason must be a valid CDP Network.ErrorReason; one of: {ABORT_REASONS_LIST}')
             else:
                 raise ValueError(f'{prefix}.abort must be True or a dict with optional errorReason')
 
@@ -192,8 +195,23 @@ def cdp_url_pattern(pattern):
 class RuleSet:
     def __init__(self, rules):
         validate_rules(rules)
-        self.rules = rules
-        self.counts = [0] * len(rules)
+        normalized = []
+        warnings = []
+        for index, rule in enumerate(rules):
+            m = rule['match']
+            if 'resourceType' in m:
+                canonical = CDP_RESOURCE_TYPES_BY_LOWER.get(m['resourceType'].lower())
+                if canonical is not None:
+                    rule = {**rule, 'match': {**m, 'resourceType': canonical}}
+                else:
+                    warnings.append(
+                        f'rules[{index}].match.resourceType is not a recognized CDP resourceType; using untyped Fetch.enable fallback'
+                    )
+            normalized.append(rule)
+        self.rules = normalized
+        self.counts = [0] * len(normalized)
+        self.max_matches = [rule.get('maxMatches', 1) for rule in normalized]
+        self.warnings = warnings
 
     def cdp_patterns(self):
         grouped = {}
@@ -361,6 +379,7 @@ class Interceptor:
             # Disconnecting this dedicated session also releases Fetch pauses after crash/EOF.
             self.ws.close()
             with self.lock:
+                self.fetch_enabled = False
                 waiting = list(self.pending.values())
                 self.pending.clear()
             for method, future in waiting:
@@ -411,19 +430,24 @@ class Interceptor:
 
     def status(self):
         with self.lock:
-            return {'active': self.thread.is_alive() and self.error is None, 'matches': list(self.rules.counts),
+            return {'active': self.thread.is_alive() and self.error is None, 'fetchEnabled': self.fetch_enabled,
+                    'exhausted': self.rules.exhausted(), 'matches': list(self.rules.counts),
+                    'maxMatches': list(self.rules.max_matches), 'warnings': list(self.rules.warnings),
                     'events': [dict(item) for item in self.journal], 'error': self.error, 'observed': self.observed, 'lastResourceType': self.last_type,
                     'verification': 'CDP Fetch dispatch only; verify the page behavior, server response, and resulting state separately.'}
 
-    def close(self):
+    def close(self, deadline=None):
         try:
             future = None
+            fetch_timeout = 3 if deadline is None else min(3, deadline - time.monotonic())
             with self.lock:
                 if self.thread.is_alive() and self.session and self.fetch_enabled:
                     self.fetch_enabled = False
-                    future = self.send('Fetch.disable', {})
+                    if fetch_timeout > 0:
+                        future = self.send('Fetch.disable', {})
             if future is not None:
-                future.result(timeout=3)
+                future.result(timeout=fetch_timeout)
         finally:
             self.ws.close()
-            self.thread.join(timeout=3)
+            join_timeout = 3 if deadline is None else max(0.0, min(3, deadline - time.monotonic()))
+            self.thread.join(timeout=join_timeout)

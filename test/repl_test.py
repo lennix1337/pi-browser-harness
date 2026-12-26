@@ -6,6 +6,7 @@ import importlib.util
 import sys
 import threading
 import time
+import types
 import unittest
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -932,6 +933,95 @@ class Interception(unittest.TestCase):
         self.assertIn("after setup", result["error"])
         self.assertIsNotNone(tab.interceptor)
 
+    def test_intercept_status_and_stop_include_exhaustion_fields_and_warnings(self):
+        import json
+
+        _, _, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+        self.addCleanup(tab.close)
+
+        idle = tab.run("import json\nprint(json.dumps(intercept_status()))")
+        self.assertEqual(idle["status"], "ok")
+        self.assertEqual(json.loads(idle["output"]), {
+            "active": False,
+            "fetchEnabled": False,
+            "exhausted": False,
+            "events": [],
+            "matches": [],
+            "maxMatches": [],
+            "warnings": [],
+        })
+
+        idle_stop = tab.run("print(json.dumps(intercept_stop()))")
+        self.assertEqual(idle_stop["status"], "ok")
+        self.assertEqual(json.loads(idle_stop["output"]), {
+            "active": False,
+            "fetchEnabled": False,
+            "exhausted": False,
+            "events": [],
+            "matches": [],
+            "maxMatches": [],
+            "warnings": [],
+        })
+
+        socket = self._mock_socket()
+        with patch("websockets.sync.client.connect", return_value=socket):
+            started = tab.run(
+                "print(json.dumps(intercept(["
+                "{'match': {'urlPattern': 'http://localhost:1234/*', 'resourceType': 'SecretKind'}, 'edit': {'method': 'PUT'}, 'maxMatches': 2}"
+                "])))"
+            )
+        self.assertEqual(started["status"], "ok")
+        armed = json.loads(started["output"])
+        self.assertTrue(armed["active"])
+        self.assertTrue(armed["fetchEnabled"])
+        self.assertFalse(armed["exhausted"])
+        self.assertEqual(armed["matches"], [0])
+        self.assertEqual(armed["maxMatches"], [2])
+        self.assertEqual(len(armed["warnings"]), 1)
+        self.assertIn("rules[0]", armed["warnings"][0])
+        self.assertNotIn("SecretKind", started["output"])
+
+        stopped = tab.run("print(json.dumps(intercept_stop()))")
+        self.assertEqual(stopped["status"], "ok")
+        snap = json.loads(stopped["output"])
+        self.assertFalse(snap["active"])
+        self.assertFalse(snap["fetchEnabled"])
+        self.assertFalse(snap["exhausted"])
+        self.assertEqual(snap["matches"], [0])
+        self.assertEqual(snap["maxMatches"], [2])
+        self.assertEqual(len(snap["warnings"]), 1)
+        self.assertIsNone(tab.interceptor)
+
+        # Also verify intercept_stop preserves exhausted=True while forcing active/fetchEnabled=False.
+        socket2 = self._mock_socket()
+        with patch("websockets.sync.client.connect", return_value=socket2):
+            tab.run("intercept([{'match': {'urlPattern': 'http://localhost:1234/*'}, 'fulfill': {'status': 500}, 'maxMatches': 1}])")
+        socket2.incoming.put(json.dumps({
+            "method": "Fetch.requestPaused",
+            "sessionId": "owned-session",
+            "params": {"requestId": "r1", "resourceType": "Fetch", "request": {"url": "http://localhost:1234/a", "method": "GET", "headers": {}}},
+        }))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            st = tab.interceptor.status()
+            if st["exhausted"] and not st["fetchEnabled"]:
+                break
+            time.sleep(0.01)
+        after_exhaust = json.loads(tab.run("print(json.dumps(intercept_status()))")["output"])
+        self.assertTrue(after_exhaust["active"])
+        self.assertFalse(after_exhaust["fetchEnabled"])
+        self.assertTrue(after_exhaust["exhausted"])
+        self.assertEqual(after_exhaust["matches"], [1])
+        self.assertEqual(after_exhaust["maxMatches"], [1])
+
+        stopped_exhausted = json.loads(tab.run("print(json.dumps(intercept_stop()))")["output"])
+        self.assertFalse(stopped_exhausted["active"])
+        self.assertFalse(stopped_exhausted["fetchEnabled"])
+        self.assertTrue(stopped_exhausted["exhausted"])
+        self.assertEqual(stopped_exhausted["matches"], [1])
+        self.assertEqual(stopped_exhausted["maxMatches"], [1])
+        self.assertEqual(stopped_exhausted["warnings"], [])
+
 
 class EmulationHelpers(unittest.TestCase):
     def test_resize_applies_and_resets_device_metrics_on_owned_session(self):
@@ -947,14 +1037,37 @@ class EmulationHelpers(unittest.TestCase):
         self.assertIn(("Emulation.clearDeviceMetricsOverride", "owned-session", {}), harness.calls)
         self.assertIsNone(tab._viewport)
 
+    def test_resize_no_args_returns_active_viewport_without_cdp_or_effect(self):
+        harness, _, tab = make_tab(self)
+        res = tab.run("resize()\n1/0")
+        self.assertEqual(res["status"], "error", "read-only resize() inspection is not an effect")
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, {"Runtime.evaluate"})
+        harness.answers["Runtime.evaluate"] = {"result": {"value": [1280, 720, 1]}}
+        unset = tab.run("resize()")
+        self.assertEqual(unset["output"].strip(), "{'width': 1280, 'height': 720, 'deviceScaleFactor': 1, 'mobile': False}")
+
+        tab.run("resize(375, 812, device_scale_factor=2, mobile=True)")
+        harness.calls.clear()
+        current = tab.run("resize()")
+        self.assertEqual(current["status"], "ok")
+        self.assertEqual(
+            current["output"].strip(),
+            "{'width': 375, 'height': 812, 'deviceScaleFactor': 2, 'mobile': True}",
+        )
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
+
+        tab.run("resize(reset=True)")
+        self.assertIsNone(tab._viewport)
+
     def test_resize_rejects_invalid_arguments_before_sending_cdp(self):
         harness, _, tab = make_tab(self)
         bad_calls = [
-            "resize()",
             "resize(0, 800)",
             "resize(800, -1)",
             "resize(True, 800)",
             "resize(375.5, 812)",
+            "resize(mobile=True)",
+            "resize(device_scale_factor=2)",
             "resize(375, 812, device_scale_factor=0)",
             "resize(375, 812, device_scale_factor=-2)",
             "resize(375, 812, device_scale_factor=11)",
@@ -1089,12 +1202,149 @@ class EmulationHelpers(unittest.TestCase):
         harness, _, tab = make_tab(self)
         tab.run("resize(390, 844, mobile=True)")
         tab.run("emulate(color_scheme='dark', network='offline')")
+        closed = []
+        tab.interceptor = types.SimpleNamespace(close=lambda: closed.append(True))
         harness.calls.clear()
         tab.join("reconnected-session")
+        self.assertEqual(tab.take_cleared(), ["viewport", "emulation", "interception"])
+        self.assertEqual(tab.take_cleared(), [])
+        self.assertEqual(closed, [True])
+        self.assertIsNone(tab.interceptor)
         self.assertIsNone(tab._viewport)
         self.assertEqual(tab._emulation, {})
         self.assertEqual(harness.calls, [])
         self.assertEqual(tab.run("emulate()")["output"].strip(), "{}")
+        self.assertIsNone(tab._viewport)
+        tab.join("third-session")
+        self.assertEqual(tab.take_cleared(), [])
+
+
+class ScreenshotAndPdf(unittest.TestCase):
+    def test_element_screenshot_clips_the_content_quads_to_the_visible_page(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-42"}}
+        harness.answers["DOM.getContentQuads"] = {"quads": [[100, 500, 400, 500, 400, 900, 100, 900]]}
+        harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 1000, "clientWidth": 800, "clientHeight": 600}}
+        harness.answers["Page.captureScreenshot"] = {"data": "UE5H"}
+        shot = tab.screenshot(id=42, format="webp", quality=75)
+        self.assertEqual((shot["width"], shot["height"]), (300, 100))
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-42"}), harness.calls)
+        self.assertIn(("DOM.scrollIntoViewIfNeeded", "owned-session", {"objectId": "obj-42"}), harness.calls)
+        capture = [p for m, _, p in harness.calls if m == "Page.captureScreenshot"][0]
+        self.assertEqual(capture["clip"], {"x": 100, "y": 1500, "width": 300, "height": 100, "scale": 1.0})
+        self.assertEqual((capture["format"], capture["quality"]), ("webp", 75))
+
+    def test_omit_background_sets_and_clears_override_even_on_failure(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"clientWidth": 800, "clientHeight": 600}}
+        harness.answers["Page.captureScreenshot"] = {"data": "UE5H"}
+        shot = tab.screenshot(omit_background=True)
+        self.assertEqual(shot["format"], "png")
+        with self.assertRaisesRegex(ValueError, "no transparency"):
+            tab.screenshot(format="jpeg", omit_background=True)
+        bg_calls = [p for m, _, p in harness.calls if m == "Emulation.setDefaultBackgroundColorOverride"]
+        self.assertEqual(bg_calls, [{"color": {"r": 0, "g": 0, "b": 0, "a": 0}}, {}])
+
+        harness.calls.clear()
+        harness.fail["Page.captureScreenshot"] = "capture failed"
+        with self.assertRaisesRegex(RuntimeError, "capture failed"):
+            tab.screenshot(format="png", omit_background=True)
+        bg_calls = [p for m, _, p in harness.calls if m == "Emulation.setDefaultBackgroundColorOverride"]
+        self.assertEqual(bg_calls, [{"color": {"r": 0, "g": 0, "b": 0, "a": 0}}, {}])
+
+    def test_screenshot_rejects_invalid_and_conflicting_arguments(self):
+        harness, _, tab = make_tab(self)
+        bad_kwargs = [
+            {"full": True, "id": 5},
+            {"full": True, "selector": "#app"},
+            {"id": 5, "selector": "#app"},
+            {"format": "png", "quality": 80},
+            {"format": "gif"},
+            {"quality": -1},
+            {"quality": 101},
+            {"quality": True},
+            {"id": 0},
+            {"id": True},
+            {"selector": "   "},
+            {"omit_background": "yes"},
+            {"full": "yes"},
+            {"max_width": 50},
+        ]
+        for kwargs in bad_kwargs:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                tab.screenshot(**kwargs)
+        self.assertEqual(harness.calls, [])
+
+    def test_element_screenshot_reports_detached_missing_and_zero_size_elements(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["DOM.resolveNode"] = {"object": {}}
+        with self.assertRaisesRegex(RuntimeError, "detached"):
+            tab.screenshot(id=99)
+
+        harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-1"}}
+        harness.answers["DOM.getContentQuads"] = {"quads": []}
+        with self.assertRaisesRegex(RuntimeError, "zero size"):
+            tab.screenshot(id=99)
+
+        harness.answers["Runtime.evaluate"] = {"exceptionDetails": {"exception": {"description": "Error: No element matches selector: .missing"}}}
+        with self.assertRaisesRegex(RuntimeError, "No element matches selector"):
+            tab.screenshot(selector=".missing")
+
+    def test_repl_screenshot_writes_matching_extension_and_is_read_only(self):
+        import os
+        import tempfile
+        for fmt, ext in (("jpeg", ".jpg"), ("png", ".png"), ("webp", ".webp")):
+            with self.subTest(fmt=fmt), tempfile.TemporaryDirectory() as home:
+                harness, _, tab = make_tab(self)
+                harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"clientWidth": 640, "clientHeight": 480}}
+                harness.answers["Page.captureScreenshot"] = {"data": "QUJD"}
+                with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": home}):
+                    res = tab.run(f"p = screenshot(format={fmt!r})\nassert str(p).endswith({ext!r})\n1/0")
+                self.assertEqual(res["status"], "error", "screenshot() is read-only")
+                files = list((Path(home) / "shots").glob(f"*{ext}"))
+                self.assertEqual(len(files), 1)
+                self.assertEqual(files[0].read_bytes(), b"ABC")
+
+    def test_print_to_pdf_is_read_only_and_repl_pdf_writes_file(self):
+        import os
+        import tempfile
+        self.assertFalse(repl.is_effect("Page.printToPDF"))
+        with tempfile.TemporaryDirectory() as home:
+            harness, _, tab = make_tab(self)
+            harness.answers["Page.printToPDF"] = {"data": "JVBERi0xLjQK"}
+            with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": home}):
+                res = tab.run("pdf(landscape=True, print_background=True, scale=0.8, paper_width=8.5, paper_height=11, margin_top=0.5, page_ranges='1-2')")
+            self.assertEqual(res["status"], "ok")
+            self.assertIn("[pdf] ", res["output"])
+            pdf_call = [p for m, _, p in harness.calls if m == "Page.printToPDF"][0]
+            self.assertEqual(pdf_call["landscape"], True)
+            self.assertEqual(pdf_call["printBackground"], True)
+            self.assertEqual(pdf_call["scale"], 0.8)
+            self.assertEqual(pdf_call["paperWidth"], 8.5)
+            self.assertEqual(pdf_call["paperHeight"], 11.0)
+            self.assertEqual(pdf_call["marginTop"], 0.5)
+            self.assertEqual(pdf_call["pageRanges"], "1-2")
+            files = list((Path(home) / "pdfs").glob("*.pdf"))
+            self.assertEqual(len(files), 1)
+            self.assertEqual(files[0].read_bytes(), b"%PDF-1.4\n")
+
+    def test_pdf_validates_args_and_reports_non_headless_error(self):
+        harness, _, tab = make_tab(self)
+        for bad in [
+            {"landscape": "yes"},
+            {"scale": 0.05},
+            {"scale": 2.5},
+            {"paper_width": 0},
+            {"margin_left": -0.1},
+            {"page_ranges": 123},
+        ]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                tab.pdf(**bad)
+        self.assertEqual(harness.calls, [])
+
+        harness.fail["Page.printToPDF"] = "CDP -32000: PrintToPDF is not implemented"
+        with self.assertRaisesRegex(RuntimeError, "headless browser"):
+            tab.pdf()
 
 
 if __name__ == "__main__":

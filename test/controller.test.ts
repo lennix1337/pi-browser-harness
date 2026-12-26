@@ -392,10 +392,161 @@ test('open validates viewport and colorScheme before dispatch and forwards them 
     colorScheme: 'dark',
   });
   assert.equal(opened.isError, false);
+  assert.deepEqual(opened.value.viewport, { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  assert.equal(opened.value.colorScheme, 'dark');
   assert.equal(valid.calls.length, 2);
   assert.equal(valid.calls[0].action, 'open');
   assert.deepEqual(valid.calls[0].viewport, { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
   assert.equal(valid.calls[0].colorScheme, 'dark');
   assert.equal(valid.calls[1].action, 'exec');
   assert.equal(valid.calls[1].code, 'goto("https://example.com")');
+});
+
+test('reconnect attaches a note naming cleared overrides on screenshot, exec, and state, and notes lost prior overrides on worker restart', async () => {
+  let step = 0;
+  const controller = new Controller(async request => {
+    if (request.action === 'open') {
+      return {
+        target: 'owned',
+        session: 's0',
+        viewport: { width: 390, height: 844, deviceScaleFactor: 1, mobile: false },
+        colorScheme: 'dark',
+      };
+    }
+    step++;
+    if (request.action === 'screenshot') {
+      return {
+        data: Buffer.from('JPG').toString('base64'),
+        format: 'jpeg',
+        width: 390,
+        height: 844,
+        url: 'https://example.com/',
+        session: `s${step}`,
+        kept: true,
+        cleared: ['viewport', 'emulation'],
+      };
+    }
+    if (request.action === 'exec') {
+      return {
+        ...ok('ok'),
+        session: `s${step}`,
+        kept: true,
+        cleared: ['viewport', 'emulation', 'interception'],
+      };
+    }
+    return {
+      ...ok('state'),
+      session: `s${step}`,
+      kept: false,
+      cleared: [],
+    };
+  });
+
+  const opened = await controller.execute({ action: 'open', viewport: { width: 390, height: 844 }, colorScheme: 'dark' });
+  assert.deepEqual(opened.value.viewport, { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+  assert.equal(opened.value.colorScheme, 'dark');
+
+  const shot = await controller.execute({ action: 'screenshot', tab: 'owned' });
+  assert.equal(shot.isError, false);
+  assert.match(shot.value.note, /made again.*variables kept; cleared overrides: viewport, emulation\./);
+
+  const cell = await controller.execute({ action: 'exec', tab: 'owned', code: '1' });
+  assert.equal(cell.isError, false);
+  assert.match(cell.value.note, /made again.*variables kept; cleared overrides: viewport, emulation, interception\./);
+
+  const st = await controller.execute({ action: 'state', tab: 'owned' });
+  assert.equal(st.isError, false);
+  assert.match(st.value.note, /made again.*variables lost; cleared overrides: viewport, emulation\./);
+});
+
+test('open validates isolatedContext before dispatch and treats default as default context', async () => {
+  const { controller, calls } = fixture();
+  const invalid: unknown[] = [
+    { action: 'open', isolatedContext: '' },
+    { action: 'open', isolatedContext: 'user a' },
+    { action: 'open', isolatedContext: '../escape' },
+    { action: 'open', isolatedContext: 'user.a' },
+    { action: 'open', isolatedContext: 'a'.repeat(65) },
+    { action: 'open', isolatedContext: 42 },
+  ];
+  for (const args of invalid) {
+    const res = await controller.execute(args as Args);
+    assert.equal(res.isError, true, JSON.stringify(args));
+    assert.equal(res.value.status, 'invalid_input', JSON.stringify(args));
+  }
+  assert.equal(calls.length, 0);
+
+  const def = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'default' });
+  assert.equal(def.isError, false);
+  assert.equal(def.value.isolatedContext, undefined);
+  assert.equal(calls[0].isolatedContext, undefined);
+  assert.equal(calls[0].browserContextId, undefined);
+});
+
+test('isolatedContext tracks browserContextId per (endpoint, name), surfaces status metadata, and disposes only on last tab close', async () => {
+  const calls: Request[] = [];
+  let seq = 0;
+  let ctxSeq = 0;
+  const controller = new Controller(async request => {
+    calls.push(request);
+    if (request.action === 'open') {
+      const target = `tab-${++seq}`;
+      const browserContextId = request.isolatedContext
+        ? (request.browserContextId ?? `ctx-${++ctxSeq}`)
+        : undefined;
+      return {
+        target,
+        session: `s-${seq}`,
+        ...(request.isolatedContext ? { isolatedContext: request.isolatedContext, browserContextId } : {}),
+      };
+    }
+    if (request.action === 'close') return { success: true };
+    return ok('done');
+  });
+
+  const a1 = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'user-a' });
+  assert.equal(a1.isError, false);
+  assert.equal(a1.value.isolatedContext, 'user-a');
+  assert.equal(calls[0].isolatedContext, 'user-a');
+  assert.equal(calls[0].browserContextId, undefined);
+
+  const a2 = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'user-a' });
+  assert.equal(a2.isError, false);
+  assert.equal(a2.value.isolatedContext, 'user-a');
+  assert.equal(calls[1].browserContextId, 'ctx-1');
+
+  const b1 = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'user-b' });
+  assert.equal(b1.isError, false);
+  assert.equal(calls[2].browserContextId, undefined);
+
+  const otherEndpoint = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9555', isolatedContext: 'user-a' });
+  assert.equal(otherEndpoint.isError, false);
+  assert.equal(calls[3].browserContextId, undefined);
+
+
+  const closeA1 = await controller.execute({ action: 'close', tab: 'tab-1' });
+  assert.equal(closeA1.isError, false);
+
+  const closeA2 = await controller.execute({ action: 'close', tab: 'tab-2' });
+  assert.equal(closeA2.isError, false);
+  assert.equal(calls[5].browserContextId, 'ctx-1');
+
+  const a3 = await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', isolatedContext: 'user-a' });
+  assert.equal(a3.isError, false);
+  assert.equal(calls[6].browserContextId, 'ctx-1', 'the bridge asks the browser whether it still exists');
+});
+
+test('host open with isolatedContext marks profile isolated and does not claim everyday logins', async () => {
+  const controller = new Controller(
+    async request => ({ target: 'tab-h', session: 's-h', isolatedContext: request.isolatedContext, browserContextId: 'ctx-h' }),
+    async () => true,
+    undefined,
+    async () => 'http://127.0.0.1:19222',
+  );
+  const res = await controller.execute({ action: 'open', host: 'desk', isolatedContext: 'signup-test' });
+  assert.equal(res.isError, false);
+  assert.equal(res.value.profile, 'isolated');
+  assert.equal(res.value.isolatedContext, 'signup-test');
+  assert.match(res.value.note, /isolated context "signup-test" on desk/);
+  assert.doesNotMatch(res.value.note, /logins of that profile/);
 });

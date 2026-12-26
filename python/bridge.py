@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 import signal
 import sys
+import threading
 import time
 from urllib.error import URLError
 from urllib.parse import urlparse
@@ -124,6 +125,15 @@ def prepare(endpoint):
 
 REMOVED = {"navigate", "inspect", "click", "type", "evaluate", "network", "intercept_start", "intercept_status", "intercept_stop"}
 DOMAINS = ("Page", "Network", "DOM", "Runtime")
+ISOLATED_CONTEXT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def validate_isolated_context(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not ISOLATED_CONTEXT_RE.fullmatch(value):
+        raise ValueError("isolatedContext must be 1..64 letters, digits, hyphens, or underscores.")
+    return None if value == "default" else value
 
 
 PROFILE_JS = "document.querySelector('#profile_path')?.textContent"
@@ -144,22 +154,50 @@ def profile_of(target, session):
     return re.split(r"[\\/]", path.strip())[-1] or None
 
 
-def rest(tab):
+CLOSE_ALL_BUDGET = 1.5
+
+
+def rest(tab, deadline=None):
     """Stop a tab nobody acts on. The page and its state stay; `wake` or a person selecting the tab resumes it.
 
     Focus emulation goes first: while it is on, Chromium shows the tab again and drops the freeze.
     """
     from browser_harness.helpers import cdp
-    cdp("Emulation.setFocusEmulationEnabled", session_id=tab.session, enabled=False)
+
+    def call(method, default_timeout=None, **params):
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"{method} timed out")
+            params["_response_timeout"] = min(1.0, remaining)
+        elif default_timeout is not None:
+            params["_response_timeout"] = default_timeout
+        return cdp(method, session_id=tab.session, **params)
+
+    call("Emulation.setFocusEmulationEnabled", enabled=False)
     # The front tab of a window stays visible. On a desktop a person may be reading it. A Linux host is a server: its
     # virtual display has no reader, and a front tab there draws at full rate for days.
     if sys.platform != "linux" or tab.away:
         # Below the host's 3 s shutdown grace: a hung page must not get this worker killed before it ends its daemon.
-        seen = cdp("Runtime.evaluate", session_id=tab.session, expression="document.visibilityState", _response_timeout=1)
+        seen = call("Runtime.evaluate", default_timeout=1, expression="document.visibilityState")
         if seen["result"].get("value") != "hidden":
             return False
-    cdp("Page.setWebLifecycleState", session_id=tab.session, state="frozen")
+    call("Page.setWebLifecycleState", state="frozen")
     return True
+
+
+def _close_tab(tab, deadline):
+    try:
+        with contextlib.suppress(Exception):
+            tab.stop_interceptor(deadline=deadline)
+        with contextlib.suppress(Exception):
+            tab.clear_emulation(deadline=deadline)
+        # After this session no one can act on its tabs: they stay open for a person, at rest.
+        with contextlib.suppress(Exception):
+            rest(tab, deadline=deadline)
+    finally:
+        with contextlib.suppress(Exception):
+            tab.close(deadline=deadline)
 
 
 def wake(tab):
@@ -167,6 +205,14 @@ def wake(tab):
     cdp("Page.setWebLifecycleState", session_id=tab.session, state="active")
     cdp("Emulation.setFocusEmulationEnabled", session_id=tab.session, enabled=True)
     tab.router.set_resting(tab.session, False)
+
+
+def _has_page(context_id, closed=None):
+    """Ask the browser: it has every page of the context, this worker only what it opened since it started."""
+    from browser_harness.helpers import cdp
+
+    return any(info["type"] == "page" and info.get("browserContextId") == context_id and info["targetId"] != closed
+               for info in cdp("Target.getTargets")["targetInfos"])
 
 
 class Worker:
@@ -177,6 +223,7 @@ class Worker:
         self.start_router = start_router
         self.router = None
         self.daemon = None
+        self.contexts = {}
 
     def _router(self):
         if self.router is None:
@@ -241,20 +288,44 @@ class Worker:
         cdp("Page.addScriptToEvaluateOnNewDocument", session_id=session, source=WEBMCP_SHIM_JS)
         return session
 
-    def open(self, host=None, viewport=None, color_scheme=None):
+    def open(self, host=None, viewport=None, color_scheme=None, isolated_context=None, browser_context_id=None):
         from browser_harness.helpers import cdp
         from repl import validate_emulate_args, validate_viewport_dict
         validated_viewport = validate_viewport_dict(viewport)
         if color_scheme is not None:
             validate_emulate_args(color_scheme=color_scheme)
-        target = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]
+        validated_context = validate_isolated_context(isolated_context)
+        if browser_context_id is not None and (not isinstance(browser_context_id, str) or not browser_context_id):
+            raise ValueError("browserContextId must be a non-empty string.")
+        ctx_id = None
+        created_ctx = False
+        if validated_context is not None:
+            ctx_id = browser_context_id or self.contexts.get(validated_context)
+            # A remembered context ends with its browser, which can come back on the same endpoint.
+            if ctx_id and ctx_id not in cdp("Target.getBrowserContexts")["browserContextIds"]:
+                ctx_id = None
+            # One with no page left (its pop-up closed itself) still holds the old login.
+            elif ctx_id and not _has_page(ctx_id):
+                with contextlib.suppress(Exception):
+                    cdp("Target.disposeBrowserContext", browserContextId=ctx_id)
+                ctx_id = None
+            if not ctx_id:
+                ctx_id = cdp("Target.createBrowserContext")["browserContextId"]
+                created_ctx = True
+        target = None
         tab = None
+        applied_viewport = None
+        applied_color_scheme = None
         try:
+            create_params = {"url": "about:blank", "background": True}
+            if ctx_id is not None:
+                create_params["browserContextId"] = ctx_id
+            target = cdp("Target.createTarget", **create_params)["targetId"]
             session = self.attach(target)
-            profile = profile_of(target, session) if host else None
+            profile = None if validated_context else (profile_of(target, session) if host else None)
             tab = self.tab({"target": target, "session": session, "host": host}, fresh=True)
             if validated_viewport is not None:
-                tab.apply_viewport(
+                applied_viewport = tab.apply_viewport(
                     width=validated_viewport["width"],
                     height=validated_viewport["height"],
                     device_scale_factor=validated_viewport["deviceScaleFactor"],
@@ -262,20 +333,39 @@ class Worker:
                 )
             if color_scheme is not None:
                 tab.apply_emulation(color_scheme=color_scheme)
+                applied_color_scheme = color_scheme
         except Exception:
             if tab is not None:
                 with contextlib.suppress(Exception):
                     tab.close()
-            try:
-                cdp("Target.closeTarget", targetId=target)
-            finally:
-                raise
-        return {"target": target, "session": session, **({"profile": profile} if profile else {})}
+            if target is not None:
+                with contextlib.suppress(Exception):
+                    cdp("Target.closeTarget", targetId=target)
+            if created_ctx and ctx_id is not None:
+                with contextlib.suppress(Exception):
+                    cdp("Target.disposeBrowserContext", browserContextId=ctx_id)
+            raise
+        if validated_context is not None and ctx_id is not None:
+            self.contexts[validated_context] = ctx_id
+        return {
+            "target": target,
+            "session": session,
+            **({"profile": profile} if profile else {}),
+            **({"viewport": applied_viewport} if applied_viewport is not None else {}),
+            **({"colorScheme": applied_color_scheme} if applied_color_scheme is not None else {}),
+            **({"isolatedContext": validated_context, "browserContextId": ctx_id} if validated_context and ctx_id else {}),
+        }
 
     def dispatch(self, request, on_output=None):
         action = request.get("action")
         if action == "open":
-            return self.open(request.get("host"), viewport=request.get("viewport"), color_scheme=request.get("colorScheme"))
+            return self.open(
+                request.get("host"),
+                viewport=request.get("viewport"),
+                color_scheme=request.get("colorScheme"),
+                isolated_context=request.get("isolatedContext"),
+                browser_context_id=request.get("browserContextId"),
+            )
         if action not in {"exec", "state", "screenshot", "close", "rest"}:
             raise ValueError("Unknown action")
         if action == "close":
@@ -299,27 +389,41 @@ class Worker:
                 result = tab.state(max=request.get("max", 3000))
             else:
                 result = tab.screenshot(full=bool(request.get("full")), max_width=request.get("maxWidth", 1280))
-        return {**result, "session": tab.session, "kept": kept}  # another session than asked: the tab was attached again
+        # Another session than asked: the tab was attached again. The controller keeps `overrides` to name them after a lost worker.
+        return {**result, "session": tab.session, "kept": kept, "cleared": tab.take_cleared(), "overrides": tab.overrides()}
 
     def close_tab(self, request):
         """Closing needs the target, not a live session, so a tab whose session ended can still be closed."""
         from browser_harness.helpers import cdp
-        tab = self.held(request["target"])
+        target = request["target"]
+        tab = self.held(target)
         if tab is not None:
             tab.close()
-        return cdp("Target.closeTarget", targetId=request["target"])
+        result = cdp("Target.closeTarget", targetId=target)
+        ctx_id = request.get("browserContextId")
+        if ctx_id is not None and isinstance(result, dict) and result.get("success") is True:
+            # The closed tab can still be listed for a moment. A failure here is left to the daily cleanup.
+            with contextlib.suppress(Exception):
+                if not _has_page(ctx_id, closed=target):
+                    cdp("Target.disposeBrowserContext", browserContextId=ctx_id)
+                    for name in [key for key, value in self.contexts.items() if value == ctx_id]:
+                        self.contexts.pop(name, None)
+        return result
 
-    def close_all(self):
+    def close_all(self, budget=CLOSE_ALL_BUDGET):
+        # Browser contexts with remaining open tabs are intentionally kept on session shutdown so a person can still inspect them.
         if self.router is not None:
             try:
-                for tab in self.router.snapshot():
-                    # After this session no one can act on its tabs: they stay open for a person, at rest.
-                    with contextlib.suppress(Exception):
-                        rest(tab)
-                    try:
-                        tab.close()
-                    except Exception:
-                        pass
+                tabs = self.router.snapshot()
+                deadline = time.monotonic() + max(0.0, budget)
+                # One daemon thread per tab: a hung one neither delays the others nor keeps the process alive at exit.
+                closing = [(threading.Thread(target=_close_tab, args=(tab, deadline), name="pi-tab-close", daemon=True), tab) for tab in tabs]
+                for thread, _ in closing:
+                    thread.start()
+                for thread, tab in closing:
+                    thread.join(max(0.0, deadline - time.monotonic()))
+                    if thread.is_alive():
+                        self.router.unregister(tab.session)
             finally:
                 self.router.stop()
 
