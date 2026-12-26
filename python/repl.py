@@ -1105,6 +1105,41 @@ class Tab:
             print(f"[ok] goto {url}")
             return ax.Printed(url)
 
+        def _history_step(delta, name, settle_ms):
+            history = tab.cdp("Page.getNavigationHistory") or {}
+            entries = history.get("entries")
+            idx = history.get("currentIndex")
+            target = idx + delta if isinstance(idx, int) and not isinstance(idx, bool) else -1
+            if not isinstance(entries, list) or not 0 <= target < len(entries):
+                direction = "previous" if delta < 0 else "next"
+                raise RuntimeError(f"{name} failed: no {direction} history entry")
+            entry = entries[target]
+            if not isinstance(entry, dict) or "id" not in entry:
+                raise RuntimeError(f"{name} failed: history entry missing id")
+            started = ax.now()
+            tab.cdp("Page.navigateToHistoryEntry", entryId=entry["id"])
+            tab._acted()
+            tab.ax.settle(cap_ms=settle_ms, since=started)
+            url = entry.get("url", "")
+            print(f"[ok] {name} {url}".rstrip())
+            return ax.Printed(url)
+
+        def back(settle_ms=SETTLE_MS):
+            return _history_step(-1, "back", settle_ms)
+
+        def forward(settle_ms=SETTLE_MS):
+            return _history_step(1, "forward", settle_ms)
+
+        def reload(ignore_cache=False, settle_ms=SETTLE_MS):
+            if not isinstance(ignore_cache, bool):
+                raise ValueError("reload(ignore_cache=...) must be a boolean")
+            started = ax.now()
+            tab.cdp("Page.reload", ignoreCache=ignore_cache)
+            tab._acted()
+            tab.ax.settle(cap_ms=settle_ms, since=started)
+            print("[ok] reload (ignore_cache=True)" if ignore_cache else "[ok] reload")
+            return ax.Printed("reload")
+
         def state(max=3000):
             return tab._state(max=max)
 
@@ -1395,7 +1430,8 @@ class Tab:
             return tab.cdp(method, session_id=session_id, **params)
 
         return {"__name__": "__cell__", "__builtins__": __builtins__, "__bu_echo": echo, "__bu_state": state_text, "json": json, "re": re, "time": time,
-                "math": math, "cdp": cdp, "goto": goto, "state": state, "click": click, "type": type_, "press": press,
+                "math": math, "cdp": cdp, "goto": goto, "back": back, "forward": forward, "reload": reload,
+                "state": state, "click": click, "type": type_, "press": press,
                 "scroll": scroll, "upload": upload, "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
                 "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
