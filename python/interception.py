@@ -52,6 +52,32 @@ def _cdp_error(message, reason):
     return err
 
 
+def _check_unknown_keys(mapping, allowed, path):
+    unknown = set(mapping) - set(allowed)
+    if unknown:
+        bad = sorted(unknown, key=str)[0]
+        raise ValueError(f"{path} has unknown key {str(bad)[:64]!r}; allowed keys: {', '.join(allowed)}")
+
+
+def _validate_headers(headers, path, allow_none=False):
+    if not isinstance(headers, dict) or not 1 <= len(headers) <= 32:
+        raise ValueError(f'{path} must be a dict of 1-32 headers')
+    seen = set()
+    for name, value in headers.items():
+        if not isinstance(name, str) or not TOKEN.fullmatch(name) or len(name) > 128:
+            raise ValueError(f'{path} contains an invalid header name (must be an HTTP token of 1-128 chars)')
+        lower = name.lower()
+        if lower in seen:
+            raise ValueError(f'{path} has duplicate header name {lower!r} (case-insensitive)')
+        if lower in FORBIDDEN_HEADERS:
+            raise ValueError(f'{path} forbids header {lower!r}')
+        if not ((allow_none and value is None) or text(value, 8192, empty=True)):
+            expected = 'None or a string' if allow_none else 'a string'
+            raise ValueError(f'{path}[{name!r}] value must be {expected} (<= 8192 chars, no CR/LF/NUL)')
+        seen.add(lower)
+    return seen
+
+
 def validate_rules(rules):
     if not isinstance(rules, list) or not 1 <= len(rules) <= 16:
         raise ValueError('rules must be a list of 1-16 rule objects')
@@ -65,17 +91,11 @@ def validate_rules(rules):
         prefix = f'rules[{index}]'
         if not isinstance(rule, dict):
             raise ValueError(f'{prefix} must be a dict with keys match, one of edit/fulfill/abort, and optional maxMatches')
-        unknown_rule = set(rule) - {'match', 'edit', 'fulfill', 'abort', 'maxMatches'}
-        if unknown_rule:
-            bad = sorted(unknown_rule, key=str)[0]
-            raise ValueError(f'{prefix} has unknown key {str(bad)[:64]!r}; allowed keys: match, edit, fulfill, abort, maxMatches')
+        _check_unknown_keys(rule, ('match', 'edit', 'fulfill', 'abort', 'maxMatches'), prefix)
         m, limit = rule.get('match'), rule.get('maxMatches', 1)
         if not isinstance(m, dict):
             raise ValueError(f'{prefix}.match must be a dict')
-        unknown_match = set(m) - {'urlPattern', 'urlContains', 'method', 'resourceType'}
-        if unknown_match:
-            bad = sorted(unknown_match, key=str)[0]
-            raise ValueError(f'{prefix}.match has unknown key {str(bad)[:64]!r}; allowed keys: urlPattern, urlContains, method, resourceType')
+        _check_unknown_keys(m, ('urlPattern', 'urlContains', 'method', 'resourceType'), f'{prefix}.match')
         if not text(m.get('urlPattern')) or not re.match(r'https?://[^/]+/', m['urlPattern']):
             raise ValueError(f'{prefix}.match.urlPattern must be a non-empty string (<= 2048 chars, no CR/LF/NUL) starting with http(s)://host/')
         for key in ('urlContains', 'resourceType'):
@@ -93,10 +113,7 @@ def validate_rules(rules):
             e = rule['edit']
             if not isinstance(e, dict) or not e:
                 raise ValueError(f'{prefix}.edit must be a non-empty dict')
-            unknown_edit = set(e) - {'url', 'method', 'headers', 'postData'}
-            if unknown_edit:
-                bad = sorted(unknown_edit, key=str)[0]
-                raise ValueError(f'{prefix}.edit has unknown key {str(bad)[:64]!r}; allowed keys: url, method, headers, postData')
+            _check_unknown_keys(e, ('url', 'method', 'headers', 'postData'), f'{prefix}.edit')
             if 'url' in e and not http_url(e['url']):
                 raise ValueError(f'{prefix}.edit.url must be an http(s) URL without credentials (<= 8192 chars, no CR/LF/NUL)')
             if 'method' in e and (not text(e['method'], 32) or not TOKEN.fullmatch(e['method'])):
@@ -104,29 +121,12 @@ def validate_rules(rules):
             if 'postData' in e and (not isinstance(e['postData'], str) or len(e['postData']) > 65536):
                 raise ValueError(f'{prefix}.edit.postData must be a string of at most 65536 characters')
             if 'headers' in e:
-                h = e['headers']
-                if not isinstance(h, dict) or not 1 <= len(h) <= 32:
-                    raise ValueError(f'{prefix}.edit.headers must be a dict of 1-32 headers')
-                seen = set()
-                for name, value in h.items():
-                    if not isinstance(name, str) or not TOKEN.fullmatch(name) or len(name) > 128:
-                        raise ValueError(f'{prefix}.edit.headers contains an invalid header name (must be an HTTP token of 1-128 chars)')
-                    lower = name.lower()
-                    if lower in seen:
-                        raise ValueError(f'{prefix}.edit.headers has duplicate header name {lower!r} (case-insensitive)')
-                    if lower in FORBIDDEN_HEADERS:
-                        raise ValueError(f'{prefix}.edit.headers forbids header {lower!r}')
-                    if value is not None and not text(value, 8192, empty=True):
-                        raise ValueError(f'{prefix}.edit.headers[{name!r}] value must be None or a string (<= 8192 chars, no CR/LF/NUL)')
-                    seen.add(lower)
+                _validate_headers(e['headers'], f'{prefix}.edit.headers', allow_none=True)
         elif action == 'fulfill':
             f = rule['fulfill']
             if not isinstance(f, dict):
                 raise ValueError(f'{prefix}.fulfill must be a dict')
-            unknown_fulfill = set(f) - {'status', 'headers', 'contentType', 'body', 'responsePhrase'}
-            if unknown_fulfill:
-                bad = sorted(unknown_fulfill, key=str)[0]
-                raise ValueError(f'{prefix}.fulfill has unknown key {str(bad)[:64]!r}; allowed keys: status, headers, contentType, body, responsePhrase')
+            _check_unknown_keys(f, ('status', 'headers', 'contentType', 'body', 'responsePhrase'), f'{prefix}.fulfill')
             status = f.get('status')
             if type(status) is not int or not 100 <= status <= 599:
                 raise ValueError(f'{prefix}.fulfill.status must be an integer between 100 and 599')
@@ -137,21 +137,7 @@ def validate_rules(rules):
             if 'responsePhrase' in f and not text(f['responsePhrase'], 128):
                 raise ValueError(f'{prefix}.fulfill.responsePhrase must be a non-empty string (<= 128 chars, no CR/LF/NUL)')
             if 'headers' in f:
-                h = f['headers']
-                if not isinstance(h, dict) or not 1 <= len(h) <= 32:
-                    raise ValueError(f'{prefix}.fulfill.headers must be a dict of 1-32 headers')
-                seen = set()
-                for name, value in h.items():
-                    if not isinstance(name, str) or not TOKEN.fullmatch(name) or len(name) > 128:
-                        raise ValueError(f'{prefix}.fulfill.headers contains an invalid header name (must be an HTTP token of 1-128 chars)')
-                    lower = name.lower()
-                    if lower in seen:
-                        raise ValueError(f'{prefix}.fulfill.headers has duplicate header name {lower!r} (case-insensitive)')
-                    if lower in FORBIDDEN_HEADERS:
-                        raise ValueError(f'{prefix}.fulfill.headers forbids header {lower!r}')
-                    if not text(value, 8192, empty=True):
-                        raise ValueError(f'{prefix}.fulfill.headers[{name!r}] value must be a string (<= 8192 chars, no CR/LF/NUL)')
-                    seen.add(lower)
+                seen = _validate_headers(f['headers'], f'{prefix}.fulfill.headers')
                 if 'contentType' in f and 'content-type' in seen:
                     raise ValueError(f'{prefix}.fulfill cannot specify both contentType and a Content-Type header')
         else:
@@ -159,10 +145,7 @@ def validate_rules(rules):
             if a is True:
                 pass
             elif isinstance(a, dict):
-                unknown_abort = set(a) - {'errorReason'}
-                if unknown_abort:
-                    bad = sorted(unknown_abort, key=str)[0]
-                    raise ValueError(f'{prefix}.abort has unknown key {str(bad)[:64]!r}; allowed keys: errorReason')
+                _check_unknown_keys(a, ('errorReason',), f'{prefix}.abort')
                 if 'errorReason' in a and (not isinstance(a['errorReason'], str) or a['errorReason'] not in ABORT_REASONS):
                     raise ValueError(f'{prefix}.abort.errorReason must be a valid CDP Network.ErrorReason')
             else:
