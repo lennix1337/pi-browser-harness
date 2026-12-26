@@ -1234,6 +1234,33 @@ class ScreenshotAndPdf(unittest.TestCase):
         self.assertEqual(capture["clip"], {"x": 100, "y": 1500, "width": 300, "height": 100, "scale": 1.0})
         self.assertEqual((capture["format"], capture["quality"]), ("webp", 75))
 
+    def test_viewport_screenshot_uses_visual_viewport_scroll_offsets(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["Page.getLayoutMetrics"] = {
+            "cssVisualViewport": {"pageX": 120, "pageY": 1200.5, "clientWidth": 1000, "clientHeight": 800},
+            "cssContentSize": {"width": 2000, "height": 3000},
+        }
+        harness.answers["Page.captureScreenshot"] = {"data": "AAAA"}
+        tab.screenshot(full=False, max_width=1280)
+        capture = [p for m, _, p in harness.calls if m == "Page.captureScreenshot"][-1]
+        self.assertFalse(capture["captureBeyondViewport"])
+        self.assertEqual((capture["clip"]["x"], capture["clip"]["y"]), (120.0, 1200.5))
+
+        tab.screenshot(full=True, max_width=1280)
+        full_capture = [p for m, _, p in harness.calls if m == "Page.captureScreenshot"][-1]
+        self.assertTrue(full_capture["captureBeyondViewport"])
+        self.assertEqual((full_capture["clip"]["x"], full_capture["clip"]["y"]), (0.0, 0.0))
+
+    def test_viewport_screenshot_defaults_missing_scroll_offsets_to_zero(self):
+        for viewport in ({"clientWidth": 800, "clientHeight": 600}, {"pageX": None, "pageY": None, "clientWidth": 800, "clientHeight": 600}):
+            with self.subTest(viewport=viewport):
+                harness, _, tab = make_tab(self)
+                harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": viewport}
+                harness.answers["Page.captureScreenshot"] = {"data": "AAAA"}
+                tab.screenshot(full=False, max_width=1280)
+                capture = [p for m, _, p in harness.calls if m == "Page.captureScreenshot"][-1]
+                self.assertEqual((capture["clip"]["x"], capture["clip"]["y"]), (0.0, 0.0))
+
     def test_omit_background_sets_and_clears_override_even_on_failure(self):
         harness, _, tab = make_tab(self)
         harness.answers["Page.getLayoutMetrics"] = {"cssVisualViewport": {"clientWidth": 800, "clientHeight": 600}}

@@ -1621,7 +1621,8 @@ class Tab:
             metrics = self._read("Page.getLayoutMetrics")
             viewport = metrics.get("cssVisualViewport") or {}
             content = metrics.get("cssContentSize") or {}
-            x, y = 0.0, 0.0
+            x = 0.0 if opts["full"] else float(viewport.get("pageX") or 0.0)
+            y = 0.0 if opts["full"] else float(viewport.get("pageY") or 0.0)
             width = float(content.get("width") or viewport.get("clientWidth") or 1280) if opts["full"] else float(viewport.get("clientWidth") or 1280)
             height = float(content.get("height") or viewport.get("clientHeight") or 800) if opts["full"] else float(viewport.get("clientHeight") or 800)
             capture_beyond = bool(opts["full"])
