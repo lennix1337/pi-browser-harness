@@ -195,61 +195,6 @@ class Serve(unittest.TestCase):
             shot = [params for method, session, params in calls if method == "Page.captureScreenshot"][0]
             self.assertEqual(shot["clip"]["scale"], 0.5)
 
-    def test_screenshot_forwards_element_format_quality_and_omit_background(self):
-        answers = {
-            **self.page,
-            "DOM.resolveNode": {"object": {"objectId": "obj-7"}},
-            "Runtime.callFunctionOn": {"result": {"value": {"x": 5, "y": 10, "width": 200, "height": 100}}},
-            "Page.captureScreenshot": {"data": "UE5H"},
-        }
-        request = {
-            "id": 1,
-            "action": "screenshot",
-            "endpoint": ENDPOINT,
-            "target": "owned",
-            "session": "s",
-            "elementId": 7,
-            "format": "png",
-            "omitBackground": True,
-            "maxWidth": 1280,
-        }
-        with tempfile.TemporaryDirectory() as root:
-            _, outbox, calls, _ = self.run_worker([self.hello, request], root, answers)
-            self.assertTrue(outbox[1]["ok"])
-            self.assertEqual(outbox[1]["result"]["format"], "png")
-            self.assertEqual(outbox[1]["result"]["width"], 200)
-            self.assertEqual(outbox[1]["result"]["height"], 100)
-            self.assertIn(("DOM.resolveNode", "s", {"backendNodeId": 7}), calls)
-            shot = [params for method, _, params in calls if method == "Page.captureScreenshot"][0]
-            self.assertEqual(shot["format"], "png")
-            self.assertNotIn("quality", shot)
-            bg = [params for method, _, params in calls if method == "Emulation.setDefaultBackgroundColorOverride"]
-            self.assertEqual(bg, [{"color": {"r": 0, "g": 0, "b": 0, "a": 0}}, {}])
-
-    def test_screenshot_forwards_selector_and_webp_quality(self):
-        answers = {
-            **self.page,
-            "Runtime.evaluate": {"result": {"value": {"x": 1, "y": 2, "width": 400, "height": 300}}},
-            "Page.captureScreenshot": {"data": "V0VCUA=="},
-        }
-        request = {
-            "id": 1,
-            "action": "screenshot",
-            "endpoint": ENDPOINT,
-            "target": "owned",
-            "session": "s",
-            "selector": ".panel",
-            "format": "webp",
-            "quality": 85,
-        }
-        with tempfile.TemporaryDirectory() as root:
-            _, outbox, calls, _ = self.run_worker([self.hello, request], root, answers)
-            self.assertTrue(outbox[1]["ok"])
-            self.assertEqual(outbox[1]["result"]["format"], "webp")
-            shot = [params for method, _, params in calls if method == "Page.captureScreenshot"][0]
-            self.assertEqual(shot["format"], "webp")
-            self.assertEqual(shot["quality"], 85)
-
     def test_a_request_for_another_endpoint_is_refused_and_the_worker_keeps_serving(self):
         with tempfile.TemporaryDirectory() as root:
             other = {**self.cell(1, "1"), "endpoint": "http://127.0.0.1:9444"}

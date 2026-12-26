@@ -4,10 +4,8 @@ import { OutOfReach, tunnel } from './tunnel.ts';
 
 export type Viewport = { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean };
 export type ColorScheme = 'light' | 'dark' | 'no-preference';
-export type ScreenshotFormat = 'jpeg' | 'png' | 'webp';
 export type Args = { action?: string; endpoint?: string; host?: string; tab?: string; url?: string; viewport?: Viewport; colorScheme?: ColorScheme;
-  code?: string; timeout?: number; max?: number; full?: boolean; maxWidth?: number; id?: number; selector?: string; format?: ScreenshotFormat;
-  quality?: number; omitBackground?: boolean; receipt?: string; offset?: number; limit?: number };
+  code?: string; timeout?: number; max?: number; full?: boolean; maxWidth?: number; receipt?: string; offset?: number; limit?: number };
 export type Progress = (text: string) => void;
 export type Transport = (request: Request, signal?: AbortSignal, progress?: Progress) => Promise<any>;
 export type Probe = (origin: string) => Promise<boolean>;
@@ -18,7 +16,7 @@ export type Outcome = { value: Record<string, any>; image?: string; mimeType?: s
 
 const fields: Record<string, string[]> = {
   status: ['action'], open: ['action', 'endpoint', 'host', 'url', 'viewport', 'colorScheme'], exec: ['action', 'tab', 'code', 'timeout'],
-  state: ['action', 'tab', 'max'], screenshot: ['action', 'tab', 'full', 'maxWidth', 'id', 'selector', 'format', 'quality', 'omitBackground'], close: ['action', 'tab'],
+  state: ['action', 'tab', 'max'], screenshot: ['action', 'tab', 'full', 'maxWidth'], close: ['action', 'tab'],
   read: ['action', 'receipt', 'offset', 'limit'],
 };
 
@@ -40,8 +38,6 @@ function pageUrl(value: unknown): string {
 const integer = (value: unknown, min: number, max: number) => Number.isInteger(value) && (value as number) >= min && (value as number) <= max;
 const COLOR_SCHEMES = new Set(['light', 'dark', 'no-preference']);
 const VIEWPORT_KEYS = new Set(['width', 'height', 'deviceScaleFactor', 'mobile']);
-const SCREENSHOT_FORMATS = new Set<ScreenshotFormat>(['jpeg', 'png', 'webp']);
-const SCREENSHOT_MIME: Record<ScreenshotFormat, string> = { jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
 
 function validateViewport(value: unknown): Viewport | undefined {
   if (value === undefined) return undefined;
@@ -77,21 +73,6 @@ function validatePageArgs(action: string, args: Args) {
   if (action === 'screenshot') {
     if (args.full !== undefined && typeof args.full !== 'boolean') throw new Error('full must be true or false.');
     if (args.maxWidth !== undefined && !integer(args.maxWidth, 100, 4096)) throw new Error('maxWidth is pixels, 100..4096 (default 1280).');
-    if (args.id !== undefined && !integer(args.id, 1, Number.MAX_SAFE_INTEGER)) throw new Error('id must be a positive integer.');
-    if (args.selector !== undefined && (typeof args.selector !== 'string' || !args.selector.trim() || args.selector.length > 4096)) {
-      throw new Error('selector must be a non-empty CSS selector string (1..4096 characters).');
-    }
-    if (args.id !== undefined && args.selector !== undefined) throw new Error('Use either id or selector, not both.');
-    if (args.full === true && (args.id !== undefined || args.selector !== undefined)) throw new Error('full cannot be combined with id or selector.');
-    if (args.format !== undefined && (typeof args.format !== 'string' || !SCREENSHOT_FORMATS.has(args.format as ScreenshotFormat))) {
-      throw new Error('format must be "jpeg", "png", or "webp".');
-    }
-    const format: ScreenshotFormat = args.format ?? 'jpeg';
-    if (args.quality !== undefined) {
-      if (format === 'png') throw new Error('quality is not supported for png format.');
-      if (!integer(args.quality, 0, 100)) throw new Error('quality must be an integer 0..100.');
-    }
-    if (args.omitBackground !== undefined && typeof args.omitBackground !== 'boolean') throw new Error('omitBackground must be true or false.');
   }
 }
 
@@ -206,15 +187,7 @@ export class Controller {
       const request: Request = { action, ...tab };
       if (action === 'exec') Object.assign(request, { code: args.code, timeout: args.timeout ?? DEFAULT_TIMEOUT });
       if (action === 'state') request.max = args.max ?? 3000;
-      if (action === 'screenshot') Object.assign(request, {
-        full: args.full ?? false,
-        maxWidth: args.maxWidth ?? 1280,
-        ...(args.id !== undefined ? { elementId: args.id } : {}),
-        ...(args.selector !== undefined ? { selector: args.selector } : {}),
-        ...(args.format !== undefined ? { format: args.format } : {}),
-        ...(args.quality !== undefined ? { quality: args.quality } : {}),
-        ...(args.omitBackground !== undefined ? { omitBackground: args.omitBackground } : {}),
-      });
+      if (action === 'screenshot') Object.assign(request, { full: args.full ?? false, maxWidth: args.maxWidth ?? 1280 });
       if (action !== 'close' && !this.awake.has(args.tab!)) request.wake = true;
       dispatched = true;
       const onOutput = action === 'exec' ? (text: string) => { if (partial.length < PARTIAL_LIMIT) partial += text; progress?.(partial); } : undefined;
@@ -227,11 +200,8 @@ export class Controller {
       if (action === 'screenshot') {
         this.joined(args.tab!, result);
         if (typeof result?.data !== 'string' || result.data.length > 6 * 1024 * 1024) throw new Error('Screenshot missing or exceeds 6 MiB.');
-        const format: ScreenshotFormat = typeof result.format === 'string' && SCREENSHOT_FORMATS.has(result.format as ScreenshotFormat)
-          ? result.format as ScreenshotFormat
-          : (args.format ?? 'jpeg');
-        return { value: { status: 'ok', tab: args.tab, ...(result.url ? { url: result.url } : {}), format, width: result.width, height: result.height },
-          image: result.data, mimeType: SCREENSHOT_MIME[format], isError: false };
+        return { value: { status: 'ok', tab: args.tab, ...(result.url ? { url: result.url } : {}), format: 'jpeg', width: result.width, height: result.height },
+          image: result.data, mimeType: 'image/jpeg', isError: false };
       }
       const outcome = this.cell(args.tab!, result);
       if (this.joined(args.tab!, result)) outcome.value.note = `The connection to this tab had ended and was made again: same tab and page, variables ${result.kept ? 'kept' : 'lost'}.`;
