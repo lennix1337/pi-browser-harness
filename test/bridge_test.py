@@ -378,6 +378,11 @@ class OpenEmulation(Serve):
         with tempfile.TemporaryDirectory() as root:
             _, outbox, calls, _ = self.run_worker([self.hello, req, self.cell(2, "emulate()")], root, answers)
             self.assertTrue(outbox[1]["ok"])
+            self.assertEqual(
+                outbox[1]["result"]["viewport"],
+                {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True},
+            )
+            self.assertEqual(outbox[1]["result"]["colorScheme"], "dark")
             self.assertIn(
                 ("Emulation.setDeviceMetricsOverride", "s",
                  {"width": 390, "height": 844, "deviceScaleFactor": 2.0, "mobile": True}),
@@ -389,6 +394,48 @@ class OpenEmulation(Serve):
                 calls,
             )
             self.assertEqual(outbox[2]["result"]["output"].strip(), "{'color_scheme': 'dark'}")
+
+    def test_dispatch_returns_cleared_overrides_on_reconnect_for_exec_state_and_screenshot(self):
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Target.attachToTarget":
+                sessions[0] += 1
+                return {"sessionId": f"s{sessions[0]}"}
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"url": "http://127.0.0.1:8080/p"}}
+            if method == "Page.getLayoutMetrics":
+                return {"cssVisualViewport": {"clientWidth": 800, "clientHeight": 600}}
+            if method == "Page.captureScreenshot":
+                return {"data": "AAAA"}
+            if method == "Accessibility.getFullAXTree":
+                return {"nodes": []}
+            return {}
+
+        def fake_send(request, response_timeout=5.0):
+            return {"events": []}
+
+        sessions = [0]
+        with patch("browser_harness.helpers.cdp", fake_cdp), patch("browser_harness.helpers._send", fake_send):
+            worker = bridge.Worker(ENDPOINT, start_router=False)
+            tab = worker.tab({"target": "owned", "session": "s0"}, fresh=True)
+            tab.apply_viewport(width=390, height=844, device_scale_factor=2, mobile=True)
+            tab.apply_emulation(color_scheme="dark")
+            tab.interceptor = types.SimpleNamespace(close=lambda: None)
+            tab.ended = True
+            shot = worker.dispatch({"action": "screenshot", "target": "owned", "session": "s0"})
+            self.assertEqual(shot["session"], "s1")
+            self.assertTrue(shot["kept"])
+            self.assertEqual(shot["cleared"], ["viewport", "emulation", "interception"])
+
+            second = worker.dispatch({"action": "exec", "target": "owned", "session": "s1", "code": "resize() is None"})
+            self.assertEqual(second["cleared"], [])
+            self.assertEqual(second["output"].strip(), "True")
+
+            tab.apply_viewport(width=800, height=600)
+            tab.ended = True
+            rejoined_exec = worker.dispatch({"action": "exec", "target": "owned", "session": "s1", "code": "1"})
+            self.assertEqual(rejoined_exec["session"], "s2")
+            self.assertEqual(rejoined_exec["cleared"], ["viewport"])
+            worker.close_all()
 
     def test_open_rejects_invalid_viewport_or_color_scheme_before_creating_target(self):
         with tempfile.TemporaryDirectory() as root:

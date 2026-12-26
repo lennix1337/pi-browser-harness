@@ -6,6 +6,7 @@ import importlib.util
 import sys
 import threading
 import time
+import types
 import unittest
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -1036,14 +1037,40 @@ class EmulationHelpers(unittest.TestCase):
         self.assertIn(("Emulation.clearDeviceMetricsOverride", "owned-session", {}), harness.calls)
         self.assertIsNone(tab._viewport)
 
+    def test_resize_no_args_returns_active_viewport_without_cdp_or_effect(self):
+        harness, _, tab = make_tab(self)
+        res = tab.run("resize()\n1/0")
+        self.assertEqual(res["status"], "error", "read-only resize() inspection is not an effect")
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
+        self.assertIsNone(tab.apply_viewport())
+        empty = tab.run("resize() is None")
+        self.assertEqual(empty["status"], "ok")
+        self.assertEqual(empty["output"].strip(), "True")
+
+        tab.run("resize(375, 812, device_scale_factor=2, mobile=True)")
+        harness.calls.clear()
+        current = tab.run("resize()")
+        self.assertEqual(current["status"], "ok")
+        self.assertEqual(
+            current["output"].strip(),
+            "{'width': 375, 'height': 812, 'deviceScaleFactor': 2, 'mobile': True}",
+        )
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
+
+        tab.run("resize(reset=True)")
+        harness.calls.clear()
+        self.assertIsNone(tab.apply_viewport())
+        self.assertEqual(harness.calls, [])
+
     def test_resize_rejects_invalid_arguments_before_sending_cdp(self):
         harness, _, tab = make_tab(self)
         bad_calls = [
-            "resize()",
             "resize(0, 800)",
             "resize(800, -1)",
             "resize(True, 800)",
             "resize(375.5, 812)",
+            "resize(mobile=True)",
+            "resize(device_scale_factor=2)",
             "resize(375, 812, device_scale_factor=0)",
             "resize(375, 812, device_scale_factor=-2)",
             "resize(375, 812, device_scale_factor=11)",
@@ -1178,12 +1205,21 @@ class EmulationHelpers(unittest.TestCase):
         harness, _, tab = make_tab(self)
         tab.run("resize(390, 844, mobile=True)")
         tab.run("emulate(color_scheme='dark', network='offline')")
+        closed = []
+        tab.interceptor = types.SimpleNamespace(close=lambda: closed.append(True))
         harness.calls.clear()
-        tab.join("reconnected-session")
+        cleared = tab.join("reconnected-session")
+        self.assertEqual(cleared, ["viewport", "emulation", "interception"])
+        self.assertEqual(tab.take_cleared(), ["viewport", "emulation", "interception"])
+        self.assertEqual(tab.take_cleared(), [])
+        self.assertEqual(closed, [True])
+        self.assertIsNone(tab.interceptor)
         self.assertIsNone(tab._viewport)
         self.assertEqual(tab._emulation, {})
         self.assertEqual(harness.calls, [])
         self.assertEqual(tab.run("emulate()")["output"].strip(), "{}")
+        self.assertIsNone(tab.apply_viewport())
+        self.assertEqual(tab.join("third-session"), [])
 
 
 class ScreenshotAndPdf(unittest.TestCase):
