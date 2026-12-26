@@ -440,6 +440,8 @@ _ELEMENT_BOX_JS = r"""function() {
     cut = cut || w < width - 1 || h < height - 1;
     x = l; y = t; width = w; height = h;
   };
+  // A transform scales the rect, not the client* and offset* lengths.
+  const scale = (n, b) => [n.offsetWidth ? b.width / n.offsetWidth : 1, n.offsetHeight ? b.height / n.offsetHeight : 1];
   const panels = node => {
     let position = getComputedStyle(node).position;
     for (let p = node.parentElement; p && position !== 'fixed'; p = p.parentElement) {
@@ -448,9 +450,9 @@ _ELEMENT_BOX_JS = r"""function() {
       const s = getComputedStyle(p);
       if (position === 'absolute' && s.position === 'static') continue;
       position = s.position;
-      const b = p.getBoundingClientRect(), left = b.x + p.clientLeft, top = b.y + p.clientTop;
-      if (s.overflowX !== 'visible') keep(left, -Infinity, left + p.clientWidth, Infinity);
-      if (s.overflowY !== 'visible') keep(-Infinity, top, Infinity, top + p.clientHeight);
+      const b = p.getBoundingClientRect(), [kx, ky] = scale(p, b), left = b.x + p.clientLeft * kx, top = b.y + p.clientTop * ky;
+      if (s.overflowX !== 'visible') keep(left, -Infinity, left + p.clientWidth * kx, Infinity);
+      if (s.overflowY !== 'visible') keep(-Infinity, top, Infinity, top + p.clientHeight * ky);
     }
   };
   panels(e);
@@ -458,8 +460,11 @@ _ELEMENT_BOX_JS = r"""function() {
   while (w && w.frameElement) {
     const f = w.frameElement, fr = f.getBoundingClientRect(), cs = getComputedStyle(f);
     keep(0, 0, w.innerWidth, w.innerHeight);
-    x += fr.x + f.clientLeft + parseFloat(cs.paddingLeft);
-    y += fr.y + f.clientTop + parseFloat(cs.paddingTop);
+    const [kx, ky] = scale(f, fr);
+    x = fr.x + (f.clientLeft + parseFloat(cs.paddingLeft) + x) * kx;
+    y = fr.y + (f.clientTop + parseFloat(cs.paddingTop) + y) * ky;
+    width *= kx;
+    height *= ky;
     panels(f);
     w = w.parent;
   }

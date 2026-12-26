@@ -228,8 +228,8 @@ export class Controller {
         return { value: { status: 'ok', tab: args.tab }, isError: false };
       }
       if (action === 'screenshot') {
-        const note = this.rejoined(args.tab!, result);
         if (typeof result?.data !== 'string' || result.data.length > 6 * 1024 * 1024) throw new Error('Screenshot missing or exceeds 6 MiB.');
+        const note = this.rejoined(args.tab!, result);
         return { value: { status: 'ok', tab: args.tab, ...(result.url ? { url: result.url } : {}), format: 'jpeg', width: result.width, height: result.height,
           ...(note ? { note } : {}) },
           image: result.data, mimeType: 'image/jpeg', isError: false };
@@ -285,7 +285,8 @@ export class Controller {
     if (Array.isArray(result?.overrides)) owned.overrides = names(result.overrides);
     if (typeof result?.session !== 'string' || result.session === owned.session) return undefined;
     owned.session = result.session;
-    const cleared = names(result.cleared).length || result.kept ? names(result.cleared) : before;
+    const reported = names(result.cleared);
+    const cleared = reported.length || result.kept ? reported : before;
     const base = `The connection to this tab had ended and was made again: same tab and page, variables ${result?.kept ? 'kept' : 'lost'}`;
     if (cleared.length) return `${base}; cleared overrides: ${cleared.join(', ')}.`;
     if (!result?.kept) return `${base}; prior overrides were lost.`;

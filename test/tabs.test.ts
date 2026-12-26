@@ -191,3 +191,36 @@ test('multiple stale local tabs on a dead loopback endpoint are all removed on E
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a closed tab keeps its record until the browser confirms its context is gone', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'browser-tabs-context-'));
+  const real = globalThis.WebSocket;
+  let refuse = true;
+  globalThis.WebSocket = class extends EventTarget {
+    constructor() { super(); setImmediate(() => this.dispatchEvent(new Event('open'))); }
+    send(text: string) {
+      const { method } = JSON.parse(text);
+      const result = method === 'Target.getTargets' ? { targetInfos: [] } : { browserContextIds: ['ctx'] };
+      const data = JSON.stringify(method === 'Target.disposeBrowserContext' && refuse ? { error: { message: 'refused' } } : { result });
+      setImmediate(() => this.dispatchEvent(new MessageEvent('message', { data })));
+    }
+    close() {}
+  } as any;
+  const request = async (url: any) => new Response('{"webSocketDebuggerUrl":"ws://fake"}', { status: String(url).includes('/json/close/') ? 404 : 200 });
+  const tab = tabId(7), file = join(dir, `${tab}.json`);
+  try {
+    const record = new TabRecord(dir, undefined, request as typeof fetch);
+    record.opened(tab, { endpoint: 'http://127.0.0.1:9444', context: 'ctx' });
+    record.closed(tab);
+    assert.ok(existsSync(file));
+    const later = () => Date.now() + CLOSE_AFTER_MS + 1000;
+    await record.closeUnused(later());
+    assert.ok(existsSync(file), 'a refused disposal is asked again');
+    refuse = false;
+    await record.closeUnused(later() + CLOSE_AFTER_MS);
+    assert.ok(!existsSync(file));
+  } finally {
+    globalThis.WebSocket = real;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

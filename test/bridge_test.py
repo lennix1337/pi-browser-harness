@@ -423,6 +423,8 @@ class OpenEmulation(Serve):
             tab.apply_emulation(color_scheme="dark")
             tab.interceptor = types.SimpleNamespace(close=lambda: None)
             tab.ended = True
+            with self.assertRaises(ValueError):
+                worker.dispatch({"action": "exec", "target": "owned", "session": "s0"})  # fails after the reattach: the list waits
             shot = worker.dispatch({"action": "screenshot", "target": "owned", "session": "s0"})
             self.assertEqual(shot["session"], "s1")
             self.assertTrue(shot["kept"])
@@ -793,6 +795,13 @@ class IsolatedContext(Serve):
             _, outbox, calls, _ = self.run_worker(messages, root, answers)
             self.assertTrue(outbox[2]["ok"])
             self.assertEqual([c for c in calls if c[0] == "Target.disposeBrowserContext"], [])
+
+    def test_close_succeeds_when_the_context_check_fails(self):
+        answers = {**self.page, "Target.closeTarget": {"success": True}, "Target.getTargets": RuntimeError("gone")}
+        messages = [self.hello, {"id": 1, "action": "close", "endpoint": ENDPOINT, "target": "t1", "session": "s1", "browserContextId": "ctx-1"}]
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, _, _ = self.run_worker(messages, root, answers)
+            self.assertEqual(outbox[1]["result"], {"success": True})
 
     def test_open_replaces_a_remembered_context_that_the_browser_no_longer_has(self):
         answers = {

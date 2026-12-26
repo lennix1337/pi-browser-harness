@@ -251,6 +251,9 @@ try {
   assert.equal(await crashCell('print(resize()["width"] == js("Math.round(visualViewport.width)"))'), 'True\n');
   assert.doesNotMatch(await crashCell('screenshot(selector="#low")'), /only the part/, 'a panel is scrolled to the element');
   assert.match(await crashCell('screenshot(selector="#tall")'), /only the part/, 'an element larger than its panel is cut and says so');
+  await crashCell('js("document.body.firstElementChild.style.cssText += \';transform:scale(0.5);transform-origin:0 0\'")');
+  const half = await crashCell('import struct\np = screenshot(selector="#tall", format="png")\nprint(struct.unpack(">II", open(p, "rb").read(24)[16:]))');
+  assert.match(half, /\(50, 50\)/, 'a scaled panel is cut where it shows');
   const record = new TabRecord(join(home, 'swept-tabs'));
   record.opened(crashTab!, { endpoint, url: base + '/form', context });
   assert.deepEqual(await record.closeUnused(Date.now() + CLOSE_AFTER_MS + 1000), [crashTab]);

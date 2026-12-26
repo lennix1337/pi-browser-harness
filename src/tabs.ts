@@ -41,8 +41,9 @@ export class TabRecord {
   }
 
   /** The bridge's check when it closes a tab: an isolated context the browser shows no other page in is disposed. */
-  private async dispose(origin: string, contexts: Set<string>, closed: string[]) {
-    if (!contexts.size) return;
+  private async dispose(origin: string, closed: string[], contexts: Map<string, string>, now: number) {
+    const kept = closed.filter(tab => contexts.has(tab));
+    if (!kept.length) return;
     try {
       const { webSocketDebuggerUrl } = await (await this.ask(origin, '/json/version')).json() as { webSocketDebuggerUrl: string };
       const socket = new WebSocket(webSocketDebuggerUrl);
@@ -55,18 +56,23 @@ export class TabRecord {
       const call = async (method: string, params = {}) => {
         const reply = next('message');
         socket.send(JSON.stringify({ id: ++id, method, params }));
-        return JSON.parse((await reply).data).result;
+        const { result, error } = JSON.parse((await reply).data);
+        if (error) throw new Error(error.message);
+        return result;
       };
       try {
         await next('open');
         const { targetInfos } = await call('Target.getTargets') as { targetInfos: { type: string; targetId: string; browserContextId?: string }[] };
-        for (const browserContextId of contexts) {
-          if (targetInfos.some(info => info.type === 'page' && info.browserContextId === browserContextId && !closed.includes(info.targetId))) continue;
-          await call('Target.disposeBrowserContext', { browserContextId });
+        const left = new Set(((await call('Target.getBrowserContexts')) as { browserContextIds: string[] }).browserContextIds);
+        for (const tab of kept) {
+          const browserContextId = contexts.get(tab)!;
+          const used = targetInfos.some(info => info.type === 'page' && info.browserContextId === browserContextId && !closed.includes(info.targetId));
+          if (!used && left.delete(browserContextId)) await call('Target.disposeBrowserContext', { browserContextId });
+          this.forget(tab);
         }
       } finally { socket.close(); }
-    } catch {
-      // external: A browser that stopped answering takes its contexts with it when it ends.
+    } catch (error) {
+      for (const tab of kept) if (isRefused(error)) this.forget(tab); else this.defer(tab, now);
     }
   }
 
@@ -83,7 +89,16 @@ export class TabRecord {
     }
   }
 
-  closed(tab: string) { rmSync(this.file(tab), { force: true }); }
+  private forget(tab: string) { rmSync(this.file(tab), { force: true }); }
+
+  /** A record with a context stays until the daily cleanup confirms that the context is gone. */
+  closed(tab: string) {
+    try { if (this.entry(tab).context) return; }
+    catch {
+      // external: No readable record, so no context to remember.
+    }
+    this.forget(tab);
+  }
 
   /** Closes the tabs nobody used for a day. One that has to stay is looked at again a day later. */
   async closeUnused(now = Date.now()): Promise<string[]> {
@@ -146,7 +161,7 @@ export class TabRecord {
         if (closed) { this.closed(tab); done.push(tab); }
         else this.defer(tab, now);
       });
-      await this.dispose(origin, new Set(toClose.filter(tab => done.includes(tab)).flatMap(tab => contexts.get(tab) ?? [])), done);
+      await this.dispose(origin, toClose.filter(tab => done.includes(tab)), contexts, now);
     }
 
     for (const [origin, tabs] of local) {
@@ -163,7 +178,7 @@ export class TabRecord {
           else this.defer(tab, now);
         }
       });
-      if (!gone) await this.dispose(origin, new Set(tabs.filter(tab => done.includes(tab)).flatMap(tab => contexts.get(tab) ?? [])), done);
+      await this.dispose(origin, tabs.filter(tab => done.includes(tab)), contexts, now);
     }
 
     return done;

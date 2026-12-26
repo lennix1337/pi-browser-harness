@@ -364,7 +364,6 @@ class Worker:
             if frozen:
                 tab.router.set_resting(tab.session, True)
             return frozen
-        cleared = tab.take_cleared()
         tab.deadline = time.monotonic() + request.get("timeout", {"state": 30, "screenshot": 80}.get(action, 30))
         if request.get("wake"):
             wake(tab)
@@ -378,7 +377,7 @@ class Worker:
             else:
                 result = tab.screenshot(full=bool(request.get("full")), max_width=request.get("maxWidth", 1280))
         # Another session than asked: the tab was attached again. The controller keeps `overrides` to name them after a lost worker.
-        return {**result, "session": tab.session, "kept": kept, "cleared": cleared, "overrides": tab.overrides()}
+        return {**result, "session": tab.session, "kept": kept, "cleared": tab.take_cleared(), "overrides": tab.overrides()}
 
     def close_tab(self, request):
         """Closing needs the target, not a live session, so a tab whose session ended can still be closed."""
@@ -391,13 +390,13 @@ class Worker:
         ctx_id = request.get("browserContextId")
         if ctx_id is not None and isinstance(result, dict) and result.get("success") is True:
             # Ask the browser: it has every page of the context, this worker only what it opened since it started.
-            # The closed tab can still be listed for a moment.
-            if not any(info["type"] == "page" and info.get("browserContextId") == ctx_id and info["targetId"] != target
-                       for info in cdp("Target.getTargets")["targetInfos"]):
-                for name in [key for key, value in self.contexts.items() if value == ctx_id]:
-                    self.contexts.pop(name, None)
-                with contextlib.suppress(Exception):
+            # The closed tab can still be listed for a moment. A failure here is left to the daily cleanup.
+            with contextlib.suppress(Exception):
+                if not any(info["type"] == "page" and info.get("browserContextId") == ctx_id and info["targetId"] != target
+                           for info in cdp("Target.getTargets")["targetInfos"]):
                     cdp("Target.disposeBrowserContext", browserContextId=ctx_id)
+                    for name in [key for key, value in self.contexts.items() if value == ctx_id]:
+                        self.contexts.pop(name, None)
         return result
 
     def close_all(self, budget=CLOSE_ALL_BUDGET):
