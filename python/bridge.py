@@ -124,6 +124,15 @@ def prepare(endpoint):
 
 REMOVED = {"navigate", "inspect", "click", "type", "evaluate", "network", "intercept_start", "intercept_status", "intercept_stop"}
 DOMAINS = ("Page", "Network", "DOM", "Runtime")
+ISOLATED_CONTEXT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def validate_isolated_context(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not ISOLATED_CONTEXT_RE.fullmatch(value):
+        raise ValueError("isolatedContext must be 1..64 letters, digits, hyphens, or underscores.")
+    return None if value == "default" else value
 
 
 PROFILE_JS = "document.querySelector('#profile_path')?.textContent"
@@ -177,6 +186,8 @@ class Worker:
         self.start_router = start_router
         self.router = None
         self.daemon = None
+        self.contexts = {}
+        self.context_tabs = {}
 
     def _router(self):
         if self.router is None:
@@ -241,17 +252,31 @@ class Worker:
         cdp("Page.addScriptToEvaluateOnNewDocument", session_id=session, source=WEBMCP_SHIM_JS)
         return session
 
-    def open(self, host=None, viewport=None, color_scheme=None):
+    def open(self, host=None, viewport=None, color_scheme=None, isolated_context=None, browser_context_id=None):
         from browser_harness.helpers import cdp
         from repl import validate_emulate_args, validate_viewport_dict
         validated_viewport = validate_viewport_dict(viewport)
         if color_scheme is not None:
             validate_emulate_args(color_scheme=color_scheme)
-        target = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]
+        validated_context = validate_isolated_context(isolated_context)
+        if browser_context_id is not None and (not isinstance(browser_context_id, str) or not browser_context_id):
+            raise ValueError("browserContextId must be a non-empty string.")
+        ctx_id = None
+        created_ctx = False
+        if validated_context is not None:
+            ctx_id = browser_context_id or self.contexts.get(validated_context)
+            if not ctx_id:
+                ctx_id = cdp("Target.createBrowserContext")["browserContextId"]
+                created_ctx = True
+        target = None
         tab = None
         try:
+            create_params = {"url": "about:blank", "background": True}
+            if ctx_id is not None:
+                create_params["browserContextId"] = ctx_id
+            target = cdp("Target.createTarget", **create_params)["targetId"]
             session = self.attach(target)
-            profile = profile_of(target, session) if host else None
+            profile = None if validated_context else (profile_of(target, session) if host else None)
             tab = self.tab({"target": target, "session": session, "host": host}, fresh=True)
             if validated_viewport is not None:
                 tab.apply_viewport(
@@ -266,16 +291,33 @@ class Worker:
             if tab is not None:
                 with contextlib.suppress(Exception):
                     tab.close()
-            try:
-                cdp("Target.closeTarget", targetId=target)
-            finally:
-                raise
-        return {"target": target, "session": session, **({"profile": profile} if profile else {})}
+            if target is not None:
+                with contextlib.suppress(Exception):
+                    cdp("Target.closeTarget", targetId=target)
+            if created_ctx and ctx_id is not None:
+                with contextlib.suppress(Exception):
+                    cdp("Target.disposeBrowserContext", browserContextId=ctx_id)
+            raise
+        if validated_context is not None and ctx_id is not None:
+            self.contexts[validated_context] = ctx_id
+            self.context_tabs.setdefault(ctx_id, set()).add(target)
+        return {
+            "target": target,
+            "session": session,
+            **({"profile": profile} if profile else {}),
+            **({"isolatedContext": validated_context, "browserContextId": ctx_id} if validated_context and ctx_id else {}),
+        }
 
     def dispatch(self, request, on_output=None):
         action = request.get("action")
         if action == "open":
-            return self.open(request.get("host"), viewport=request.get("viewport"), color_scheme=request.get("colorScheme"))
+            return self.open(
+                request.get("host"),
+                viewport=request.get("viewport"),
+                color_scheme=request.get("colorScheme"),
+                isolated_context=request.get("isolatedContext"),
+                browser_context_id=request.get("browserContextId"),
+            )
         if action not in {"exec", "state", "screenshot", "close", "rest"}:
             raise ValueError("Unknown action")
         if action == "close":
@@ -304,12 +346,35 @@ class Worker:
     def close_tab(self, request):
         """Closing needs the target, not a live session, so a tab whose session ended can still be closed."""
         from browser_harness.helpers import cdp
-        tab = self.held(request["target"])
+        target = request["target"]
+        tab = self.held(target)
         if tab is not None:
             tab.close()
-        return cdp("Target.closeTarget", targetId=request["target"])
+        result = cdp("Target.closeTarget", targetId=target)
+        ctx_id = request.get("browserContextId")
+        if ctx_id is None:
+            for candidate, targets in self.context_tabs.items():
+                if target in targets:
+                    ctx_id = candidate
+                    break
+        if ctx_id is not None:
+            remaining = self.context_tabs.get(ctx_id)
+            if remaining is not None:
+                remaining.discard(target)
+            if "disposeBrowserContext" in request:
+                should_dispose = bool(request["disposeBrowserContext"])
+            else:
+                should_dispose = not remaining
+            if should_dispose and isinstance(result, dict) and result.get("success") is True:
+                self.context_tabs.pop(ctx_id, None)
+                for name in [key for key, value in self.contexts.items() if value == ctx_id]:
+                    self.contexts.pop(name, None)
+                with contextlib.suppress(Exception):
+                    cdp("Target.disposeBrowserContext", browserContextId=ctx_id)
+        return result
 
     def close_all(self):
+        # Browser contexts with remaining open tabs are intentionally kept on session shutdown so a person can still inspect them.
         if self.router is not None:
             try:
                 for tab in self.router.snapshot():

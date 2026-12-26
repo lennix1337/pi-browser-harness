@@ -218,6 +218,26 @@ try {
   assert.equal((await crashController.execute({ action: 'close', tab: crashTab })).isError, false);
   crashTab = undefined;
 
+  const isoA1 = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'user-a' })).details.tab;
+  const isoA2 = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'user-a' })).details.tab;
+  const isoB = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'user-b' })).details.tab;
+  const isoStatus = (await call('task-owner', { action: 'status' })).details;
+  assert.equal(isoStatus.contexts[isoA1], 'user-a');
+  assert.equal(isoStatus.contexts[isoA2], 'user-a');
+  assert.equal(isoStatus.contexts[isoB], 'user-b');
+  await cell('task-owner', isoA1, `js("document.cookie='who=alice; path=/'; localStorage.setItem('who','alice')")`);
+  await cell('task-owner', isoB, `js("document.cookie='who=bob; path=/'; localStorage.setItem('who','bob')")`);
+  assert.deepEqual(await run('task-owner', isoA2, '({cookie:document.cookie,storage:localStorage.getItem("who")})'), { cookie: 'who=alice', storage: 'alice' }, 'two tabs in the same isolatedContext share cookies and localStorage');
+  assert.deepEqual(await run('task-owner', isoB, '({cookie:document.cookie,storage:localStorage.getItem("who")})'), { cookie: 'who=bob', storage: 'bob' }, 'different isolatedContext names stay isolated');
+  assert.deepEqual(await run('task-owner', mainTab, '({cookie:document.cookie,storage:localStorage.getItem("who")})'), { cookie: '', storage: null }, 'default context stays isolated from named contexts');
+  await call('task-owner', { action: 'close', tab: isoA1 });
+  assert.deepEqual(await run('task-owner', isoA2, '({cookie:document.cookie,storage:localStorage.getItem("who")})'), { cookie: 'who=alice', storage: 'alice' }, 'closing one of two tabs preserves shared context state');
+  await call('task-owner', { action: 'close', tab: isoA2 });
+  const isoAReopened = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'user-a' })).details.tab;
+  assert.deepEqual(await run('task-owner', isoAReopened, '({cookie:document.cookie,storage:localStorage.getItem("who")})'), { cookie: '', storage: null }, 'reopening isolatedContext after closing its last tab starts clean');
+  await call('task-owner', { action: 'close', tab: isoAReopened });
+  await call('task-owner', { action: 'close', tab: isoB });
+
   const image = await call('task-owner', { action: 'screenshot', tab: mainTab });
   const jpeg = image.content.find((block: any) => block.type === 'image');
   assert.ok(jpeg && jpeg.type === 'image');

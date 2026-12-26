@@ -19,7 +19,7 @@ The tool has seven actions: `status`, `open`, `exec`, `state`, `screenshot`, `cl
 ## Work and verify
 
 ```js
-browser_harness({action:"open", url:"https://example.com"})      // uses browser.json; optional viewport:{width,height,deviceScaleFactor?,mobile?} & colorScheme:"dark"|"light"|"no-preference" apply before goto(url)
+browser_harness({action:"open", url:"https://example.com"})      // uses browser.json; optional viewport:{width,height,deviceScaleFactor?,mobile?}, colorScheme:"dark"|"light"|"no-preference", isolatedContext:"name" (shared per name, auto-disposed when its last tab closes; omitted/"default" uses default context)
 // Keep the returned tab ID. Every following page action requires it.
 browser_harness({action:"state", tab:"ID"})                      // read-only: [id] role "name" lines
 browser_harness({action:"exec", tab:"ID", code:'click(12)\ntype(15, "Example", enter=True)'})

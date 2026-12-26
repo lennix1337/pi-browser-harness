@@ -8,7 +8,7 @@ export const CLOSE_AFTER_MS = 24 * 60 * 60_000;
 
 const ID = /^[0-9A-F]{32}$/;
 const CLOSE_CONCURRENCY = 5;
-type Entry = { endpoint: string; host?: string; url?: string };
+type Entry = { endpoint: string; host?: string; url?: string; isolatedContext?: string };
 
 async function runBounded<T>(items: T[], limit: number, work: (item: T) => Promise<void>) {
   let next = 0;
