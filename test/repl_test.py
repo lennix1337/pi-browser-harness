@@ -1347,5 +1347,367 @@ class ScreenshotAndPdf(unittest.TestCase):
             tab.pdf()
 
 
+class Styles(unittest.TestCase):
+    def _sample_css_answers(self):
+        return {
+            "DOM.getDocument": {"root": {"nodeId": 1}},
+            "DOM.resolveNode": {"object": {"objectId": "obj-12"}},
+            "DOM.requestNode": {"nodeId": 120},
+            "CSS.getComputedStyleForNode": {
+                "computedStyle": [
+                    {"name": "display", "value": "flex"},
+                    {"name": "gap", "value": "12px"},
+                    {"name": "color", "value": "rgb(0, 102, 204)"},
+                    {"name": "padding-top", "value": "16px"},
+                    {"name": "--brand", "value": " #0066cc"},
+                    {"name": "--gap-base", "value": "12px"},
+                    {"name": "--gap-alias", "value": "var(--gap-base)"},
+                ]
+            },
+            "CSS.getMatchedStylesForNode": {
+                "inlineStyle": {
+                    "cssProperties": [
+                        {
+                            "name": "padding-top",
+                            "value": "16px",
+                            "important": False,
+                            "range": {"startLine": 0, "startColumn": 0, "endLine": 0, "endColumn": 18},
+                        },
+                        {
+                            "name": "color",
+                            "value": "purple",
+                            "important": False,
+                            "range": {"startLine": 0, "startColumn": 19, "endLine": 0, "endColumn": 33},
+                        },
+                    ]
+                },
+                # CDP returns matchedCSSRules in ascending cascade order (lowest priority first).
+                "matchedCSSRules": [
+                    {
+                        "rule": {
+                            "styleSheetId": "ua-1",
+                            "origin": "user-agent",
+                            "selectorList": {"selectors": [{"text": "div"}], "text": "div"},
+                            "style": {
+                                "styleSheetId": "ua-1",
+                                "cssProperties": [{"name": "display", "value": "block"}],
+                            },
+                        },
+                        "matchingSelectors": [0],
+                    },
+                    {
+                        "rule": {
+                            "styleSheetId": "sheet-1",
+                            "origin": "regular",
+                            "selectorList": {"selectors": [{"text": ".card"}, {"text": ".card-header"}], "text": ".card, .card-header"},
+                            "layers": [{"text": "base"}],
+                            "style": {
+                                "styleSheetId": "sheet-1",
+                                "range": {"startLine": 4, "startColumn": 0, "endLine": 9, "endColumn": 1},
+                                "cssProperties": [
+                                    {
+                                        "name": "display",
+                                        "value": "grid",
+                                        "range": {"startLine": 5, "startColumn": 2, "endLine": 5, "endColumn": 16},
+                                    },
+                                    {
+                                        "name": "gap",
+                                        "value": "var(--missing, var(--gap-alias))",
+                                        "range": {"startLine": 6, "startColumn": 2, "endLine": 6, "endColumn": 40},
+                                    },
+                                    {
+                                        "name": "padding-top",
+                                        "value": "8px",
+                                        "range": {"startLine": 7, "startColumn": 2, "endLine": 7, "endColumn": 19},
+                                    },
+                                ],
+                            },
+                        },
+                        "matchingSelectors": [1],
+                    },
+                    {
+                        "rule": {
+                            "styleSheetId": "sheet-2",
+                            "origin": "regular",
+                            "selectorList": {"selectors": [{"text": ".card-header"}], "text": ".card-header"},
+                            "layers": [{"text": "components"}],
+                            "media": [{"text": "(min-width: 768px)", "source": "mediaRule"}],
+                            "containerQueries": [{"text": "(min-width: 400px)", "name": "card"}],
+                            "scopes": [{"text": "(.card)"}],
+                            "style": {
+                                "styleSheetId": "sheet-2",
+                                "range": {"startLine": 19, "startColumn": 0, "endLine": 25, "endColumn": 1},
+                                "cssProperties": [
+                                    {
+                                        "name": "display",
+                                        "value": "inline-flex",
+                                        "range": {"startLine": 20, "startColumn": 2, "endLine": 20, "endColumn": 23},
+                                    },
+                                    {
+                                        "name": "display",
+                                        "value": "flex",
+                                        "range": {"startLine": 21, "startColumn": 2, "endLine": 21, "endColumn": 16},
+                                    },
+                                    {
+                                        "name": "color",
+                                        "value": "var(--brand)",
+                                        "important": True,
+                                        "range": {"startLine": 22, "startColumn": 2, "endLine": 22, "endColumn": 32},
+                                    },
+                                ],
+                            },
+                        },
+                        "matchingSelectors": [0],
+                    },
+                ],
+            },
+        }
+
+    def test_styles_by_id_enables_css_lazily_and_resolves_cascade_overrides_vars_and_at_rules(self):
+        harness, _, tab = make_tab(self)
+        harness.answers.update(self._sample_css_answers())
+        harness.events.extend([
+            {
+                "session_id": "owned-session",
+                "method": "CSS.styleSheetAdded",
+                "params": {"header": {"styleSheetId": "sheet-1", "sourceURL": "https://example.com/base.css", "origin": "regular"}},
+            },
+            {
+                "session_id": "owned-session",
+                "method": "CSS.styleSheetAdded",
+                "params": {"header": {"styleSheetId": "sheet-2", "sourceURL": "https://example.com/components.css", "origin": "regular"}},
+            },
+        ])
+
+        result = tab.styles(id=12, computed_properties=["display", "gap", "color"])
+        self.assertEqual(harness.methods().count("CSS.enable"), 1)
+        self.assertEqual(result["target"], {"id": 12})
+        self.assertEqual(result["computed"], {"display": "flex", "gap": "12px", "color": "rgb(0, 102, 204)"})
+        self.assertEqual(result["customProperties"]["--brand"], "#0066cc")
+        self.assertEqual(result["customProperties"]["--gap-alias"], "12px")
+
+        # Inline color is overridden by author !important; inline padding-top wins over rule padding-top.
+        inline_by_name = {d["name"]: d for d in result["inline"]}
+        self.assertFalse(inline_by_name["padding-top"]["overridden"])
+        self.assertTrue(inline_by_name["color"]["overridden"])
+
+        # Matched rules are in descending cascade order (highest priority first).
+        rules = result["matchedRules"]
+        self.assertEqual(len(rules), 3)
+        self.assertEqual(rules[0]["selector"], ".card-header")
+        self.assertEqual(rules[0]["sourceURL"], "https://example.com/components.css")
+        self.assertEqual(rules[0]["line"], 20)
+        self.assertEqual(
+            rules[0]["atRules"],
+            ["@layer components", "@media (min-width: 768px)", "@container card (min-width: 400px)", "@scope (.card)"],
+        )
+        # Same-block duplicate: first display is overridden, second display wins; !important color wins and resolves var().
+        decls0 = rules[0]["declarations"]
+        self.assertEqual(decls0[0]["name"], "display")
+        self.assertEqual(decls0[0]["value"], "inline-flex")
+        self.assertTrue(decls0[0]["overridden"])
+        self.assertEqual(decls0[0]["line"], 21)
+        self.assertEqual(decls0[1]["name"], "display")
+        self.assertEqual(decls0[1]["value"], "flex")
+        self.assertFalse(decls0[1]["overridden"])
+        self.assertEqual(decls0[2]["name"], "color")
+        self.assertTrue(decls0[2]["important"])
+        self.assertFalse(decls0[2]["overridden"])
+        self.assertEqual(decls0[2]["resolvedValue"], "#0066cc")
+
+        # Second rule: display and padding-top overridden; gap wins and resolves nested fallback var().
+        self.assertEqual(rules[1]["sourceURL"], "https://example.com/base.css")
+        self.assertEqual(rules[1]["matchingSelectors"], [".card-header"])
+        self.assertEqual(rules[1]["atRules"], ["@layer base"])
+        decls1 = {d["name"]: d for d in rules[1]["declarations"]}
+        self.assertTrue(decls1["display"]["overridden"])
+        self.assertTrue(decls1["padding-top"]["overridden"])
+        self.assertFalse(decls1["gap"]["overridden"])
+        self.assertEqual(decls1["gap"]["resolvedValue"], "12px")
+
+        # User-agent rule is last and its display is overridden.
+        self.assertEqual(rules[2]["origin"], "user-agent")
+        self.assertTrue(rules[2]["declarations"][0]["overridden"])
+
+        # Second call on same session does NOT re-enable CSS.
+        tab.styles(id=12)
+        self.assertEqual(harness.methods().count("CSS.enable"), 1)
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-12"}), harness.calls)
+
+    def test_styles_by_selector_with_pagination_and_read_only_behavior(self):
+        harness, _, tab = make_tab(self)
+        harness.answers.update(self._sample_css_answers())
+        harness.answers["Runtime.evaluate"] = {"result": {"objectId": "obj-sel"}}
+
+        res = tab.run('out = styles(selector=".card-header", computed_properties=["display"], page=0, page_size=2)\n1/0')
+        self.assertEqual(res["status"], "error", "styles() is strictly read-only and must not set Tab.effect")
+        self.assertNotIn('[1] button "Save"', res["output"], "styles() must not trigger post-action state() printing")
+        out = tab.namespace["out"]
+        self.assertEqual(out["target"], {"selector": ".card-header"})
+        self.assertEqual(out["computed"], {"display": "flex"})
+        self.assertEqual(len(out["matchedRules"]), 2)
+        self.assertEqual(
+            out["pagination"],
+            {"page": 0, "pageSize": 2, "totalRules": 3, "returnedRules": 2, "hasMore": True},
+        )
+
+        page1 = tab.styles(selector=".card-header", page=1, page_size=2)
+        self.assertEqual(len(page1["matchedRules"]), 1)
+        self.assertEqual(
+            page1["pagination"],
+            {"page": 1, "pageSize": 2, "totalRules": 3, "returnedRules": 1, "hasMore": False},
+        )
+
+    def test_styles_validates_arguments_before_any_cdp_call(self):
+        harness, _, tab = make_tab(self)
+        bad_kwargs = [
+            {},
+            {"id": 1, "selector": ".a"},
+            {"id": 0},
+            {"id": -5},
+            {"id": True},
+            {"selector": ""},
+            {"selector": "   "},
+            {"selector": 123},
+            {"id": 1, "computed_properties": "color"},
+            {"id": 1, "computed_properties": [123]},
+            {"id": 1, "computed_properties": ["color", ""]},
+            {"id": 1, "page": -1},
+            {"id": 1, "page": True},
+            {"id": 1, "page_size": 0},
+            {"id": 1, "page_size": 201},
+            {"id": 1, "page_size": False},
+        ]
+        for kwargs in bad_kwargs:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                tab.styles(**kwargs)
+        self.assertEqual(harness.calls, [])
+
+    def test_styles_raises_clear_error_for_detached_missing_or_cross_origin_iframe_elements(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["DOM.getDocument"] = {"root": {"nodeId": 1}}
+        harness.answers["DOM.resolveNode"] = {"object": {}}
+        with self.assertRaisesRegex(RuntimeError, "cross-origin iframe"):
+            tab.styles(id=99)
+
+        harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-iframe"}}
+        harness.answers["DOM.requestNode"] = {"nodeId": 0}
+        with self.assertRaisesRegex(RuntimeError, "cross-origin iframe"):
+            tab.styles(id=99)
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-iframe"}), harness.calls)
+
+        harness.answers["Runtime.evaluate"] = {"result": {"type": "object", "subtype": "null", "value": None}}
+        with self.assertRaisesRegex(RuntimeError, "No element matches selector"):
+            tab.styles(selector=".missing")
+
+    def test_join_resets_css_enabled_and_stylesheet_cache_and_reenables_on_next_styles(self):
+        harness, _, tab = make_tab(self)
+        harness.answers.update(self._sample_css_answers())
+        tab.on_event({
+            "method": "CSS.styleSheetAdded",
+            "params": {"header": {"styleSheetId": "old-sheet", "sourceURL": "https://example.com/old.css"}},
+        })
+        tab.styles(id=12)
+        self.assertTrue(tab._css_enabled)
+        self.assertIn("old-sheet", tab._stylesheets)
+        self.assertEqual(harness.methods().count("CSS.enable"), 1)
+
+        tab.join("reconnected-session")
+        self.assertFalse(tab._css_enabled)
+        self.assertEqual(tab._stylesheets, {})
+        self.assertEqual(tab.take_cleared(), [], "lazy CSS enablement is not a user override")
+
+        tab.on_event({
+            "method": "CSS.styleSheetAdded",
+            "params": {"header": {"styleSheetId": "sheet-2", "sourceURL": "https://example.com/fresh.css"}},
+        })
+        fresh = tab.styles(id=12)
+        self.assertTrue(tab._css_enabled)
+        css_enables = [(m, s) for m, s, _ in harness.calls if m == "CSS.enable"]
+        self.assertEqual(css_enables, [("CSS.enable", "owned-session"), ("CSS.enable", "reconnected-session")])
+        self.assertEqual(fresh["matchedRules"][0]["sourceURL"], "https://example.com/fresh.css")
+
+    def test_css_events_track_stylesheets_bounded_and_never_enter_ax_queue(self):
+        _, _, tab = make_tab(self)
+        tab.on_event({"method": "Network.requestWillBeSent", "params": {"requestId": "r1", "request": {"url": "https://example.com", "method": "GET"}}})
+        self.assertEqual(len(tab.ax_queue), 1)
+
+        # Flood more than STYLESHEET_LIMIT CSS.styleSheetAdded events and verify ax_queue is untouched.
+        for i in range(repl.STYLESHEET_LIMIT + 10):
+            res = tab.on_event({
+                "method": "CSS.styleSheetAdded",
+                "params": {"header": {"styleSheetId": f"s-{i}", "sourceURL": f"https://example.com/{i}.css"}},
+            })
+            self.assertIsNone(res)
+        self.assertEqual(len(tab.ax_queue), 1, "CSS.* events must never enter ax_queue or evict existing events")
+        self.assertEqual(len(tab._stylesheets), repl.STYLESHEET_LIMIT)
+        self.assertNotIn("s-0", tab._stylesheets)
+        self.assertIn(f"s-{repl.STYLESHEET_LIMIT + 9}", tab._stylesheets)
+
+        tab.on_event({"method": "CSS.styleSheetRemoved", "params": {"styleSheetId": f"s-{repl.STYLESHEET_LIMIT + 9}"}})
+        self.assertNotIn(f"s-{repl.STYLESHEET_LIMIT + 9}", tab._stylesheets)
+        self.assertEqual(len(tab.ax_queue), 1)
+
+    def test_styles_handles_chromium_rangeless_longhand_duplicates_and_shorthand_overrides(self):
+        harness, _, tab = make_tab(self)
+        harness.answers.update({
+            "DOM.getDocument": {"root": {"nodeId": 1}},
+            "DOM.resolveNode": {"object": {"objectId": "obj-1"}},
+            "DOM.requestNode": {"nodeId": 10},
+            "CSS.getComputedStyleForNode": {"computedStyle": [{"name": "margin-top", "value": "10px"}, {"name": "display", "value": "flex"}]},
+            "CSS.getMatchedStylesForNode": {
+                "inlineStyle": {
+                    "cssProperties": [
+                        {"name": "display", "value": "flex", "range": {"startLine": 0, "startColumn": 0, "endLine": 0, "endColumn": 13}},
+                        # Chromium emits a trailing rangeless duplicate for every authored property.
+                        {"name": "display", "value": "flex"},
+                    ]
+                },
+                "matchedCSSRules": [
+                    {
+                        "rule": {
+                            "styleSheetId": "s1",
+                            "origin": "regular",
+                            "selectorList": {"selectors": [{"text": ".low"}], "text": ".low"},
+                            "style": {
+                                "styleSheetId": "s1",
+                                "cssProperties": [
+                                    {"name": "margin-top", "value": "4px", "range": {"startLine": 1, "startColumn": 2, "endLine": 1, "endColumn": 17}},
+                                    {"name": "margin-top", "value": "4px"},
+                                ],
+                            },
+                        },
+                        "matchingSelectors": [0],
+                    },
+                    {
+                        "rule": {
+                            "styleSheetId": "s1",
+                            "origin": "regular",
+                            "selectorList": {"selectors": [{"text": ".high"}], "text": ".high"},
+                            "style": {
+                                "styleSheetId": "s1",
+                                "shorthandEntries": [{"name": "margin", "value": "10px"}],
+                                "cssProperties": [
+                                    {"name": "margin", "value": "10px", "range": {"startLine": 4, "startColumn": 2, "endLine": 4, "endColumn": 14}},
+                                    {"name": "margin-top", "value": "10px"},
+                                ],
+                            },
+                        },
+                        "matchingSelectors": [0],
+                    },
+                ],
+            },
+        })
+        res = tab.styles(id=1)
+        self.assertEqual(len(res["inline"]), 1)
+        self.assertFalse(res["inline"][0]["overridden"])
+        self.assertEqual(len(res["matchedRules"][0]["declarations"]), 1)
+        self.assertEqual(res["matchedRules"][0]["declarations"][0]["name"], "margin")
+        self.assertFalse(res["matchedRules"][0]["declarations"][0]["overridden"])
+        self.assertEqual(len(res["matchedRules"][1]["declarations"]), 1)
+        self.assertEqual(res["matchedRules"][1]["declarations"][0]["name"], "margin-top")
+        self.assertTrue(res["matchedRules"][1]["declarations"][0]["overridden"])
+
+
 if __name__ == "__main__":
     unittest.main()

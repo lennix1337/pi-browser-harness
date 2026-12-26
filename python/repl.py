@@ -425,6 +425,9 @@ SCREENSHOT_EXTENSIONS = {"jpeg": "jpg", "png": "png", "webp": "webp"}
 SCREENSHOT_MAX_WIDTH_MIN = 100
 SCREENSHOT_MAX_WIDTH_MAX = 4096
 SELECTOR_MAX = 4096
+STYLESHEET_LIMIT = 512
+STYLES_PAGE_SIZE_DEFAULT = 50
+STYLES_PAGE_SIZE_MAX = 200
 
 def validate_screenshot_args(
     full=False,
@@ -523,6 +526,172 @@ def validate_pdf_args(
             raise ValueError("pdf(page_ranges=...) must be a string up to 256 characters")
         params["pageRanges"] = page_ranges
     return params
+
+
+def validate_styles_args(
+    id=None,
+    selector=None,
+    computed_properties=None,
+    page=0,
+    page_size=STYLES_PAGE_SIZE_DEFAULT,
+):
+    if id is not None and (isinstance(id, bool) or not isinstance(id, int) or id < 1):
+        raise ValueError("styles(id=...) must be a positive integer")
+    if selector is not None and (not isinstance(selector, str) or not selector.strip() or len(selector) > SELECTOR_MAX):
+        raise ValueError(f"styles(selector=...) must be a non-empty string up to {SELECTOR_MAX} characters")
+    if id is not None and selector is not None:
+        raise ValueError("styles() accepts either id or selector, not both")
+    if id is None and selector is None:
+        raise ValueError("styles() requires either id or selector")
+    normalized_props = None
+    if computed_properties is not None:
+        if not isinstance(computed_properties, (list, tuple)):
+            raise ValueError("styles(computed_properties=...) must be a list of non-empty strings")
+        normalized_props = []
+        seen = set()
+        for prop in computed_properties:
+            if not isinstance(prop, str) or not prop.strip():
+                raise ValueError("styles(computed_properties=...) must be a list of non-empty strings")
+            cleaned = prop.strip()
+            canon = cleaned if cleaned.startswith("--") else cleaned.lower()
+            if canon not in seen:
+                seen.add(canon)
+                normalized_props.append(canon)
+    if isinstance(page, bool) or not isinstance(page, int) or page < 0:
+        raise ValueError("styles(page=...) must be a non-negative integer")
+    if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= STYLES_PAGE_SIZE_MAX:
+        raise ValueError(f"styles(page_size=...) must be an integer in 1..{STYLES_PAGE_SIZE_MAX}")
+    return {
+        "id": id,
+        "selector": selector,
+        "computed_properties": normalized_props,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+def _canonical_css_prop(name):
+    return name if name.startswith("--") else name.lower()
+
+
+def _resolve_var_expression(value, custom_props, visiting=None, depth=0):
+    if not isinstance(value, str) or "var(" not in value or depth > 10:
+        return value
+    visiting = set() if visiting is None else visiting
+    out = []
+    i = 0
+    n = len(value)
+    while i < n:
+        idx = value.find("var(", i)
+        if idx == -1:
+            out.append(value[i:])
+            break
+        out.append(value[i:idx])
+        # Find matching ')' respecting nested parentheses
+        j = idx + 4
+        paren_depth = 1
+        while j < n and paren_depth > 0:
+            ch = value[j]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth -= 1
+            j += 1
+        if paren_depth != 0:
+            out.append(value[idx:])
+            break
+        inner = value[idx + 4 : j - 1]
+        # Split on the first top-level comma
+        comma = -1
+        nest = 0
+        for k, ch in enumerate(inner):
+            if ch == "(":
+                nest += 1
+            elif ch == ")":
+                nest -= 1
+            elif ch == "," and nest == 0:
+                comma = k
+                break
+        if comma == -1:
+            var_name = inner.strip()
+            fallback = None
+        else:
+            var_name = inner[:comma].strip()
+            fallback = inner[comma + 1 :].strip()
+        if var_name in custom_props and var_name not in visiting:
+            resolved = _resolve_var_expression(
+                custom_props[var_name], custom_props, visiting | {var_name}, depth + 1
+            )
+            out.append(resolved)
+        elif fallback is not None:
+            out.append(_resolve_var_expression(fallback, custom_props, visiting, depth + 1))
+        else:
+            out.append(value[idx:j])
+        i = j
+    return "".join(out)
+
+
+def _extract_at_rules(rule):
+    at_rules = []
+    for layer in rule.get("layers") or ():
+        if isinstance(layer, dict):
+            text = (layer.get("text") or "").strip()
+            at_rules.append(f"@layer {text}" if text else "@layer")
+    for media in rule.get("media") or ():
+        if isinstance(media, dict):
+            text = (media.get("text") or "").strip()
+            if text:
+                at_rules.append(f"@media {text}")
+    for container in rule.get("containerQueries") or ():
+        if isinstance(container, dict):
+            text = (container.get("text") or "").strip()
+            name = (container.get("name") or "").strip()
+            if text:
+                at_rules.append(f"@container {name} {text}" if name else f"@container {text}")
+    for scope in rule.get("scopes") or ():
+        if isinstance(scope, dict):
+            text = (scope.get("text") or "").strip()
+            at_rules.append(f"@scope {text}" if text else "@scope")
+    for supports in rule.get("supports") or ():
+        if isinstance(supports, dict):
+            text = (supports.get("text") or "").strip()
+            if text:
+                at_rules.append(f"@supports {text}")
+    return at_rules
+
+
+def _style_declarations(style):
+    """Extract declarations from a CDP CSSStyle, distinguishing authored declarations from implicit/expanded ones."""
+    if not isinstance(style, dict):
+        return []
+    raw_props = style.get("cssProperties") or []
+    has_authored_meta = any(
+        isinstance(p, dict) and ("range" in p or "text" in p) for p in raw_props
+    )
+    entries = []
+    for prop in raw_props:
+        if not isinstance(prop, dict):
+            continue
+        name = prop.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        disabled = bool(prop.get("disabled", False))
+        parsed_ok = prop.get("parsedOk", True) is not False
+        implicit = bool(prop.get("implicit", False))
+        authored = not implicit and (not has_authored_meta or "range" in prop or "text" in prop)
+        prop_range = prop.get("range")
+        line = prop_range["startLine"] + 1 if isinstance(prop_range, dict) and isinstance(prop_range.get("startLine"), int) else None
+        entries.append({
+            "name": name,
+            "canon": _canonical_css_prop(name),
+            "value": str(prop.get("value", "")),
+            "important": bool(prop.get("important", False)),
+            "active": not disabled and parsed_ok,
+            "authored": authored,
+            "line": line,
+            "overridden": False,
+        })
+    return entries
 
 
 MODIFIERS = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
@@ -909,6 +1078,8 @@ class Tab:
         self._viewport = None
         self._emulation = {}
         self._cleared = []
+        self._css_enabled = False
+        self._stylesheets = {}
         self.url = None
         self.effect = False
         self.buffer = []
@@ -927,6 +1098,9 @@ class Tab:
         self.stop_interceptor()
         self._viewport = None
         self._emulation.clear()
+        with self.lock:
+            self._css_enabled = False
+            self._stylesheets.clear()
         self.router.unregister(self.session)
         self.session, self.ended, self.inflight = session, False, {}
         self.router.register(self)
@@ -947,6 +1121,9 @@ class Tab:
         with self.lock:
             if method == "Page.javascriptDialogOpening":
                 return self._prepare_dialog(params)
+            if method.startswith("CSS."):
+                self._apply_css_event(method, params)
+                return None
             if method.startswith("Network."):
                 apply_network_event(self.network_entries, event)
                 rid = params.get("requestId")
@@ -959,6 +1136,29 @@ class Tab:
             helpers = self._ax
         pump = getattr(helpers, "_pump", None)
         return ("ax", pump) if callable(pump) else None
+
+    def _apply_css_event(self, method, params):
+        if method == "CSS.styleSheetAdded":
+            header = params.get("header")
+            if isinstance(header, dict) and header.get("styleSheetId"):
+                sid = header["styleSheetId"]
+                self._stylesheets.pop(sid, None)
+                self._stylesheets[sid] = {
+                    "styleSheetId": sid,
+                    "sourceURL": header.get("sourceURL") or "",
+                    "origin": header.get("origin") or "",
+                    "title": header.get("title") or "",
+                    "isInline": bool(header.get("isInline", False)),
+                    "startLine": header.get("startLine", 0),
+                    "startColumn": header.get("startColumn", 0),
+                    "frameId": header.get("frameId") or "",
+                }
+                while len(self._stylesheets) > STYLESHEET_LIMIT:
+                    self._stylesheets.pop(next(iter(self._stylesheets)))
+        elif method == "CSS.styleSheetRemoved":
+            sid = params.get("styleSheetId")
+            if sid is not None:
+                self._stylesheets.pop(sid, None)
 
     def _prepare_dialog(self, params):
         kind = params.get("type")
@@ -1391,6 +1591,21 @@ class Tab:
             print(f"[pdf] {path}")
             return ax.Printed(str(path))
 
+        def styles(
+            id=None,
+            selector=None,
+            computed_properties=None,
+            page=0,
+            page_size=STYLES_PAGE_SIZE_DEFAULT,
+        ):
+            return tab.styles(
+                id=id,
+                selector=selector,
+                computed_properties=computed_properties,
+                page=page,
+                page_size=page_size,
+            )
+
         def cdp(method, session_id=None, **params):
             return tab.cdp(method, session_id=session_id, **params)
 
@@ -1400,7 +1615,7 @@ class Tab:
                 "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
                 "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop,
-                "resize": resize, "emulate": emulate, "screenshot": screenshot, "pdf": pdf}
+                "resize": resize, "emulate": emulate, "styles": styles, "screenshot": screenshot, "pdf": pdf}
 
     def _read(self, method, **params):
         return self._raw(method, params)
@@ -1686,6 +1901,223 @@ class Tab:
         if not isinstance(data, str) or not data:
             raise RuntimeError("Page.printToPDF returned no PDF data")
         return {"data": data, "url": self._page_url()}
+
+    def _ensure_css(self):
+        if self._css_enabled:
+            return
+        self._read("CSS.enable")
+        self._css_enabled = True
+
+    def _resolve_node_id(self, id=None, selector=None):
+        """Resolve a backendNodeId or CSS selector to a main-document CDP nodeId."""
+        hint = "elements inside cross-origin iframes cannot be inspected from the main document"
+        self._read("DOM.getDocument", depth=0)
+        if id is not None:
+            try:
+                resolved = self._read("DOM.resolveNode", backendNodeId=id)
+            except Exception as error:
+                raise RuntimeError(f"Element [{id}] could not be resolved ({hint}): {error}") from None
+            object_id = (resolved.get("object") or {}).get("objectId")
+            if not object_id:
+                raise RuntimeError(f"Element [{id}] is detached or could not be resolved ({hint})")
+        else:
+            result = self._read("Runtime.evaluate", expression=f"document.querySelector({json.dumps(selector)})")
+            details = result.get("exceptionDetails")
+            if details:
+                raise RuntimeError((details.get("exception") or {}).get("description") or details.get("text", "exception"))
+            object_id = (result.get("result") or {}).get("objectId")
+            if not object_id:
+                raise RuntimeError(f"No element matches selector: {selector} ({hint})")
+        try:
+            node_id = self._read("DOM.requestNode", objectId=object_id).get("nodeId") or 0
+        except Exception as error:
+            target_desc = f"Element [{id}]" if id is not None else f"Selector {selector!r}"
+            raise RuntimeError(f"{target_desc} could not be resolved to a DOM node ({hint}): {error}") from None
+        finally:
+            with contextlib.suppress(Exception):
+                self._read("Runtime.releaseObject", objectId=object_id)
+        if not isinstance(node_id, int) or node_id <= 0:
+            target_desc = f"Element [{id}]" if id is not None else f"Selector {selector!r}"
+            raise RuntimeError(f"{target_desc} could not be resolved to a DOM node in the main document ({hint})")
+        return node_id
+
+    def styles(
+        self,
+        id=None,
+        selector=None,
+        computed_properties=None,
+        page=0,
+        page_size=STYLES_PAGE_SIZE_DEFAULT,
+    ):
+        opts = validate_styles_args(
+            id=id,
+            selector=selector,
+            computed_properties=computed_properties,
+            page=page,
+            page_size=page_size,
+        )
+        self._ensure_css()
+        node_id = self._resolve_node_id(id=opts["id"], selector=opts["selector"])
+        computed_resp = self._read("CSS.getComputedStyleForNode", nodeId=node_id)
+        matched_resp = self._read("CSS.getMatchedStylesForNode", nodeId=node_id)
+        self.router.pump()
+        with self.lock:
+            stylesheets = dict(self._stylesheets)
+
+        computed_all = {}
+        computed_lookup = {}
+        for item in (computed_resp.get("computedStyle") or []) if isinstance(computed_resp, dict) else []:
+            if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"]:
+                name = item["name"]
+                value = str(item.get("value", ""))
+                computed_all[name] = value
+                computed_lookup[_canonical_css_prop(name)] = (name, value)
+
+        if opts["computed_properties"] is not None:
+            computed = {}
+            for req in opts["computed_properties"]:
+                if req in computed_lookup:
+                    orig_name, val = computed_lookup[req]
+                    computed[orig_name] = val
+        else:
+            computed = computed_all
+
+        matched_dict = matched_resp if isinstance(matched_resp, dict) else {}
+        inline_entries = _style_declarations(matched_dict.get("inlineStyle"))
+
+        # CDP returns matchedCSSRules in ascending cascade order (lowest priority first).
+        # Reverse so highest-priority / winning rules come first (matching DevTools Styles pane).
+        raw_matches = list(reversed(matched_dict.get("matchedCSSRules") or []))
+        rule_records = []
+        for match in raw_matches:
+            if not isinstance(match, dict):
+                continue
+            rule = match.get("rule")
+            if not isinstance(rule, dict):
+                continue
+            style = rule.get("style") or {}
+            selector_list = rule.get("selectorList") or {}
+            selectors = selector_list.get("selectors") or []
+            selector_text = selector_list.get("text") or ", ".join(
+                s.get("text", "") for s in selectors if isinstance(s, dict) and s.get("text")
+            )
+            matching_indices = match.get("matchingSelectors") or []
+            matching_selectors = [
+                selectors[idx].get("text", "")
+                for idx in matching_indices
+                if isinstance(idx, int) and 0 <= idx < len(selectors) and isinstance(selectors[idx], dict)
+            ]
+            sid = rule.get("styleSheetId") or style.get("styleSheetId")
+            header = stylesheets.get(sid) if sid is not None else None
+            source_url = header["sourceURL"] if header else ""
+            rule_range = style.get("range")
+            if not isinstance(rule_range, dict) and selectors and isinstance(selectors[0], dict):
+                rule_range = selectors[0].get("range")
+            rule_line = rule_range["startLine"] + 1 if isinstance(rule_range, dict) and isinstance(rule_range.get("startLine"), int) else None
+            rule_records.append({
+                "selector": selector_text,
+                "matchingSelectors": matching_selectors,
+                "origin": rule.get("origin") or "",
+                "sourceURL": source_url,
+                "line": rule_line,
+                "atRules": _extract_at_rules(rule),
+                "entries": _style_declarations(style),
+            })
+
+        # Determine cascade winners and mark overridden declarations.
+        # Priority: user-agent !important > inline !important > author !important > inline normal > matched normal.
+        # Within a single declaration block, the last active declaration wins.
+        seen_winners = set()
+        winning_custom = {}
+
+        def _walk_entries(entries, want_important):
+            # Walk authored declarations first so CDP's trailing rangeless longhand duplicates
+            # do not mark the same rule's authored declarations as overridden.
+            for entry in reversed(entries):
+                if not entry["active"] or not entry["authored"] or entry["important"] != want_important:
+                    continue
+                canon = entry["canon"]
+                if canon in seen_winners:
+                    entry["overridden"] = True
+                else:
+                    seen_winners.add(canon)
+                    entry["overridden"] = False
+                    if canon.startswith("--") and canon not in winning_custom:
+                        winning_custom[canon] = entry["value"].strip()
+            # Record expanded longhands from shorthands so lower-priority rules are marked overridden.
+            for entry in entries:
+                if entry["active"] and not entry["authored"] and entry["important"] == want_important:
+                    seen_winners.add(entry["canon"])
+
+        for rec in rule_records:
+            if rec["origin"] == "user-agent":
+                _walk_entries(rec["entries"], True)
+        _walk_entries(inline_entries, True)
+        for rec in rule_records:
+            if rec["origin"] != "user-agent":
+                _walk_entries(rec["entries"], True)
+        _walk_entries(inline_entries, False)
+        for rec in rule_records:
+            _walk_entries(rec["entries"], False)
+
+        # Build resolved custom properties map from computed styles + winning declarations.
+        raw_custom = {k: v.strip() for k, v in computed_all.items() if k.startswith("--")}
+        for k, v in winning_custom.items():
+            raw_custom.setdefault(k, v)
+        custom_props = {k: _resolve_var_expression(v, raw_custom, {k}) for k, v in raw_custom.items()}
+
+        def _format_declarations(entries):
+            formatted = []
+            for entry in entries:
+                if not entry["authored"]:
+                    continue
+                item = {
+                    "name": entry["name"],
+                    "value": entry["value"],
+                    "important": entry["important"],
+                    "overridden": entry["overridden"],
+                }
+                if "var(" in entry["value"]:
+                    resolved = _resolve_var_expression(entry["value"], custom_props)
+                    if resolved != entry["value"]:
+                        item["resolvedValue"] = resolved
+                if entry["line"] is not None:
+                    item["line"] = entry["line"]
+                formatted.append(item)
+            return formatted
+
+        all_matched = [
+            {
+                "selector": rec["selector"],
+                "matchingSelectors": rec["matchingSelectors"],
+                "origin": rec["origin"],
+                "sourceURL": rec["sourceURL"],
+                "line": rec["line"],
+                "atRules": rec["atRules"],
+                "declarations": _format_declarations(rec["entries"]),
+            }
+            for rec in rule_records
+        ]
+
+        total_rules = len(all_matched)
+        start = opts["page"] * opts["page_size"]
+        end = start + opts["page_size"]
+        paged_rules = all_matched[start:end]
+
+        return {
+            "target": {"id": opts["id"]} if opts["id"] is not None else {"selector": opts["selector"]},
+            "computed": computed,
+            "inline": _format_declarations(inline_entries),
+            "matchedRules": paged_rules,
+            "customProperties": custom_props,
+            "pagination": {
+                "page": opts["page"],
+                "pageSize": opts["page_size"],
+                "totalRules": total_rules,
+                "returnedRules": len(paged_rules),
+                "hasMore": end < total_rules,
+            },
+        }
 
     def _capture(self, params):
         """A capture waits for a frame, and Chromium draws none for a tab that is not the front tab of its window: every second

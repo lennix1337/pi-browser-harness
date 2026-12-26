@@ -892,6 +892,29 @@ class IsolatedContext(Serve):
             self.assertFalse(outbox[1]["ok"])
             self.assertEqual(calls, [])
 
+    def test_normal_tab_lifecycle_never_enables_css_domain(self):
+        answers = {
+            **self.page,
+            "Target.createTarget": {"targetId": "owned"},
+            "Target.attachToTarget": {"sessionId": "s"},
+            "Page.navigate": {"frameId": "f1"},
+            "Runtime.evaluate": {"result": {"value": "ok"}},
+        }
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(
+                [
+                    self.hello,
+                    {"id": 1, "action": "open", "endpoint": ENDPOINT},
+                    self.cell(2, 'goto("https://example.com/")'),
+                    self.cell(3, 'js("1 + 1")'),
+                ],
+                root,
+                answers,
+            )
+            self.assertTrue(outbox[1]["ok"])
+            self.assertEqual([m for m, _, _ in calls if m == "CSS.enable"], [])
+            self.assertNotIn("CSS", bridge.DOMAINS)
+
 
 if __name__ == "__main__":
     unittest.main()
