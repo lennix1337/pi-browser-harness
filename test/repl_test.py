@@ -1211,13 +1211,16 @@ class EmulationHelpers(unittest.TestCase):
                 {"name": "prefers-contrast", "value": "more"},
             ],
         })
-        r3 = tab.run("emulate(network='slow-3g', cpu_throttling_rate=4, geolocation={'latitude': 37.77, 'longitude': -122.42, 'accuracy': 15}, user_agent='Bot/1.0', has_touch=True)")
+        r3 = tab.run("emulate(network='slow-3g', cpu_throttling_rate=4, geolocation={'latitude': 37.77, 'longitude': -122.42, 'accuracy': 15}, user_agent='Bot/1.0', has_touch=True, extra_headers={'X-Env': 'staging'}, timezone='America/New_York', locale='pt-BR')")
         self.assertEqual(r3["status"], "ok")
         self.assertIn(("Network.emulateNetworkConditions", "owned-session", repl.NETWORK_PRESETS["slow-3g"]), harness.calls)
         self.assertIn(("Emulation.setCPUThrottlingRate", "owned-session", {"rate": 4.0}), harness.calls)
         self.assertIn(("Emulation.setGeolocationOverride", "owned-session", {"latitude": 37.77, "longitude": -122.42, "accuracy": 15.0}), harness.calls)
         self.assertIn(("Emulation.setUserAgentOverride", "owned-session", {"userAgent": "Bot/1.0"}), harness.calls)
         self.assertIn(("Emulation.setTouchEmulationEnabled", "owned-session", {"enabled": True}), harness.calls)
+        self.assertIn(("Network.setExtraHTTPHeaders", "owned-session", {"headers": {"X-Env": "staging"}}), harness.calls)
+        self.assertIn(("Emulation.setTimezoneOverride", "owned-session", {"timezoneId": "America/New_York"}), harness.calls)
+        self.assertIn(("Emulation.setLocaleOverride", "owned-session", {"locale": "pt-BR"}), harness.calls)
 
         summary = tab.apply_emulation()
         self.assertEqual(summary["color_scheme"], "dark")
@@ -1225,6 +1228,9 @@ class EmulationHelpers(unittest.TestCase):
         self.assertEqual(summary["cpu_throttling_rate"], 4)
         self.assertEqual(summary["user_agent"], "Bot/1.0")
         self.assertTrue(summary["has_touch"])
+        self.assertEqual(summary["extra_headers"], {"X-Env": "staging"})
+        self.assertEqual(summary["timezone"], "America/New_York")
+        self.assertEqual(summary["locale"], "pt-BR")
 
         r_custom = tab.run("emulate(network={'offline': False, 'latency': 50, 'downloadThroughput': 100000, 'uploadThroughput': 50000, 'connectionType': 'wifi'})")
         self.assertEqual(r_custom["status"], "ok")
@@ -1234,9 +1240,57 @@ class EmulationHelpers(unittest.TestCase):
             harness.calls,
         )
 
+    def test_emulate_clears_headers_timezone_locale_individually_and_redacts_sensitive_headers(self):
+        harness, _, tab = make_tab(self)
+        res = tab.run("emulate(extra_headers={'Authorization': 'Bearer secret-token', 'X-Api-Key': 'key-123', 'X-Trace': 'ok'}, timezone='Europe/London', locale='en-GB')")
+        self.assertEqual(res["status"], "ok")
+        self.assertNotIn("secret-token", res["output"])
+        self.assertNotIn("key-123", res["output"])
+        self.assertIn("[redacted]", res["output"])
+        self.assertIn(
+            ("Network.setExtraHTTPHeaders", "owned-session",
+             {"headers": {"Authorization": "Bearer secret-token", "X-Api-Key": "key-123", "X-Trace": "ok"}}),
+            harness.calls,
+        )
+        summary = tab.apply_emulation()
+        self.assertEqual(summary["extra_headers"], {"Authorization": "[redacted]", "X-Api-Key": "[redacted]", "X-Trace": "ok"})
+        self.assertEqual(summary["timezone"], "Europe/London")
+        self.assertEqual(summary["locale"], "en-GB")
+        self.assertEqual(tab.overrides(), ["emulation"])
+
+        harness.calls.clear()
+        self.assertEqual(tab.run("emulate(extra_headers={})")["status"], "ok")
+        self.assertIn(("Network.setExtraHTTPHeaders", "owned-session", {"headers": {}}), harness.calls)
+        self.assertNotIn("extra_headers", tab.apply_emulation())
+        self.assertEqual(tab.overrides(), ["emulation"])
+
+        self.assertEqual(tab.run("emulate(timezone='')")["status"], "ok")
+        self.assertIn(("Emulation.setTimezoneOverride", "owned-session", {"timezoneId": ""}), harness.calls)
+        self.assertNotIn("timezone", tab.apply_emulation())
+
+        self.assertEqual(tab.run("emulate(locale='')")["status"], "ok")
+        self.assertIn(("Emulation.setLocaleOverride", "owned-session", {"locale": ""}), harness.calls)
+        self.assertEqual(tab.apply_emulation(), {})
+        self.assertEqual(tab.overrides(), [])
+
+    def test_emulate_cdp_failure_leaves_tracked_state_unchanged(self):
+        harness, _, tab = make_tab(self)
+        harness.fail["Emulation.setTimezoneOverride"] = "Invalid timezone id"
+        bad_tz = tab.run("emulate(timezone='Invalid/Zone')")
+        self.assertEqual(bad_tz["status"], "outcome_uncertain")
+        self.assertEqual(tab._emulation, {})
+        self.assertEqual(tab.overrides(), [])
+
+        self.assertEqual(tab.run("emulate(locale='fr-FR')")["status"], "ok")
+        harness.fail["Emulation.setLocaleOverride"] = "Invalid locale"
+        bad_loc = tab.run("emulate(locale='not_a_locale')")
+        self.assertEqual(bad_loc["status"], "outcome_uncertain")
+        self.assertEqual(tab._emulation, {"locale": "fr-FR"})
+        self.assertEqual(tab.overrides(), ["emulation"])
+
     def test_emulate_reset_clears_overrides_without_disabling_focus_emulation(self):
         harness, _, tab = make_tab(self)
-        tab.run("emulate(color_scheme='dark', network='offline', cpu_throttling_rate=3, geolocation={'latitude': 10, 'longitude': 20}, user_agent='UA', has_touch=True)")
+        tab.run("emulate(color_scheme='dark', network='offline', cpu_throttling_rate=3, geolocation={'latitude': 10, 'longitude': 20}, user_agent='UA', has_touch=True, extra_headers={'X-Test': '1'}, timezone='UTC', locale='en-US')")
         harness.calls.clear()
         res = tab.run("emulate(reset=True)")
         self.assertEqual(res["status"], "ok")
@@ -1248,6 +1302,9 @@ class EmulationHelpers(unittest.TestCase):
         self.assertIn("Emulation.clearGeolocationOverride", methods)
         self.assertIn("Emulation.setUserAgentOverride", methods)
         self.assertIn("Emulation.setTouchEmulationEnabled", methods)
+        self.assertIn(("Network.setExtraHTTPHeaders", "owned-session", {"headers": {}}), harness.calls)
+        self.assertIn(("Emulation.setTimezoneOverride", "owned-session", {"timezoneId": ""}), harness.calls)
+        self.assertIn(("Emulation.setLocaleOverride", "owned-session", {"locale": ""}), harness.calls)
         self.assertNotIn("Emulation.setFocusEmulationEnabled", methods)
         self.assertEqual(tab.apply_emulation(), {})
 
@@ -1270,8 +1327,30 @@ class EmulationHelpers(unittest.TestCase):
             "emulate(geolocation={'latitude': 0, 'longitude': 0, 'accuracy': 0})",
             "emulate(user_agent=123)",
             "emulate(has_touch='yes')",
+            "emulate(extra_headers=['X-Test: 1'])",
+            "emulate(extra_headers={'Host': 'evil.example'})",
+            "emulate(extra_headers={'content-length': '0'})",
+            "emulate(extra_headers={'X-Dup': '1', 'x-dup': '2'})",
+            "emulate(extra_headers={'Bad Header': '1'})",
+            "emulate(extra_headers={'X-Val': 'line1\\r\\nline2'})",
+            "emulate(extra_headers={'X-Val': 'null\\x00byte'})",
+            "emulate(extra_headers={'X-Val': 123})",
+            "emulate(extra_headers={f'X-{i}': 'v' for i in range(33)})",
+            "emulate(timezone=123)",
+            "emulate(timezone='UTC\\n')",
+            "emulate(timezone='UTC\\x00')",
+            "emulate(timezone='a' * 129)",
+            "emulate(locale=False)",
+            "emulate(locale='en-US\\r')",
+            "emulate(locale='en-US\\x00')",
+            "emulate(locale='a' * 129)",
             "emulate(reset=True, color_scheme='dark')",
+            "emulate(reset=True, extra_headers={})",
+            "emulate(reset=True, timezone='')",
+            "emulate(reset=True, locale='')",
             "emulate(color_scheme='dark', cpu_throttling_rate=-2)",
+            "emulate(color_scheme='dark', extra_headers={'Host': 'evil.example'})",
+            "emulate(timezone='UTC', locale='bad\\nlocale')",
         ]
         for code in bad_calls:
             with self.subTest(code=code):
@@ -1283,7 +1362,7 @@ class EmulationHelpers(unittest.TestCase):
     def test_close_clears_active_viewport_and_emulation_without_disabling_focus(self):
         harness, _, tab = make_tab(self)
         tab.run("resize(390, 844, mobile=True)")
-        tab.run("emulate(color_scheme='dark', network='slow-3g', cpu_throttling_rate=2, geolocation={'latitude': 1, 'longitude': 2})")
+        tab.run("emulate(color_scheme='dark', network='slow-3g', cpu_throttling_rate=2, geolocation={'latitude': 1, 'longitude': 2}, extra_headers={'X-Close': '1'}, timezone='Asia/Tokyo', locale='ja-JP')")
         harness.calls.clear()
         tab.close()
         methods = [m for m, s, _ in harness.calls if s == "owned-session"]
@@ -1292,6 +1371,9 @@ class EmulationHelpers(unittest.TestCase):
         self.assertIn("Network.emulateNetworkConditions", methods)
         self.assertIn("Emulation.setCPUThrottlingRate", methods)
         self.assertIn("Emulation.clearGeolocationOverride", methods)
+        self.assertIn(("Network.setExtraHTTPHeaders", "owned-session", {"headers": {}}), harness.calls)
+        self.assertIn(("Emulation.setTimezoneOverride", "owned-session", {"timezoneId": ""}), harness.calls)
+        self.assertIn(("Emulation.setLocaleOverride", "owned-session", {"locale": ""}), harness.calls)
         self.assertNotIn("Emulation.setFocusEmulationEnabled", methods)
         self.assertIsNone(tab._viewport)
         self.assertEqual(tab._emulation, {})
