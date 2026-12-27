@@ -1843,5 +1843,146 @@ class EffectTracking(unittest.TestCase):
                 self.assertTrue(tab.effect)
 
 
+class Downloads(unittest.TestCase):
+    def begin(self, frame_id, guid, url="http://127.0.0.1:8080/report.csv", filename="report.csv"):
+        return {
+            "method": "Browser.downloadWillBegin",
+            "session_id": None,
+            "params": {"frameId": frame_id, "guid": guid, "url": url, "suggestedFilename": filename},
+        }
+
+    def progress(self, guid, state="completed", received=128, total=128, file_path=None):
+        params = {"guid": guid, "state": state, "receivedBytes": received, "totalBytes": total}
+        if file_path is not None:
+            params["filePath"] = file_path
+        return {"method": "Browser.downloadProgress", "session_id": None, "params": params}
+
+    def test_sanitize_download_filename_strips_separators_nulls_and_traversal(self):
+        cases = {
+            "report.csv": "report.csv",
+            "../../etc/passwd": "passwd",
+            "..\\..\\windows\\system32\\cmd.exe": "cmd.exe",
+            "sales/2026/Q1 report.csv": "Q1 report.csv",
+            "bad\x00name.csv": "badname.csv",
+            "a..b.txt": "ab.txt",
+            "../../../": "download",
+            "...": "download",
+            "": "download",
+            None: "download",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                clean = repl.sanitize_download_filename(raw)
+                self.assertEqual(clean, expected)
+                self.assertNotIn("/", clean)
+                self.assertNotIn("\\", clean)
+                self.assertNotIn("\x00", clean)
+                self.assertNotIn("..", clean)
+
+    def test_browser_level_download_events_route_by_frame_and_isolate_tabs(self):
+        import os
+        import tempfile
+
+        harness, router, tab1 = make_tab(self)
+        tab2 = repl.Tab(router, ENDPOINT, "other-target", "other-session", ax_factory=FakeAx)
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}):
+            dl_dir = Path(root) / "downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            (dl_dir / "g1").write_text("tab1-data", encoding="utf-8")
+            (dl_dir / "g2").write_text("tab2-data", encoding="utf-8")
+            (dl_dir / "g3").write_text("iframe-data", encoding="utf-8")
+
+            harness.events = [
+                {"method": "Page.frameAttached", "session_id": "owned-session", "params": {"frameId": "child-frame-1", "parentFrameId": "owned-target"}},
+                self.begin("owned-target", "g1", filename="report.csv"),
+                self.begin("other-target", "g2", filename="report.csv"),
+                self.begin("child-frame-1", "g3", filename="nested.txt"),
+                self.begin("stranger-target", "g-stranger", filename="leak.txt"),
+                self.progress("g1", state="completed", received=9, total=9),
+                self.progress("g2", state="completed", received=9, total=9),
+                self.progress("g3", state="completed", received=11, total=11),
+                self.progress("g-stranger", state="completed", received=4, total=4),
+            ]
+            router.pump()
+
+            r1 = tab1.run("downloads()")
+            r2 = tab2.run("downloads()")
+            self.assertEqual(r1["status"], "ok")
+            self.assertEqual(r2["status"], "ok")
+            self.assertIn("[download completed] report.csv -> ", r1["output"])
+            self.assertIn("[download completed] nested.txt -> ", r1["output"])
+            self.assertNotIn("leak.txt", r1["output"])
+            self.assertNotIn("nested.txt", r2["output"])
+
+            # Reports are flushed once.
+            r1_again = tab1.run("1")
+            self.assertNotIn("[download completed]", r1_again["output"])
+
+            d1 = tab1.namespace["downloads"]()
+            d2 = tab2.namespace["downloads"]()
+            self.assertEqual([d["guid"] for d in d1], ["g1", "g3"])
+            self.assertEqual([d["guid"] for d in d2], ["g2"])
+            self.assertNotEqual(d1[0]["path"], d2[0]["path"], "same suggestedFilename across tabs must not collide")
+            self.assertEqual(Path(d1[0]["path"]).read_text(encoding="utf-8"), "tab1-data")
+            self.assertEqual(Path(d2[0]["path"]).read_text(encoding="utf-8"), "tab2-data")
+            self.assertEqual(Path(d1[1]["path"]).read_text(encoding="utf-8"), "iframe-data")
+            self.assertEqual(Path(d1[0]["path"]).parent.resolve(), dl_dir.resolve())
+            self.assertEqual(Path(d2[0]["path"]).parent.resolve(), dl_dir.resolve())
+
+    def test_wait_for_download_returns_metadata_filters_filename_and_times_out(self):
+        import os
+        import tempfile
+
+        harness, router, tab = make_tab(self)
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}):
+            dl_dir = Path(root) / "downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            (dl_dir / "g-a").write_text("a,b\n1,2\n", encoding="utf-8")
+            (dl_dir / "g-b").write_text("hello", encoding="utf-8")
+
+            harness.events = [
+                self.begin("owned-target", "g-a", url="http://127.0.0.1:8080/a.csv", filename="../../a.csv"),
+                self.progress("g-a", state="inProgress", received=4, total=8),
+                self.progress("g-a", state="completed", received=8, total=8),
+                self.begin("owned-target", "g-b", url="http://127.0.0.1:8080/b.txt", filename="b.txt"),
+                self.progress("g-b", state="canceled", received=0, total=5),
+            ]
+            res = tab.run("d = wait_for_download(timeout=1.0, filename='a.csv')\nd")
+            self.assertEqual(res["status"], "ok")
+            dl = tab.namespace["d"]
+            self.assertEqual(dl["guid"], "g-a")
+            self.assertEqual(dl["state"], "completed")
+            self.assertEqual(dl["receivedBytes"], 8)
+            self.assertEqual(dl["totalBytes"], 8)
+            self.assertEqual(dl["url"], "http://127.0.0.1:8080/a.csv")
+            self.assertEqual(Path(dl["path"]).name, "a.csv")
+            self.assertEqual(Path(dl["path"]).parent.resolve(), dl_dir.resolve())
+            self.assertEqual(Path(dl["path"]).read_text(encoding="utf-8"), "a,b\n1,2\n")
+            self.assertIn("[download completed]", res["output"])
+            self.assertIn("[download canceled] b.txt", res["output"])
+
+            canceled = tab.namespace["downloads"](state="canceled")
+            self.assertEqual([c["guid"] for c in canceled], ["g-b"])
+            self.assertEqual(tab.namespace["downloads"](state="inProgress"), [])
+
+            # Already-returned download is not returned again; waiting times out cleanly.
+            timed_out = tab.run("wait_for_download(timeout=0.05)")
+            self.assertEqual(timed_out["status"], "error")
+            self.assertIn("TimeoutError", timed_out["error"])
+
+    def test_wait_for_download_refuses_remote_away_tab_and_guard_still_blocks_browser_cdp(self):
+        _, _, away_tab = make_tab(self, away=True)
+        res = away_tab.run("wait_for_download(timeout=0.1)")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("ValueError", res["error"])
+        self.assertIn("disk", res["error"].lower())
+
+        harness, _, local_tab = make_tab(self)
+        blocked = local_tab.run("cdp('Browser.setDownloadBehavior', behavior='allow', downloadPath='/tmp')")
+        self.assertEqual(blocked["status"], "error")
+        self.assertIn("refused", blocked["error"].lower())
+        self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
+
+
 if __name__ == "__main__":
     unittest.main()

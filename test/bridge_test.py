@@ -930,6 +930,53 @@ class IsolatedContext(Serve):
             self.assertFalse(outbox[1]["ok"])
             self.assertEqual(calls, [])
 
+    def test_open_configures_download_behavior_for_local_and_isolated_contexts_but_not_remote_hosts(self):
+        answers = {
+            **self.page,
+            "Target.createBrowserContext": {"browserContextId": "ctx-dl"},
+            "Target.createTarget": {"targetId": "t-dl"},
+            "Target.attachToTarget": {"sessionId": "s-dl"},
+        }
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(
+                [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT}],
+                root,
+                answers,
+            )
+            self.assertTrue(outbox[1]["ok"])
+            dl_calls = [(session, params) for method, session, params in calls if method == "Browser.setDownloadBehavior"]
+            self.assertEqual(len(dl_calls), 1)
+            session, params = dl_calls[0]
+            self.assertIsNone(session)
+            self.assertEqual(params["behavior"], "allowAndName")
+            self.assertIs(params["eventsEnabled"], True)
+            self.assertEqual(Path(params["downloadPath"]), Path(root) / "downloads")
+            self.assertTrue((Path(root) / "downloads").is_dir())
+            self.assertNotIn("browserContextId", params)
+
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(
+                [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT, "isolatedContext": "exports"}],
+                root,
+                answers,
+            )
+            self.assertTrue(outbox[1]["ok"])
+            dl_calls = [params for method, _, params in calls if method == "Browser.setDownloadBehavior"]
+            self.assertEqual(len(dl_calls), 1)
+            self.assertEqual(dl_calls[0]["behavior"], "allowAndName")
+            self.assertIs(dl_calls[0]["eventsEnabled"], True)
+            self.assertEqual(dl_calls[0]["browserContextId"], "ctx-dl")
+            self.assertEqual(Path(dl_calls[0]["downloadPath"]), Path(root) / "downloads")
+
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(
+                [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT, "host": "desk", "isolatedContext": "clean"}],
+                root,
+                answers,
+            )
+            self.assertTrue(outbox[1]["ok"])
+            self.assertEqual([c for c in calls if c[0] == "Browser.setDownloadBehavior"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

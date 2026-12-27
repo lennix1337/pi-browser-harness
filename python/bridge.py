@@ -242,10 +242,20 @@ class Worker:
         tab = self.held(target)
         if tab is not None and tab.ended:
             tab.join(self.attach(target))
+            if not tab.away:
+                self._configure_downloads(browser_context_id=tab.browser_context_id)
         if tab is None:
             if not fresh and not self.live(session):
                 session = self.attach(target)
-            tab = Tab(router, self.endpoint, target, session, ws_url=lambda: verify_endpoint(self.endpoint), away=bool(request.get("host")))
+            tab = Tab(
+                router,
+                self.endpoint,
+                target,
+                session,
+                ws_url=lambda: verify_endpoint(self.endpoint),
+                away=bool(request.get("host")),
+                browser_context_id=request.get("browserContextId"),
+            )
         return tab
 
     def renew(self):
@@ -288,6 +298,18 @@ class Worker:
         cdp("Page.addScriptToEvaluateOnNewDocument", session_id=session, source=WEBMCP_SHIM_JS)
         return session
 
+    def _configure_downloads(self, browser_context_id=None):
+        from browser_harness.helpers import cdp
+        from repl import downloads_dir
+        params = {
+            "behavior": "allowAndName",
+            "downloadPath": str(downloads_dir()),
+            "eventsEnabled": True,
+        }
+        if browser_context_id is not None:
+            params["browserContextId"] = browser_context_id
+        cdp("Browser.setDownloadBehavior", **params)
+
     def open(self, host=None, viewport=None, color_scheme=None, isolated_context=None, browser_context_id=None):
         from browser_harness.helpers import cdp
         from repl import validate_emulate_args, validate_viewport_dict
@@ -322,8 +344,10 @@ class Worker:
                 create_params["browserContextId"] = ctx_id
             target = cdp("Target.createTarget", **create_params)["targetId"]
             session = self.attach(target)
+            if not host:
+                self._configure_downloads(browser_context_id=ctx_id)
             profile = None if validated_context else (profile_of(target, session) if host else None)
-            tab = self.tab({"target": target, "session": session, "host": host}, fresh=True)
+            tab = self.tab({"target": target, "session": session, "host": host, "browserContextId": ctx_id}, fresh=True)
             if validated_viewport is not None:
                 applied_viewport = tab.apply_viewport(
                     width=validated_viewport["width"],
