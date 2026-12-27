@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -36,6 +37,10 @@ NETWORK_HEADER_VALUE_LIMIT = 4096
 NETWORK_BODY_DEFAULT_LIMIT = 65536
 SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key"})
 NETWORK_DETAIL_ONLY_KEYS = frozenset({"requestHeaders", "responseHeaders"})
+DOWNLOAD_STATES = frozenset({"inProgress", "completed", "canceled"})
+_DOWNLOAD_UNSAFE_CHARS = re.compile(r'[<>:"|?*]')
+_DOWNLOAD_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_DOWNLOAD_FS_LOCK = threading.Lock()
 CAPTURE_TIMEOUT = 4.0
 CAPTURE_RETRY_TIMEOUT = 60.0
 SETTLE_MS, ACTION_SETTLE_MS = 3000, 800
@@ -199,6 +204,47 @@ def _validate_body_limit(limit, param_name, helper_name):
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= OUTPUT_LIMIT:
         raise ValueError(f"{helper_name}({param_name}=...) must be an integer between 1 and {OUTPUT_LIMIT}")
     return limit
+
+
+def downloads_dir():
+    directory = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness")) / "downloads"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def sanitize_download_filename(name):
+    if not isinstance(name, str):
+        return "download"
+    cleaned = _DOWNLOAD_CTRL_CHARS.sub("", name)
+    parts = [part for part in re.split(r"[/\\]+", cleaned) if part and part not in (".", "..")]
+    base = parts[-1] if parts else ""
+    while ".." in base:
+        base = base.replace("..", "")
+    base = _DOWNLOAD_UNSAFE_CHARS.sub("_", base).strip(" .")
+    if not base or base in (".", ".."):
+        return "download"
+    if len(base) > 200:
+        stem, suffix = os.path.splitext(base)
+        suffix = suffix[:32]
+        base = (stem[: 200 - len(suffix)].rstrip(" .") or "download") + suffix
+    return base
+
+
+def _unique_download_path(directory, suggested_filename, claimed=None):
+    root = Path(directory).resolve()
+    sanitized = sanitize_download_filename(suggested_filename)
+    stem = Path(sanitized).stem or "download"
+    suffix = Path(sanitized).suffix
+    claimed_set = claimed or ()
+    counter = 0
+    while True:
+        name = sanitized if counter == 0 else f"{stem}-{counter}{suffix}"
+        candidate = (root / name).resolve()
+        if candidate.parent != root:
+            raise ValueError("download path escaped managed downloads directory")
+        if not candidate.exists() and str(candidate) not in claimed_set:
+            return candidate
+        counter += 1
 
 
 def apply_network_event(entries, event):
@@ -737,6 +783,8 @@ class Router:
         helpers._send = _guard_helper(helpers._send, "browser_harness.helpers._send")
         self.helpers = helpers
         self.tabs = {}
+        self._frames = {}
+        self._download_owners = {}
         self._tabs_lock = threading.Lock()
         self._cond = threading.Condition(self._tabs_lock)
         self._drain_lock = threading.Lock()
@@ -751,15 +799,46 @@ class Router:
     def register(self, tab):
         with self._cond:
             self.tabs[tab.session] = tab
+            for frame_id in tab.frame_ids:
+                self._frames[frame_id] = tab
             self._resting.discard(tab.session)
             self._wake_seq += 1
             self._cond.notify_all()
 
     def unregister(self, session):
         with self._cond:
-            self.tabs.pop(session, None)
+            removed = self.tabs.pop(session, None)
             self._resting.discard(session)
+            if removed is not None:
+                for fid in [k for k, v in self._frames.items() if v is removed]:
+                    self._frames.pop(fid, None)
+                for guid in [k for k, v in self._download_owners.items() if v is removed]:
+                    self._download_owners.pop(guid, None)
             self._cond.notify_all()
+
+    def track_frame(self, frame_id, tab):
+        if not isinstance(frame_id, str) or not frame_id:
+            return
+        with self._tabs_lock:
+            if self.tabs.get(tab.session) is tab:
+                self._frames[frame_id] = tab
+
+    def _resolve_download_tab(self, method, params):
+        guid = params.get("guid")
+        if method == "Browser.downloadWillBegin":
+            frame_id = params.get("frameId")
+            tab = self._frames.get(frame_id) if isinstance(frame_id, str) and frame_id else None
+            if tab is None and isinstance(frame_id, str) and frame_id:
+                tab = next((t for t in self.tabs.values() if t.target == frame_id or frame_id in t.frame_ids), None)
+            if tab is not None and isinstance(guid, str) and guid:
+                self._download_owners[guid] = tab
+            return tab
+        if method == "Browser.downloadProgress":
+            tab = self._download_owners.get(guid) if isinstance(guid, str) and guid else None
+            if params.get("state") in ("completed", "canceled") and isinstance(guid, str):
+                self._download_owners.pop(guid, None)
+            return tab
+        return None
 
     def set_resting(self, session, resting):
         with self._cond:
@@ -801,10 +880,17 @@ class Router:
         with self._drain_lock:
             events = self.helpers._send({"meta": "drain_events"}).get("events", [])
             for event in events:
+                method = event.get("method", "")
                 params = event.get("params") or {}
                 session = event.get("session_id") or params.get("sessionId")
                 with self._tabs_lock:
-                    tab = self.tabs.get(session)
+                    tab = self.tabs.get(session) if session else None
+                    if tab is None and method in ("Browser.downloadWillBegin", "Browser.downloadProgress"):
+                        tab = self._resolve_download_tab(method, params)
+                    elif tab is not None and method in ("Browser.downloadWillBegin", "Page.downloadWillBegin"):
+                        guid = params.get("guid")
+                        if isinstance(guid, str) and guid:
+                            self._download_owners[guid] = tab
                 if tab is not None:
                     pending = tab.on_event(event)
                     if pending is not None:
@@ -994,14 +1080,20 @@ class _TabAxHelpers(ax.AxHelpers):
 class Tab:
     """One owned tab: its namespace, its event record and the guarded CDP handle its cells use."""
 
-    def __init__(self, router, endpoint, target, session, ax_factory=None, ws_url=None, away=False):
+    def __init__(self, router, endpoint, target, session, ax_factory=None, ws_url=None, away=False, browser_context_id=None, captures_downloads=True):
         self.router, self.endpoint, self.target, self.session = router, endpoint, target, session
         self.away = away  # in the browser of another PC, where someone may be looking and this disk is not there
+        self.browser_context_id = browser_context_id
+        self.captures_downloads = captures_downloads and not away
         self.ended = False
         self.helpers = router.helpers
         self.ws_url = ws_url
+        self.frame_ids = {target} if target else set()
         self.ax_queue = deque(maxlen=ax.EVENT_BUFFER)
         self.network_entries = {}
+        self.download_entries = {}
+        self.download_reports = []
+        self._waited_downloads = set()
         self.inflight = {}
         self.last_net = 0.0
         self.dialog_accept = False
@@ -1052,21 +1144,105 @@ class Tab:
 
     def on_event(self, event):
         method, params = event.get("method", ""), event.get("params") or {}
+        discovered_frame = None
+        if method in ("Browser.downloadWillBegin", "Browser.downloadProgress", "Page.downloadWillBegin", "Page.downloadProgress"):
+            self._on_download_event(method, params)
+            return None
         with self.lock:
+            frame_id = params.get("frameId")
+            if not frame_id and method == "Page.frameNavigated" and isinstance(params.get("frame"), dict):
+                frame_id = params["frame"].get("id")
+            if isinstance(frame_id, str) and frame_id and frame_id not in self.frame_ids:
+                self.frame_ids.add(frame_id)
+                discovered_frame = frame_id
             if method == "Page.javascriptDialogOpening":
-                return self._prepare_dialog(params)
-            if method.startswith("Network."):
-                apply_network_event(self.network_entries, event)
-                rid = params.get("requestId")
-                if method == "Network.requestWillBeSent" and params.get("type") not in ("WebSocket", "EventSource", "Media", "Ping", "Manifest"):
-                    self.inflight[rid] = time.monotonic()
-                elif method in ("Network.loadingFinished", "Network.loadingFailed"):
-                    self.inflight.pop(rid, None)
-                self.last_net = time.monotonic()
-            self.ax_queue.append(event)
-            helpers = self._ax
-        pump = getattr(helpers, "_pump", None)
-        return ("ax", pump) if callable(pump) else None
+                result = self._prepare_dialog(params)
+            else:
+                if method.startswith("Network."):
+                    apply_network_event(self.network_entries, event)
+                    rid = params.get("requestId")
+                    if method == "Network.requestWillBeSent" and params.get("type") not in ("WebSocket", "EventSource", "Media", "Ping", "Manifest"):
+                        self.inflight[rid] = time.monotonic()
+                    elif method in ("Network.loadingFinished", "Network.loadingFailed"):
+                        self.inflight.pop(rid, None)
+                    self.last_net = time.monotonic()
+                self.ax_queue.append(event)
+                helpers = self._ax
+                pump = getattr(helpers, "_pump", None)
+                result = ("ax", pump) if callable(pump) else None
+        if discovered_frame is not None:
+            self.router.track_frame(discovered_frame, self)
+        return result
+
+    def _on_download_event(self, method, params):
+        guid = params.get("guid")
+        if not isinstance(guid, str) or not guid:
+            return
+        if method in ("Browser.downloadWillBegin", "Page.downloadWillBegin"):
+            with self.lock:
+                self.download_entries[guid] = {
+                    "guid": guid,
+                    "url": params.get("url") or "",
+                    "suggestedFilename": params.get("suggestedFilename") or "download",
+                    "state": "inProgress",
+                    "receivedBytes": 0,
+                    "totalBytes": 0,
+                    "path": None,
+                }
+            return
+        if method in ("Browser.downloadProgress", "Page.downloadProgress"):
+            state = params.get("state") or "inProgress"
+            file_path = params.get("filePath")
+            with self.lock:
+                entry = self.download_entries.get(guid)
+                if entry is None:
+                    entry = {
+                        "guid": guid,
+                        "url": "",
+                        "suggestedFilename": "download",
+                        "state": "inProgress",
+                        "receivedBytes": 0,
+                        "totalBytes": 0,
+                        "path": None,
+                    }
+                    self.download_entries[guid] = entry
+                prev_state = entry["state"]
+                if "receivedBytes" in params and params["receivedBytes"] is not None:
+                    entry["receivedBytes"] = params["receivedBytes"]
+                if "totalBytes" in params and params["totalBytes"] is not None:
+                    entry["totalBytes"] = params["totalBytes"]
+                entry["state"] = state
+                suggested = entry["suggestedFilename"]
+                needs_finalize = state == "completed" and entry["path"] is None
+                claimed = {e["path"] for e in self.download_entries.values() if e.get("path")}
+            if needs_finalize:
+                final_path = self._finalize_download(guid, suggested, file_path, claimed)
+                with self.lock:
+                    entry["path"] = final_path
+                    self.download_reports.append(f"[download completed] {entry['suggestedFilename']} -> {final_path}")
+            elif state == "canceled" and prev_state != "canceled":
+                with self.lock:
+                    self.download_reports.append(f"[download canceled] {entry['suggestedFilename']}")
+
+    def _finalize_download(self, guid, suggested_filename, file_path=None, claimed=None):
+        directory = downloads_dir()
+        with _DOWNLOAD_FS_LOCK:
+            dest = _unique_download_path(directory, suggested_filename, claimed=claimed)
+            src = None
+            if isinstance(file_path, str) and file_path:
+                candidate = Path(file_path)
+                if candidate.is_file():
+                    src = candidate
+            if src is None:
+                guid_path = directory / guid
+                if guid_path.is_file():
+                    src = guid_path
+            if src is not None and src.resolve() != dest.resolve():
+                try:
+                    os.replace(src, dest)
+                except OSError:
+                    shutil.move(str(src), str(dest))
+            return str(dest)
 
     def _prepare_dialog(self, params):
         kind = params.get("type")
@@ -1336,6 +1512,42 @@ class Tab:
             tab._acted()
             print(f"[ok] upload [{id}] {len(files)} file(s)")
             return ax.Printed("upload")
+
+        def downloads(state=None):
+            if state is not None and state not in DOWNLOAD_STATES:
+                raise ValueError("downloads(state=...) must be 'inProgress', 'completed', 'canceled', or None")
+            tab.router.pump()
+            with tab.lock:
+                entries = [dict(entry) for entry in tab.download_entries.values() if state is None or entry["state"] == state]
+            return entries
+
+        def wait_for_download(timeout=30.0, filename=None):
+            if tab.away:
+                raise ValueError("this tab is in another PC's browser, which writes downloads to its own disk: local download capture requires a local browser (without host)")
+            if not tab.captures_downloads:
+                raise ValueError("downloads of this browser are left alone: capture requires the browser this package starts, or a tab opened with isolatedContext")
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("wait_for_download(timeout=...) must be a positive number")
+            if filename is not None and (not isinstance(filename, str) or not filename):
+                raise ValueError("wait_for_download(filename=...) must be a non-empty string")
+            deadline = time.monotonic() + float(timeout)
+            while True:
+                tab.router.pump()
+                with tab.lock:
+                    for guid, entry in tab.download_entries.items():
+                        if entry["state"] != "completed" or guid in tab._waited_downloads:
+                            continue
+                        if filename is not None:
+                            suggested = entry.get("suggestedFilename") or ""
+                            saved = os.path.basename(entry.get("path") or "")
+                            if filename not in suggested and filename not in saved:
+                                continue
+                        tab._waited_downloads.add(guid)
+                        return dict(entry)
+                if time.monotonic() >= deadline:
+                    suffix = f" matching {filename!r}" if filename is not None else ""
+                    raise TimeoutError(f"wait_for_download timed out after {timeout}s{suffix}")
+                time.sleep(0.05)
 
         def js(expression):
             tab._await_action()
@@ -1656,7 +1868,8 @@ class Tab:
         return {"__name__": "__cell__", "__builtins__": __builtins__, "__bu_echo": echo, "__bu_state": unprinted("state", state), "__bu_find": unprinted("find", find), "json": json, "re": re, "time": time,
                 "math": math, "cdp": cdp, "goto": goto, "back": back, "forward": forward, "reload": reload,
                 "state": state, "find": find, "click": click, "type": type_, "press": press,
-                "scroll": scroll, "upload": upload, "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
+                "scroll": scroll, "upload": upload, "downloads": downloads, "wait_for_download": wait_for_download,
+                "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
                 "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
                 "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop,
@@ -1804,6 +2017,11 @@ class Tab:
             reports, self.dialog_reports = self.dialog_reports, []
         return reports
 
+    def _flush_downloads(self):
+        with self.lock:
+            reports, self.download_reports = self.download_reports, []
+        return reports
+
     def _finish(self, status, error=None):
         # A cell that acted ends with the page, so the next step starts from what is there now.
         if self._ax is not None and getattr(self._ax, "acted", False):
@@ -1813,7 +2031,11 @@ class Tab:
                 self._state()
             except Exception as failure:
                 self._emit(f"[state unavailable: {str(failure)[:200]}]")
+        with contextlib.suppress(Exception):
+            self.router.pump()
         for report in self._flush_dialogs():
+            self._emit(report)
+        for report in self._flush_downloads():
             self._emit(report)
         output = "".join(self.buffer)
         if len(output) > OUTPUT_LIMIT:
