@@ -85,6 +85,15 @@ def configure(value):
     return endpoint
 
 
+def harness_browser(endpoint):
+    """Whether `endpoint` is the browser this package started, the one recorded in browser.json."""
+    home = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness"))
+    try:
+        return json.loads((home / "browser.json").read_text())["endpoint"] == endpoint
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def verify_endpoint(endpoint):
     # Fail before daemon startup: no auto-discovery, personal browser launch, cloud bootstrap or redirects.
     opener = build_opener(ProxyHandler({}), NoRedirect())
@@ -244,7 +253,7 @@ class Worker:
         tab = self.held(target)
         if tab is not None and tab.ended:
             tab.join(self.attach(target))
-            if not tab.away:
+            if tab.captures_downloads:
                 self._configure_downloads(browser_context_id=tab.browser_context_id)
         if tab is None:
             if not fresh and not self.live(session):
@@ -257,6 +266,7 @@ class Worker:
                 ws_url=lambda: verify_endpoint(self.endpoint),
                 away=bool(request.get("host")),
                 browser_context_id=request.get("browserContextId"),
+                captures_downloads=self._captures_downloads(request.get("host"), request.get("browserContextId")),
             )
         return tab
 
@@ -299,6 +309,11 @@ class Worker:
         cdp("Emulation.setFocusEmulationEnabled", session_id=session, enabled=True)
         cdp("Page.addScriptToEvaluateOnNewDocument", session_id=session, source=WEBMCP_SHIM_JS)
         return session
+
+    def _captures_downloads(self, host, browser_context_id):
+        # The setting covers a whole browser context: the default context of a browser someone else
+        # started holds their tabs too, and their downloads must keep their folder and names.
+        return not host and (browser_context_id is not None or harness_browser(self.endpoint))
 
     def _configure_downloads(self, browser_context_id=None):
         from browser_harness.helpers import cdp
@@ -346,7 +361,7 @@ class Worker:
                 create_params["browserContextId"] = ctx_id
             target = cdp("Target.createTarget", **create_params)["targetId"]
             session = self.attach(target)
-            if not host:
+            if self._captures_downloads(host, ctx_id):
                 self._configure_downloads(browser_context_id=ctx_id)
             profile = None if validated_context else (profile_of(target, session) if host else None)
             tab = self.tab({"target": target, "session": session, "host": host, "browserContextId": ctx_id}, fresh=True)

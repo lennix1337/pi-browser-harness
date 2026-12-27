@@ -1080,10 +1080,11 @@ class _TabAxHelpers(ax.AxHelpers):
 class Tab:
     """One owned tab: its namespace, its event record and the guarded CDP handle its cells use."""
 
-    def __init__(self, router, endpoint, target, session, ax_factory=None, ws_url=None, away=False, browser_context_id=None):
+    def __init__(self, router, endpoint, target, session, ax_factory=None, ws_url=None, away=False, browser_context_id=None, captures_downloads=True):
         self.router, self.endpoint, self.target, self.session = router, endpoint, target, session
         self.away = away  # in the browser of another PC, where someone may be looking and this disk is not there
         self.browser_context_id = browser_context_id
+        self.captures_downloads = captures_downloads and not away
         self.ended = False
         self.helpers = router.helpers
         self.ws_url = ws_url
@@ -1523,6 +1524,8 @@ class Tab:
         def wait_for_download(timeout=30.0, filename=None):
             if tab.away:
                 raise ValueError("this tab is in another PC's browser, which writes downloads to its own disk: local download capture requires a local browser (without host)")
+            if not tab.captures_downloads:
+                raise ValueError("downloads of this browser are left alone: capture requires the browser this package starts, or a tab opened with isolatedContext")
             if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
                 raise ValueError("wait_for_download(timeout=...) must be a positive number")
             if filename is not None and (not isinstance(filename, str) or not filename):

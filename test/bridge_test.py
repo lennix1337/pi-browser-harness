@@ -944,6 +944,16 @@ class IsolatedContext(Serve):
                 answers,
             )
             self.assertTrue(outbox[1]["ok"])
+            self.assertEqual([c for c in calls if c[0] == "Browser.setDownloadBehavior"], [], "someone's own browser keeps its downloads")
+
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "browser.json").write_text(json.dumps({"endpoint": ENDPOINT}))
+            _, outbox, calls, _ = self.run_worker(
+                [self.hello, {"id": 1, "action": "open", "endpoint": ENDPOINT}],
+                root,
+                answers,
+            )
+            self.assertTrue(outbox[1]["ok"])
             dl_calls = [(session, params) for method, session, params in calls if method == "Browser.setDownloadBehavior"]
             self.assertEqual(len(dl_calls), 1)
             session, params = dl_calls[0]
