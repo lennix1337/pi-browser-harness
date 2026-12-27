@@ -258,6 +258,9 @@ def page_url(value):
 VIEWPORT_MAX = 16384
 SCALE_FACTOR_MAX = 10.0
 USER_AGENT_MAX = 2048
+EXTRA_HEADERS_MAX = 32
+TIMEZONE_MAX = 128
+LOCALE_MAX = 128
 COLOR_SCHEMES = frozenset({"light", "dark", "no-preference"})
 REDUCED_MOTIONS = frozenset({"reduce", "no-preference"})
 FORCED_COLORS = frozenset({"active", "none"})
@@ -379,6 +382,24 @@ def _validate_geolocation(value):
     return {"latitude": float(lat), "longitude": float(lon), "accuracy": float(accuracy)}
 
 
+def _validate_extra_headers(value):
+    if not isinstance(value, dict):
+        raise ValueError(f"emulate(extra_headers=...) must be a dict of 0-{EXTRA_HEADERS_MAX} headers")
+    if not value:
+        return {}
+    if len(value) > EXTRA_HEADERS_MAX:
+        raise ValueError(f"emulate(extra_headers=...) must be a dict of 0-{EXTRA_HEADERS_MAX} headers")
+    from interception import _validate_headers
+    _validate_headers(value, "emulate(extra_headers=...)")
+    return dict(value)
+
+
+def _validate_bounded_emulation_str(value, param_name, max_len):
+    if not isinstance(value, str) or len(value) > max_len or any(c in value for c in "\r\n\0"):
+        raise ValueError(f"emulate({param_name}=...) must be a string up to {max_len} characters without CR/LF/NUL")
+    return value
+
+
 def validate_emulate_args(
     color_scheme=None,
     reduced_motion=None,
@@ -390,6 +411,9 @@ def validate_emulate_args(
     geolocation=None,
     user_agent=None,
     has_touch=None,
+    extra_headers=None,
+    timezone=None,
+    locale=None,
     reset=False,
 ):
     if not isinstance(reset, bool):
@@ -397,6 +421,7 @@ def validate_emulate_args(
     supplied = any(v is not None for v in (
         color_scheme, reduced_motion, forced_colors, contrast, media,
         network, cpu_throttling_rate, geolocation, user_agent, has_touch,
+        extra_headers, timezone, locale,
     ))
     if reset:
         if supplied:
@@ -441,6 +466,12 @@ def validate_emulate_args(
         if not isinstance(has_touch, bool):
             raise ValueError("emulate(has_touch=...) must be a boolean")
         plan["has_touch"] = has_touch
+    if extra_headers is not None:
+        plan["extra_headers"] = _validate_extra_headers(extra_headers)
+    if timezone is not None:
+        plan["timezone"] = _validate_bounded_emulation_str(timezone, "timezone", TIMEZONE_MAX)
+    if locale is not None:
+        plan["locale"] = _validate_bounded_emulation_str(locale, "locale", LOCALE_MAX)
     return plan
 
 
@@ -1401,6 +1432,9 @@ class Tab:
             geolocation=None,
             user_agent=None,
             has_touch=None,
+            extra_headers=None,
+            timezone=None,
+            locale=None,
             reset=False,
         ):
             return tab.apply_emulation(
@@ -1414,6 +1448,9 @@ class Tab:
                 geolocation=geolocation,
                 user_agent=user_agent,
                 has_touch=has_touch,
+                extra_headers=extra_headers,
+                timezone=timezone,
+                locale=locale,
                 reset=reset,
             )
 
@@ -1874,7 +1911,15 @@ class Tab:
         return dict(spec)
 
     def _emulation_summary(self):
-        return {k: dict(v) if isinstance(v, dict) else v for k, v in self._emulation.items()}
+        summary = {}
+        for k, v in self._emulation.items():
+            if k == "extra_headers":
+                summary[k] = _format_headers(v, redact_sensitive=True)
+            elif isinstance(v, dict):
+                summary[k] = dict(v)
+            else:
+                summary[k] = v
+        return summary
 
     def _emulated_media_params(self, state):
         features = [{"name": css_name, "value": state[key]} for key, css_name in _MEDIA_FEATURES if key in state]
@@ -1892,6 +1937,9 @@ class Tab:
         geolocation=None,
         user_agent=None,
         has_touch=None,
+        extra_headers=None,
+        timezone=None,
+        locale=None,
         reset=False,
     ):
         plan = validate_emulate_args(
@@ -1905,6 +1953,9 @@ class Tab:
             geolocation=geolocation,
             user_agent=user_agent,
             has_touch=has_touch,
+            extra_headers=extra_headers,
+            timezone=timezone,
+            locale=locale,
             reset=reset,
         )
         if not plan:
@@ -1969,6 +2020,27 @@ class Tab:
                 self._emulation["has_touch"] = True
             else:
                 self._emulation.pop("has_touch", None)
+        if "extra_headers" in plan:
+            headers = plan["extra_headers"]
+            self.cdp("Network.setExtraHTTPHeaders", headers=dict(headers))
+            if headers:
+                self._emulation["extra_headers"] = dict(headers)
+            else:
+                self._emulation.pop("extra_headers", None)
+        if "timezone" in plan:
+            tz = plan["timezone"]
+            self.cdp("Emulation.setTimezoneOverride", timezoneId=tz)
+            if tz == "":
+                self._emulation.pop("timezone", None)
+            else:
+                self._emulation["timezone"] = tz
+        if "locale" in plan:
+            loc = plan["locale"]
+            self.cdp("Emulation.setLocaleOverride", locale=loc)
+            if loc == "":
+                self._emulation.pop("locale", None)
+            else:
+                self._emulation["locale"] = loc
         return self._emulation_summary()
 
     def _reset_emulation(self, via_cdp, suppress_errors=True, include_viewport=False, deadline=None):
@@ -2014,6 +2086,12 @@ class Tab:
             call("Emulation.setUserAgentOverride", userAgent="")
         if "has_touch" in self._emulation:
             call("Emulation.setTouchEmulationEnabled", enabled=False)
+        if "extra_headers" in self._emulation:
+            call("Network.setExtraHTTPHeaders", headers={})
+        if "timezone" in self._emulation:
+            call("Emulation.setTimezoneOverride", timezoneId="")
+        if "locale" in self._emulation:
+            call("Emulation.setLocaleOverride", locale="")
         self._emulation.clear()
 
     def clear_emulation(self, deadline=None):
