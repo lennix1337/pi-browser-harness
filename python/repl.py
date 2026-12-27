@@ -930,6 +930,7 @@ class Tab:
         self.dialog_accept = False
         self.dialog_reports = []
         self.interceptor = None
+        self.tracer = None
         self._viewport = None
         self._emulation = {}
         self._cleared = []
@@ -949,6 +950,7 @@ class Tab:
         """The same tab on a new session, with the cells' variables."""
         self._cleared = list(dict.fromkeys([*self._cleared, *self.overrides()]))
         self.stop_interceptor()
+        self.stop_tracer()
         self._viewport = None
         self._emulation.clear()
         self.router.unregister(self.session)
@@ -957,7 +959,12 @@ class Tab:
 
     def overrides(self):
         """What this worker holds on the tab and a new session starts without."""
-        active = {"viewport": self._viewport is not None, "emulation": bool(self._emulation), "interception": self.interceptor is not None}
+        active = {
+            "viewport": self._viewport is not None,
+            "emulation": bool(self._emulation),
+            "interception": self.interceptor is not None,
+            "tracing": self.tracer is not None,
+        }
         return [name for name, on in active.items() if on]
 
     def take_cleared(self):
@@ -1387,6 +1394,88 @@ class Tab:
             snapshot["fetchEnabled"] = False
             return snapshot
 
+        def trace_start(
+            reload=False,
+            ignore_cache=False,
+            auto_stop=False,
+            categories=None,
+            max_duration_s=30.0,
+            file_path=None,
+            settle_ms=SETTLE_MS,
+        ):
+            from tracing import TraceRecorder, resolve_trace_path, validate_categories, validate_max_duration
+            if not isinstance(reload, bool):
+                raise ValueError("trace_start(reload=...) must be a boolean")
+            if not isinstance(ignore_cache, bool):
+                raise ValueError("trace_start(ignore_cache=...) must be a boolean")
+            if not isinstance(auto_stop, bool):
+                raise ValueError("trace_start(auto_stop=...) must be a boolean")
+            validate_categories(categories)
+            validate_max_duration(max_duration_s)
+            validated_path = resolve_trace_path(file_path, target=tab.target) if file_path is not None else None
+            if tab.tracer is not None:
+                raise ValueError("a trace is already active on this tab; call trace_stop() before starting another")
+            if tab.ws_url is None:
+                raise RuntimeError("tracing needs the browser WebSocket; reopen through the bridge")
+            tab.tracer = TraceRecorder(
+                tab.ws_url(),
+                tab.target,
+                categories=categories,
+                max_duration_s=max_duration_s,
+                default_file_path=validated_path,
+            )
+            tab.effect = True
+            try:
+                if reload:
+                    started = ax.now()
+                    tab.cdp("Page.reload", ignoreCache=ignore_cache)
+                    tab._acted()
+                    tab.ax.settle(cap_ms=settle_ms, since=started)
+                if auto_stop:
+                    if not reload:
+                        tab.ax.settle(cap_ms=settle_ms, since=ax.now())
+                    return trace_stop(file_path=file_path)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    tab.stop_tracer()
+                raise
+            return tab.tracer.status()
+
+        def trace_status():
+            if tab.tracer is not None:
+                return tab.tracer.status()
+            return {
+                "active": False,
+                "recording": False,
+                "categories": [],
+                "elapsedMs": 0.0,
+                "maxDurationS": 0.0,
+                "timedOut": False,
+                "error": None,
+            }
+
+        def trace_stop(file_path=None):
+            from tracing import resolve_trace_path
+            recorder = tab.tracer
+            if recorder is None:
+                raise ValueError("no active trace on this tab; call trace_start() first")
+            if file_path is not None:
+                output_path = resolve_trace_path(file_path, target=tab.target)
+            elif getattr(recorder, "default_file_path", None) is not None:
+                output_path = recorder.default_file_path
+            else:
+                output_path = resolve_trace_path(None, target=tab.target)
+            tab.tracer = None
+            deadline = None if math.isinf(tab.deadline) else tab.deadline
+            try:
+                result = recorder.stop(output_path, deadline=deadline)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    recorder.close(deadline=deadline)
+                raise
+            print(f"[trace] {result['path']}")
+            return result
+
         def resize(width=None, height=None, device_scale_factor=_UNSET, mobile=_UNSET, reset=False):
             return tab.apply_viewport(width=width, height=height, device_scale_factor=device_scale_factor, mobile=mobile, reset=reset)
 
@@ -1488,6 +1577,7 @@ class Tab:
                 "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
                 "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop,
+                "trace_start": trace_start, "trace_stop": trace_stop, "trace_status": trace_status,
                 "resize": resize, "emulate": emulate, "screenshot": screenshot, "pdf": pdf}
 
     def _read(self, method, **params):
@@ -1595,6 +1685,14 @@ class Tab:
                 editor.close()
             else:
                 editor.close(deadline=deadline)
+
+    def stop_tracer(self, deadline=None):
+        recorder, self.tracer = self.tracer, None
+        if recorder is not None:
+            if deadline is None:
+                recorder.close()
+            else:
+                recorder.close(deadline=deadline)
 
     # --- running cells ---
 
@@ -2031,23 +2129,26 @@ class Tab:
             self.stop_interceptor(deadline=deadline)
         finally:
             try:
-                self.clear_emulation(deadline=deadline)
+                self.stop_tracer(deadline=deadline)
             finally:
-                self.router.unregister(self.session)
-                with self.lock:
-                    helpers, self._ax = self._ax, None
-                    self.ax_queue.clear()
                 try:
-                    if helpers is not None:
-                        close = getattr(helpers, "close", None)
-                        if callable(close):
-                            close()
-                        else:
-                            pool = getattr(helpers, "_pool", None)
-                            if pool is not None:
-                                pool.shutdown(wait=True, cancel_futures=True)
+                    self.clear_emulation(deadline=deadline)
                 finally:
-                    self.namespace.clear()
+                    self.router.unregister(self.session)
+                    with self.lock:
+                        helpers, self._ax = self._ax, None
+                        self.ax_queue.clear()
+                    try:
+                        if helpers is not None:
+                            close = getattr(helpers, "close", None)
+                            if callable(close):
+                                close()
+                            else:
+                                pool = getattr(helpers, "_pool", None)
+                                if pool is not None:
+                                    pool.shutdown(wait=True, cancel_futures=True)
+                    finally:
+                        self.namespace.clear()
 
 
 class _Writer(io.TextIOBase):

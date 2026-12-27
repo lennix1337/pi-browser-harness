@@ -191,6 +191,8 @@ def _close_tab(tab, deadline):
         with contextlib.suppress(Exception):
             tab.stop_interceptor(deadline=deadline)
         with contextlib.suppress(Exception):
+            tab.stop_tracer(deadline=deadline)
+        with contextlib.suppress(Exception):
             tab.clear_emulation(deadline=deadline)
         # After this session no one can act on its tabs: they stay open for a person, at rest.
         with contextlib.suppress(Exception):
