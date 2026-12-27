@@ -876,6 +876,48 @@ DRAWN_JS = r"""function() {
 }"""
 
 
+class _VisibleTextMatcher:
+    """Cursor-assisted substring matcher for flattened VISIBLE_JS text with exact str.__contains__ semantics."""
+
+    __slots__ = ("_text", "_cursor", "_words", "_misses")
+
+    def __init__(self, text):
+        self._text = text
+        self._cursor = 0
+        self._words = None
+        self._misses = set()
+
+    def _missing_interior_word(self, needle):
+        parts = needle.split(" ")
+        return len(parts) > 2 and any(word not in self._words for word in parts[1:-1])
+
+    def __contains__(self, needle):
+        if not isinstance(needle, str):
+            return needle in self._text
+        if not needle:
+            return True
+        if len(needle) > len(self._text) or needle in self._misses:
+            return False
+        if self._words is not None and self._missing_interior_word(needle):
+            self._misses.add(needle)
+            return False
+        pos = self._text.find(needle, self._cursor)
+        if pos != -1:
+            self._cursor = pos + len(needle)
+            return True
+        if self._words is None:
+            self._words = set(self._text.split(" "))
+            if self._missing_interior_word(needle):
+                self._misses.add(needle)
+                return False
+        if self._cursor > 0:
+            end = min(len(self._text), self._cursor + len(needle) - 1)
+            if self._text.find(needle, 0, end) != -1:
+                return True
+        self._misses.add(needle)
+        return False
+
+
 class _TabAxHelpers(ax.AxHelpers):
     """Tab-scoped AxHelpers: Router already polls events, so skip the per-tab watch loop and shut down the pool on close."""
 
@@ -887,6 +929,10 @@ class _TabAxHelpers(ax.AxHelpers):
 
     def _watch(self):
         return
+
+    def _visible_text(self):
+        raw = super()._visible_text()
+        return _VisibleTextMatcher(raw) if isinstance(raw, str) else raw
 
     def _point(self, id, editable_cover=False):
         try:
