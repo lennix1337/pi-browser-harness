@@ -1211,13 +1211,16 @@ class EmulationHelpers(unittest.TestCase):
                 {"name": "prefers-contrast", "value": "more"},
             ],
         })
-        r3 = tab.run("emulate(network='slow-3g', cpu_throttling_rate=4, geolocation={'latitude': 37.77, 'longitude': -122.42, 'accuracy': 15}, user_agent='Bot/1.0', has_touch=True)")
+        r3 = tab.run("emulate(network='slow-3g', cpu_throttling_rate=4, geolocation={'latitude': 37.77, 'longitude': -122.42, 'accuracy': 15}, user_agent='Bot/1.0', has_touch=True, extra_headers={'X-Env': 'staging'}, timezone='America/New_York', locale='pt-BR')")
         self.assertEqual(r3["status"], "ok")
         self.assertIn(("Network.emulateNetworkConditions", "owned-session", repl.NETWORK_PRESETS["slow-3g"]), harness.calls)
         self.assertIn(("Emulation.setCPUThrottlingRate", "owned-session", {"rate": 4.0}), harness.calls)
         self.assertIn(("Emulation.setGeolocationOverride", "owned-session", {"latitude": 37.77, "longitude": -122.42, "accuracy": 15.0}), harness.calls)
         self.assertIn(("Emulation.setUserAgentOverride", "owned-session", {"userAgent": "Bot/1.0"}), harness.calls)
         self.assertIn(("Emulation.setTouchEmulationEnabled", "owned-session", {"enabled": True}), harness.calls)
+        self.assertIn(("Network.setExtraHTTPHeaders", "owned-session", {"headers": {"X-Env": "staging"}}), harness.calls)
+        self.assertIn(("Emulation.setTimezoneOverride", "owned-session", {"timezoneId": "America/New_York"}), harness.calls)
+        self.assertIn(("Emulation.setLocaleOverride", "owned-session", {"locale": "pt-BR"}), harness.calls)
 
         summary = tab.apply_emulation()
         self.assertEqual(summary["color_scheme"], "dark")
@@ -1225,6 +1228,9 @@ class EmulationHelpers(unittest.TestCase):
         self.assertEqual(summary["cpu_throttling_rate"], 4)
         self.assertEqual(summary["user_agent"], "Bot/1.0")
         self.assertTrue(summary["has_touch"])
+        self.assertEqual(summary["extra_headers"], {"X-Env": "staging"})
+        self.assertEqual(summary["timezone"], "America/New_York")
+        self.assertEqual(summary["locale"], "pt-BR")
 
         r_custom = tab.run("emulate(network={'offline': False, 'latency': 50, 'downloadThroughput': 100000, 'uploadThroughput': 50000, 'connectionType': 'wifi'})")
         self.assertEqual(r_custom["status"], "ok")
@@ -1234,9 +1240,57 @@ class EmulationHelpers(unittest.TestCase):
             harness.calls,
         )
 
+    def test_emulate_clears_headers_timezone_locale_individually_and_redacts_sensitive_headers(self):
+        harness, _, tab = make_tab(self)
+        res = tab.run("emulate(extra_headers={'Authorization': 'Bearer secret-token', 'X-Api-Key': 'key-123', 'X-Trace': 'ok'}, timezone='Europe/London', locale='en-GB')")
+        self.assertEqual(res["status"], "ok")
+        self.assertNotIn("secret-token", res["output"])
+        self.assertNotIn("key-123", res["output"])
+        self.assertIn("[redacted]", res["output"])
+        self.assertIn(
+            ("Network.setExtraHTTPHeaders", "owned-session",
+             {"headers": {"Authorization": "Bearer secret-token", "X-Api-Key": "key-123", "X-Trace": "ok"}}),
+            harness.calls,
+        )
+        summary = tab.apply_emulation()
+        self.assertEqual(summary["extra_headers"], {"Authorization": "[redacted]", "X-Api-Key": "[redacted]", "X-Trace": "ok"})
+        self.assertEqual(summary["timezone"], "Europe/London")
+        self.assertEqual(summary["locale"], "en-GB")
+        self.assertEqual(tab.overrides(), ["emulation"])
+
+        harness.calls.clear()
+        self.assertEqual(tab.run("emulate(extra_headers={})")["status"], "ok")
+        self.assertIn(("Network.setExtraHTTPHeaders", "owned-session", {"headers": {}}), harness.calls)
+        self.assertNotIn("extra_headers", tab.apply_emulation())
+        self.assertEqual(tab.overrides(), ["emulation"])
+
+        self.assertEqual(tab.run("emulate(timezone='')")["status"], "ok")
+        self.assertIn(("Emulation.setTimezoneOverride", "owned-session", {"timezoneId": ""}), harness.calls)
+        self.assertNotIn("timezone", tab.apply_emulation())
+
+        self.assertEqual(tab.run("emulate(locale='')")["status"], "ok")
+        self.assertIn(("Emulation.setLocaleOverride", "owned-session", {"locale": ""}), harness.calls)
+        self.assertEqual(tab.apply_emulation(), {})
+        self.assertEqual(tab.overrides(), [])
+
+    def test_emulate_cdp_failure_leaves_tracked_state_unchanged(self):
+        harness, _, tab = make_tab(self)
+        harness.fail["Emulation.setTimezoneOverride"] = "Invalid timezone id"
+        bad_tz = tab.run("emulate(timezone='Invalid/Zone')")
+        self.assertEqual(bad_tz["status"], "outcome_uncertain")
+        self.assertEqual(tab._emulation, {})
+        self.assertEqual(tab.overrides(), [])
+
+        self.assertEqual(tab.run("emulate(locale='fr-FR')")["status"], "ok")
+        harness.fail["Emulation.setLocaleOverride"] = "Invalid locale"
+        bad_loc = tab.run("emulate(locale='not_a_locale')")
+        self.assertEqual(bad_loc["status"], "outcome_uncertain")
+        self.assertEqual(tab._emulation, {"locale": "fr-FR"})
+        self.assertEqual(tab.overrides(), ["emulation"])
+
     def test_emulate_reset_clears_overrides_without_disabling_focus_emulation(self):
         harness, _, tab = make_tab(self)
-        tab.run("emulate(color_scheme='dark', network='offline', cpu_throttling_rate=3, geolocation={'latitude': 10, 'longitude': 20}, user_agent='UA', has_touch=True)")
+        tab.run("emulate(color_scheme='dark', network='offline', cpu_throttling_rate=3, geolocation={'latitude': 10, 'longitude': 20}, user_agent='UA', has_touch=True, extra_headers={'X-Test': '1'}, timezone='UTC', locale='en-US')")
         harness.calls.clear()
         res = tab.run("emulate(reset=True)")
         self.assertEqual(res["status"], "ok")
@@ -1248,6 +1302,9 @@ class EmulationHelpers(unittest.TestCase):
         self.assertIn("Emulation.clearGeolocationOverride", methods)
         self.assertIn("Emulation.setUserAgentOverride", methods)
         self.assertIn("Emulation.setTouchEmulationEnabled", methods)
+        self.assertIn(("Network.setExtraHTTPHeaders", "owned-session", {"headers": {}}), harness.calls)
+        self.assertIn(("Emulation.setTimezoneOverride", "owned-session", {"timezoneId": ""}), harness.calls)
+        self.assertIn(("Emulation.setLocaleOverride", "owned-session", {"locale": ""}), harness.calls)
         self.assertNotIn("Emulation.setFocusEmulationEnabled", methods)
         self.assertEqual(tab.apply_emulation(), {})
 
@@ -1270,8 +1327,30 @@ class EmulationHelpers(unittest.TestCase):
             "emulate(geolocation={'latitude': 0, 'longitude': 0, 'accuracy': 0})",
             "emulate(user_agent=123)",
             "emulate(has_touch='yes')",
+            "emulate(extra_headers=['X-Test: 1'])",
+            "emulate(extra_headers={'Host': 'evil.example'})",
+            "emulate(extra_headers={'content-length': '0'})",
+            "emulate(extra_headers={'X-Dup': '1', 'x-dup': '2'})",
+            "emulate(extra_headers={'Bad Header': '1'})",
+            "emulate(extra_headers={'X-Val': 'line1\\r\\nline2'})",
+            "emulate(extra_headers={'X-Val': 'null\\x00byte'})",
+            "emulate(extra_headers={'X-Val': 123})",
+            "emulate(extra_headers={f'X-{i}': 'v' for i in range(33)})",
+            "emulate(timezone=123)",
+            "emulate(timezone='UTC\\n')",
+            "emulate(timezone='UTC\\x00')",
+            "emulate(timezone='a' * 129)",
+            "emulate(locale=False)",
+            "emulate(locale='en-US\\r')",
+            "emulate(locale='en-US\\x00')",
+            "emulate(locale='a' * 129)",
             "emulate(reset=True, color_scheme='dark')",
+            "emulate(reset=True, extra_headers={})",
+            "emulate(reset=True, timezone='')",
+            "emulate(reset=True, locale='')",
             "emulate(color_scheme='dark', cpu_throttling_rate=-2)",
+            "emulate(color_scheme='dark', extra_headers={'Host': 'evil.example'})",
+            "emulate(timezone='UTC', locale='bad\\nlocale')",
         ]
         for code in bad_calls:
             with self.subTest(code=code):
@@ -1283,7 +1362,7 @@ class EmulationHelpers(unittest.TestCase):
     def test_close_clears_active_viewport_and_emulation_without_disabling_focus(self):
         harness, _, tab = make_tab(self)
         tab.run("resize(390, 844, mobile=True)")
-        tab.run("emulate(color_scheme='dark', network='slow-3g', cpu_throttling_rate=2, geolocation={'latitude': 1, 'longitude': 2})")
+        tab.run("emulate(color_scheme='dark', network='slow-3g', cpu_throttling_rate=2, geolocation={'latitude': 1, 'longitude': 2}, extra_headers={'X-Close': '1'}, timezone='Asia/Tokyo', locale='ja-JP')")
         harness.calls.clear()
         tab.close()
         methods = [m for m, s, _ in harness.calls if s == "owned-session"]
@@ -1292,6 +1371,9 @@ class EmulationHelpers(unittest.TestCase):
         self.assertIn("Network.emulateNetworkConditions", methods)
         self.assertIn("Emulation.setCPUThrottlingRate", methods)
         self.assertIn("Emulation.clearGeolocationOverride", methods)
+        self.assertIn(("Network.setExtraHTTPHeaders", "owned-session", {"headers": {}}), harness.calls)
+        self.assertIn(("Emulation.setTimezoneOverride", "owned-session", {"timezoneId": ""}), harness.calls)
+        self.assertIn(("Emulation.setLocaleOverride", "owned-session", {"locale": ""}), harness.calls)
         self.assertNotIn("Emulation.setFocusEmulationEnabled", methods)
         self.assertIsNone(tab._viewport)
         self.assertEqual(tab._emulation, {})
@@ -1585,6 +1667,152 @@ class ScreenshotAndPdf(unittest.TestCase):
         harness.fail["Page.printToPDF"] = "CDP -32000: PrintToPDF is not implemented"
         with self.assertRaisesRegex(RuntimeError, "headless browser"):
             tab.pdf()
+
+
+class VisibleTextMatcher(unittest.TestCase):
+    def test_exact_equivalence_for_sequential_out_of_order_straddling_repeated_empty_and_hidden(self):
+        text = "alpha beta gamma delta epsilon alpha zeta eta theta"
+        matcher = repl._VisibleTextMatcher(text)
+        queries = [
+            "",
+            "alpha",
+            "beta gamma",
+            "gamma delta",  # straddles cursor after "beta gamma"
+            "alpha beta",  # out-of-order prefix hit
+            "delta epsilon",  # straddles cursor
+            "alpha",  # second occurrence forward
+            "alpha",  # repeated after cursor passed both occurrences (prefix hit)
+            "lpha be",  # partial boundary words (2 tokens)
+            "lpha beta gam",  # partial boundary words with interior token
+            "lpha missing gam",  # missing interior token rejected via word set
+            "lpha missing gam",  # repeated miss hits miss cache
+            "alpha theta",  # present boundary words, non-adjacent (2 tokens)
+            "alpha delta theta",  # all tokens in word set, wrong order
+            "alpha delta theta",  # cached miss
+            "zeta eta theta",  # reaches end of text
+            "eta",  # prefix hit when cursor is at len(text)
+            "theta",  # prefix hit at very end
+            "alpha  beta",  # double space (empty interior token)
+            "nonexistent",
+            text + " extra",  # longer than text
+        ]
+        for query in queries:
+            with self.subTest(query=query):
+                self.assertEqual(query in matcher, query in text)
+
+    def test_cursor_advances_sequentially_and_keeps_high_water_mark_on_prefix_hits(self):
+        text = "first second third fourth fifth"
+        matcher = repl._VisibleTextMatcher(text)
+        self.assertIsNone(matcher._words)
+        self.assertTrue("first" in matcher)
+        self.assertEqual(matcher._cursor, len("first"))
+        self.assertTrue("third" in matcher)
+        high_water = text.index("third") + len("third")
+        self.assertEqual(matcher._cursor, high_water)
+        self.assertIsNone(matcher._words, "sequential hits do not build word set")
+
+        # Out-of-order prefix hit builds word set lazily and preserves high-water mark.
+        self.assertTrue("second" in matcher)
+        self.assertEqual(matcher._cursor, high_water)
+        self.assertIsNotNone(matcher._words)
+
+        # Straddling match across cursor succeeds without rewinding cursor.
+        self.assertTrue("third fourth" in matcher)
+        self.assertEqual(matcher._cursor, high_water)
+
+        # Forward match after high-water mark advances cursor again.
+        self.assertTrue("fifth" in matcher)
+        self.assertEqual(matcher._cursor, len(text))
+
+    def test_empty_text_and_non_string_operand(self):
+        matcher = repl._VisibleTextMatcher("")
+        self.assertTrue("" in matcher)
+        self.assertFalse("a" in matcher)
+        with self.assertRaises(TypeError):
+            _ = None in matcher
+
+    def test_tab_ax_helpers_visible_text_wraps_strings_only(self):
+        helper = repl._TabAxHelpers(cdp=lambda *a, **kw: {})
+        self.addCleanup(helper.close)
+        with patch.object(repl.ax.AxHelpers, "_visible_text", return_value="hello world"):
+            wrapped = helper._visible_text()
+            self.assertIsInstance(wrapped, repl._VisibleTextMatcher)
+            self.assertTrue("hello" in wrapped)
+            self.assertFalse("missing" in wrapped)
+        with patch.object(repl.ax.AxHelpers, "_visible_text", return_value=None):
+            self.assertIsNone(helper._visible_text())
+
+    def _make_state_helper(self, nodes, visible_text, use_matcher=True):
+        helper = repl._TabAxHelpers(cdp=lambda *a, **kw: {}, log=lambda *a, **kw: None)
+        self.addCleanup(helper.close)
+        helper.settle = lambda cap_ms=3000, since=0: {
+            "why": "quiet",
+            "pending": 0,
+            "ms": 0,
+            "probe": {"url": "https://example.test", "title": "Test", "files": False},
+        }
+        helper._capture = lambda: [{"url": "", "nodes": nodes}]
+        helper._evaluate = lambda expr: visible_text
+        if not use_matcher:
+            helper._visible_text = lambda: repl.ax.AxHelpers._visible_text(helper)
+        return helper
+
+    def _build_synthetic_tree(self, count, hidden_every=0):
+        nodes = [{"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": [str(i) for i in range(count)]}]
+        visible_parts = []
+        for i in range(count):
+            if hidden_every and i % hidden_every == 0:
+                label = f"hidden banner item_{i} secret"
+            else:
+                label = f"visible row item_{i} content"
+                visible_parts.append(label)
+            nodes.append({"nodeId": str(i), "role": {"value": "StaticText"}, "name": {"value": label}})
+        return nodes, " ".join(visible_parts)
+
+    def test_tab_ax_helpers_state_matches_upstream_output_exactly(self):
+        nodes = [
+            {"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": ["1", "2", "3", "4", "5", "6", "7"]},
+            {"nodeId": "1", "role": {"value": "StaticText"}, "name": {"value": "Alpha Beta"}},
+            {"nodeId": "2", "role": {"value": "StaticText"}, "name": {"value": "Hidden Banner Secret"}},
+            {"nodeId": "3", "role": {"value": "StaticText"}, "name": {"value": "Gamma Delta"}},
+            {"nodeId": "4", "role": {"value": "StaticText"}, "name": {"value": "Beta Gamma"}},  # straddles
+            {"nodeId": "5", "role": {"value": "StaticText"}, "name": {"value": "Alpha"}},  # out-of-order repeat
+            {"nodeId": "6", "role": {"value": "StaticText"}, "name": {"value": "lpha Be"}},  # partial boundary
+            {"nodeId": "7", "role": {"value": "StaticText"}, "name": {"value": "Epsilon Zeta"}},
+        ]
+        visible_text = "alpha beta gamma delta epsilon zeta"
+        upstream = self._make_state_helper(nodes, visible_text, use_matcher=False)
+        tab_ax = self._make_state_helper(nodes, visible_text, use_matcher=True)
+        self.assertEqual(str(tab_ax.state(max=10000)), str(upstream.state(max=10000)))
+
+    def test_state_scales_linearly_across_page_sizes(self):
+        for hidden_every in (0, 5):
+            with self.subTest(hidden_every=hidden_every):
+                small_nodes, small_vis = self._build_synthetic_tree(600, hidden_every=hidden_every)
+                large_nodes, large_vis = self._build_synthetic_tree(4800, hidden_every=hidden_every)
+                small_helper = self._make_state_helper(small_nodes, small_vis)
+                large_helper = self._make_state_helper(large_nodes, large_vis)
+
+                # Warm up once with full output to verify content, then measure default state() median of 3 runs.
+                small_out = str(small_helper.state(max=1_000_000))
+                large_out = str(large_helper.state(max=1_000_000))
+                self.assertIn("visible row item_1 content", small_out)
+                self.assertIn("visible row item_4799 content", large_out)
+                if hidden_every:
+                    self.assertNotIn("hidden banner", large_out)
+
+                def measure(helper):
+                    times = []
+                    for _ in range(3):
+                        t0 = time.perf_counter()
+                        helper.state()
+                        times.append(time.perf_counter() - t0)
+                    return sorted(times)[1]
+
+                t_small = measure(small_helper)
+                t_large = measure(large_helper)
+                # 8x node count: O(N) grows ~8x while O(N^2) grows ~64x.
+                self.assertLess(t_large, max(t_small * 24, 0.25))
 
 
 class EffectTracking(unittest.TestCase):
