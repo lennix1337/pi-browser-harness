@@ -48,6 +48,8 @@ BLOCKED_OS = {"system", "popen", "startfile", "execv", "execve", "execl", "execl
 BLOCKED_NAMES = {"_send", "__import__"}
 BLOCKED_METHODS = {"Storage.getCookies", "Network.getAllCookies"}
 READ_METHOD = re.compile(r"^[A-Za-z]+\.(get\w*|query\w*|describe\w*|resolve\w*|search\w*|captureScreenshot|printToPDF|enable|disable)$")
+AX_MUTATING_METHODS = frozenset({"Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Input.insertText", "DOM.focus"})
+AX_MUTATING_SCRIPTS = frozenset({ax.SELECT_JS, ax.DATE_JS})
 
 
 class Refused(Exception):
@@ -1036,6 +1038,17 @@ class Tab:
 
     def _ax_cdp(self, method, session_id=None, **params):
         self._guard(method)
+        if method in AX_MUTATING_METHODS:
+            self.effect = True
+        if method == "Runtime.callFunctionOn" and params.get("functionDeclaration") in AX_MUTATING_SCRIPTS:
+            try:
+                result = self._raw(method, params)
+            except BaseException:
+                self.effect = True
+                raise
+            if not (isinstance(result, dict) and result.get("exceptionDetails")):
+                self.effect = True
+            return result
         return self._raw(method, params)
 
     def cdp(self, method, session_id=None, **params):
@@ -1158,12 +1171,14 @@ class Tab:
             return text_only
 
         def click(id):
+            result = tab.ax.click(id)
             tab.effect = True
-            return tab.ax.click(id)
+            return result
 
         def _type_helper(id, text, enter=False):
+            result = tab.ax.type(id, text, enter=enter)
             tab.effect = True
-            return tab.ax.type(id, text, enter=enter)
+            return result
 
         def type_(*args, **kwargs):
             return _type_dispatch(_type_helper, *args, **kwargs)
