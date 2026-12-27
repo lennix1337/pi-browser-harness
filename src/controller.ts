@@ -214,7 +214,11 @@ export class Controller {
       if (action === 'screenshot') Object.assign(request, { full: args.full ?? false, maxWidth: args.maxWidth ?? 1280 });
       if (action !== 'close' && !this.awake.has(args.tab!)) request.wake = true;
       dispatched = true;
-      const onOutput = action === 'exec' ? (text: string) => { if (partial.length < PARTIAL_LIMIT) partial += text; progress?.(partial); } : undefined;
+      const onOutput = action === 'exec' ? (text: string) => {
+        if (!text || partial.length >= PARTIAL_LIMIT) return;
+        partial += text;
+        progress?.(partial);
+      } : undefined;
       const result = await this.send(request, signal, onOutput);
       if (action === 'close') {
         if (result?.success !== true) throw new Error('Browser did not confirm tab closure. Inspect before retry.');
