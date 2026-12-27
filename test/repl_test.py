@@ -2071,5 +2071,132 @@ class EffectTracking(unittest.TestCase):
                 self.assertTrue(tab.effect)
 
 
+class Tracing(unittest.TestCase):
+    def _mock_trace_socket(self, events=None, refuse_start=None):
+        import json
+        import queue
+
+        payload = json.dumps({"traceEvents": events or [
+            {"name": "navigationStart", "ph": "R", "ts": 1_000_000, "args": {"frame": "F1", "data": {"isLoadingMainFrame": True, "navigationId": "n1"}}},
+            {"name": "firstContentfulPaint", "ph": "R", "ts": 1_100_000, "args": {"frame": "F1", "data": {"navigationId": "n1", "isOutermostMainFrame": True}}},
+            {"name": "largestContentfulPaint::Candidate", "ph": "R", "ts": 1_250_000, "args": {"frame": "F1", "data": {"navigationId": "n1", "candidateIndex": 1, "isOutermostMainFrame": True}}},
+        ]})
+
+        class MockSocket:
+            def __init__(self):
+                self.incoming = queue.Queue()
+                self.sent = []
+                self.closed = False
+
+            def send(self, raw):
+                msg = json.loads(raw)
+                self.sent.append(msg)
+                method = msg["method"]
+                if method == "Target.attachToTarget":
+                    self.incoming.put(json.dumps({"id": msg["id"], "result": {"sessionId": "trace-sess"}}))
+                elif method == "Tracing.start":
+                    if refuse_start:
+                        self.incoming.put(json.dumps({"id": msg["id"], "error": refuse_start}))
+                    else:
+                        self.incoming.put(json.dumps({"id": msg["id"], "result": {}}))
+                elif method == "Tracing.end":
+                    self.incoming.put(json.dumps({"id": msg["id"], "result": {}}))
+                    self.incoming.put(json.dumps({
+                        "method": "Tracing.tracingComplete",
+                        "sessionId": "trace-sess",
+                        "params": {"stream": "io-1", "dataLossOccurred": False},
+                    }))
+                elif method == "IO.read":
+                    self.incoming.put(json.dumps({"id": msg["id"], "result": {"data": payload, "eof": True}}))
+                else:
+                    self.incoming.put(json.dumps({"id": msg["id"], "result": {}}))
+
+            def __iter__(self):
+                while True:
+                    item = self.incoming.get()
+                    if item is None:
+                        return
+                    yield item
+
+            def close(self):
+                self.closed = True
+                self.incoming.put(None)
+
+        return MockSocket()
+
+    def test_trace_requires_ws_url_and_prevents_duplicate_start(self):
+        _, _, no_ws_tab = make_tab(self, ws_url=None)
+        self.addCleanup(no_ws_tab.close)
+        err = no_ws_tab.run("trace_start()")
+        self.assertEqual(err["status"], "error")
+        self.assertIn("WebSocket", err["error"])
+
+        _, _, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+        self.addCleanup(tab.close)
+        socket = self._mock_trace_socket()
+        with patch("websockets.sync.client.connect", return_value=socket):
+            started = tab.run("import json\nprint(json.dumps(trace_start()))")
+            self.assertEqual(started["status"], "ok")
+            self.assertIn("tracing", tab.overrides())
+            dup = tab.run("trace_start()")
+            self.assertEqual(dup["status"], "error")
+            self.assertIn("already active", dup["error"])
+
+    def test_trace_start_reload_and_stop_returns_web_vitals_and_prints_path(self):
+        import json
+        import os
+        import tempfile
+
+        helpers, _, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+        self.addCleanup(tab.close)
+        socket = self._mock_trace_socket()
+        with tempfile.TemporaryDirectory() as home:
+            with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": home}), patch("websockets.sync.client.connect", return_value=socket):
+                res = tab.run("import json\nsummary = trace_start(reload=True, ignore_cache=True, auto_stop=True)\nprint('JSON:' + json.dumps(summary))")
+            self.assertEqual(res["status"], "ok", res)
+            self.assertIn("[trace] ", res["output"])
+            json_line = [line for line in res["output"].splitlines() if line.startswith("JSON:")][0][5:]
+            summary = json.loads(json_line)
+            self.assertTrue(Path(summary["path"]).is_file())
+            self.assertEqual(summary["webVitals"]["fcp_ms"], 100.0)
+            self.assertEqual(summary["webVitals"]["lcp_ms"], 250.0)
+            self.assertIn("longTasks", summary)
+            self.assertNotIn("tracing", tab.overrides())
+            reload_calls = [call for call in helpers.calls if call[0] == "Page.reload"]
+            self.assertEqual(len(reload_calls), 1)
+            self.assertTrue(reload_calls[0][2].get("ignoreCache"))
+
+    def test_trace_join_and_close_teardown_active_recorder(self):
+        _, _, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+        socket1 = self._mock_trace_socket()
+        with patch("websockets.sync.client.connect", return_value=socket1):
+            self.assertEqual(tab.run("trace_start()")["status"], "ok")
+        self.assertIn("tracing", tab.overrides())
+        tab.join("session-2")
+        self.assertTrue(socket1.closed)
+        self.assertIsNone(tab.tracer)
+        self.assertIn("tracing", tab.take_cleared())
+
+        socket2 = self._mock_trace_socket()
+        with patch("websockets.sync.client.connect", return_value=socket2):
+            self.assertEqual(tab.run("trace_start()")["status"], "ok")
+        tab.close()
+        self.assertTrue(socket2.closed)
+        self.assertIsNone(tab.tracer)
+
+    def test_close_cleans_up_even_when_stop_tracer_raises(self):
+        _, router, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+
+        class BrokenTracer:
+            def close(self, deadline=None):
+                raise RuntimeError("tracer teardown failed")
+
+        tab.tracer = BrokenTracer()
+        with self.assertRaisesRegex(RuntimeError, "tracer teardown failed"):
+            tab.close()
+        self.assertIsNone(tab.tracer)
+        self.assertIsNone(router.get(tab.session))
+
+
 if __name__ == "__main__":
     unittest.main()

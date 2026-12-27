@@ -189,6 +189,26 @@ try {
   assert.match(text(lost), /NameError/);
   assert.equal((await cell('task-owner', mainTab, 'js("document.querySelector(\'#result\').innerText")')).output.trim(), "'Saved through browser: Pi browser harness'", 'the tab survived the REPL restart');
 
+  const traceStartRes = await cell('task-owner', mainTab, 'import json\nprint("TRACE_START:" + json.dumps(trace_start(reload=True, ignore_cache=True)))');
+  const traceStartLine = traceStartRes.output.split('\n').find(line => line.startsWith('TRACE_START:'));
+  assert.ok(traceStartLine, traceStartRes.output);
+  assert.equal(JSON.parse(traceStartLine!.slice('TRACE_START:'.length)).active, true, 'trace_start activates dedicated WebSocket recorder');
+  const concurrentDialog = await cell('task-owner', mainTab, 'print(js("confirm(\'during trace?\')"))');
+  assert.match(concurrentDialog.output, /\[dialog confirm\] "during trace\?" \(dismissed\)/, 'dialogs keep working during active trace');
+  const concurrentNet = await cell('task-owner', mainTab, 'js("fetch(\'/mock-ok\').then(r=>r.json())")\nprint(len(network(urlContains="/mock-ok")))');
+  assert.ok(Number(concurrentNet.output.trim().split('\n').at(-1)) >= 1, 'network events keep working during active trace');
+  const traceStopCell = await cell('task-owner', mainTab, 'import json\nres = trace_stop()\nprint("TRACE_JSON:" + json.dumps(res))');
+  assert.match(traceStopCell.output, /\[trace\] .*\.json/, 'trace_stop prints saved trace path');
+  const traceLine = traceStopCell.output.split('\n').find(line => line.startsWith('TRACE_JSON:'));
+  assert.ok(traceLine, traceStopCell.output);
+  const traceSummary = JSON.parse(traceLine!.slice('TRACE_JSON:'.length));
+  assert.ok(traceSummary.sizeBytes > 0 && traceSummary.eventCount > 0, JSON.stringify(traceSummary));
+  assert.ok(typeof traceSummary.durationMs === 'number' && traceSummary.durationMs > 0, JSON.stringify(traceSummary));
+  assert.ok(traceSummary.webVitals && 'lcp_ms' in traceSummary.webVitals && 'fcp_ms' in traceSummary.webVitals && 'cls' in traceSummary.webVitals && 'inp_ms' in traceSummary.webVitals && 'ttfb_ms' in traceSummary.webVitals, JSON.stringify(traceSummary));
+  assert.ok(traceSummary.longTasks && typeof traceSummary.longTasks.count === 'number', JSON.stringify(traceSummary));
+  const traceIdle = await cell('task-owner', mainTab, 'import json\nprint(json.dumps(trace_status()))');
+  assert.equal(JSON.parse(traceIdle.output.trim()).active, false);
+
 
   const owned = await crashController.execute({ action: 'open', endpoint, url: base + '/form' });
   assert.equal(owned.isError, false);
@@ -317,7 +337,8 @@ try {
   assert.deepEqual(unchanged, { title: 'Sentinel untouched', url: base + '/sentinel', draft: 'unsaved sentinel draft' });
   Object.assign(observations, { status: 'verified', mainTab, sentinel, serverWrites: writes, screenshotBytes: bytes.length, sentinelUnchanged: true, unownedCloseRefused: true,
     repl: { namespacePersists: true, perTab: true, guard: true, dialogs: true, deadlineRestart: true },
-    interception: { methodHeaderBodyUrlEdits: true, fulfillMock500: true, abortRequest: true, boundedMatches: true, redactedJournal: true, crossOriginRefused: true, stop: true, eof: true, workerLoss: true, serverRequests: received.length } });
+    interception: { methodHeaderBodyUrlEdits: true, fulfillMock500: true, abortRequest: true, boundedMatches: true, redactedJournal: true, crossOriginRefused: true, stop: true, eof: true, workerLoss: true, serverRequests: received.length },
+    tracing: { eventCount: traceSummary.eventCount, sizeBytes: traceSummary.sizeBytes, durationMs: traceSummary.durationMs, webVitals: traceSummary.webVitals, longTasks: traceSummary.longTasks.count } });
 } catch (error) {
   primary = error;
   observations.status = "failed";
