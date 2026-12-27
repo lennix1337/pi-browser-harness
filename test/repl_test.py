@@ -1472,5 +1472,151 @@ class ScreenshotAndPdf(unittest.TestCase):
             tab.pdf()
 
 
+class VisibleTextMatcher(unittest.TestCase):
+    def test_exact_equivalence_for_sequential_out_of_order_straddling_repeated_empty_and_hidden(self):
+        text = "alpha beta gamma delta epsilon alpha zeta eta theta"
+        matcher = repl._VisibleTextMatcher(text)
+        queries = [
+            "",
+            "alpha",
+            "beta gamma",
+            "gamma delta",  # straddles cursor after "beta gamma"
+            "alpha beta",  # out-of-order prefix hit
+            "delta epsilon",  # straddles cursor
+            "alpha",  # second occurrence forward
+            "alpha",  # repeated after cursor passed both occurrences (prefix hit)
+            "lpha be",  # partial boundary words (2 tokens)
+            "lpha beta gam",  # partial boundary words with interior token
+            "lpha missing gam",  # missing interior token rejected via word set
+            "lpha missing gam",  # repeated miss hits miss cache
+            "alpha theta",  # present boundary words, non-adjacent (2 tokens)
+            "alpha delta theta",  # all tokens in word set, wrong order
+            "alpha delta theta",  # cached miss
+            "zeta eta theta",  # reaches end of text
+            "eta",  # prefix hit when cursor is at len(text)
+            "theta",  # prefix hit at very end
+            "alpha  beta",  # double space (empty interior token)
+            "nonexistent",
+            text + " extra",  # longer than text
+        ]
+        for query in queries:
+            with self.subTest(query=query):
+                self.assertEqual(query in matcher, query in text)
+
+    def test_cursor_advances_sequentially_and_keeps_high_water_mark_on_prefix_hits(self):
+        text = "first second third fourth fifth"
+        matcher = repl._VisibleTextMatcher(text)
+        self.assertIsNone(matcher._words)
+        self.assertTrue("first" in matcher)
+        self.assertEqual(matcher._cursor, len("first"))
+        self.assertTrue("third" in matcher)
+        high_water = text.index("third") + len("third")
+        self.assertEqual(matcher._cursor, high_water)
+        self.assertIsNone(matcher._words, "sequential hits do not build word set")
+
+        # Out-of-order prefix hit builds word set lazily and preserves high-water mark.
+        self.assertTrue("second" in matcher)
+        self.assertEqual(matcher._cursor, high_water)
+        self.assertIsNotNone(matcher._words)
+
+        # Straddling match across cursor succeeds without rewinding cursor.
+        self.assertTrue("third fourth" in matcher)
+        self.assertEqual(matcher._cursor, high_water)
+
+        # Forward match after high-water mark advances cursor again.
+        self.assertTrue("fifth" in matcher)
+        self.assertEqual(matcher._cursor, len(text))
+
+    def test_empty_text_and_non_string_operand(self):
+        matcher = repl._VisibleTextMatcher("")
+        self.assertTrue("" in matcher)
+        self.assertFalse("a" in matcher)
+        with self.assertRaises(TypeError):
+            _ = None in matcher
+
+    def test_tab_ax_helpers_visible_text_wraps_strings_only(self):
+        helper = repl._TabAxHelpers(cdp=lambda *a, **kw: {})
+        self.addCleanup(helper.close)
+        with patch.object(repl.ax.AxHelpers, "_visible_text", return_value="hello world"):
+            wrapped = helper._visible_text()
+            self.assertIsInstance(wrapped, repl._VisibleTextMatcher)
+            self.assertTrue("hello" in wrapped)
+            self.assertFalse("missing" in wrapped)
+        with patch.object(repl.ax.AxHelpers, "_visible_text", return_value=None):
+            self.assertIsNone(helper._visible_text())
+
+    def _make_state_helper(self, nodes, visible_text, use_matcher=True):
+        helper = repl._TabAxHelpers(cdp=lambda *a, **kw: {}, log=lambda *a, **kw: None)
+        self.addCleanup(helper.close)
+        helper.settle = lambda cap_ms=3000, since=0: {
+            "why": "quiet",
+            "pending": 0,
+            "ms": 0,
+            "probe": {"url": "https://example.test", "title": "Test", "files": False},
+        }
+        helper._capture = lambda: [{"url": "", "nodes": nodes}]
+        helper._evaluate = lambda expr: visible_text
+        if not use_matcher:
+            helper._visible_text = lambda: repl.ax.AxHelpers._visible_text(helper)
+        return helper
+
+    def _build_synthetic_tree(self, count, hidden_every=0):
+        nodes = [{"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": [str(i) for i in range(count)]}]
+        visible_parts = []
+        for i in range(count):
+            if hidden_every and i % hidden_every == 0:
+                label = f"hidden banner item_{i} secret"
+            else:
+                label = f"visible row item_{i} content"
+                visible_parts.append(label)
+            nodes.append({"nodeId": str(i), "role": {"value": "StaticText"}, "name": {"value": label}})
+        return nodes, " ".join(visible_parts)
+
+    def test_tab_ax_helpers_state_matches_upstream_output_exactly(self):
+        nodes = [
+            {"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": ["1", "2", "3", "4", "5", "6", "7"]},
+            {"nodeId": "1", "role": {"value": "StaticText"}, "name": {"value": "Alpha Beta"}},
+            {"nodeId": "2", "role": {"value": "StaticText"}, "name": {"value": "Hidden Banner Secret"}},
+            {"nodeId": "3", "role": {"value": "StaticText"}, "name": {"value": "Gamma Delta"}},
+            {"nodeId": "4", "role": {"value": "StaticText"}, "name": {"value": "Beta Gamma"}},  # straddles
+            {"nodeId": "5", "role": {"value": "StaticText"}, "name": {"value": "Alpha"}},  # out-of-order repeat
+            {"nodeId": "6", "role": {"value": "StaticText"}, "name": {"value": "lpha Be"}},  # partial boundary
+            {"nodeId": "7", "role": {"value": "StaticText"}, "name": {"value": "Epsilon Zeta"}},
+        ]
+        visible_text = "alpha beta gamma delta epsilon zeta"
+        upstream = self._make_state_helper(nodes, visible_text, use_matcher=False)
+        tab_ax = self._make_state_helper(nodes, visible_text, use_matcher=True)
+        self.assertEqual(str(tab_ax.state(max=10000)), str(upstream.state(max=10000)))
+
+    def test_state_scales_linearly_across_page_sizes(self):
+        for hidden_every in (0, 5):
+            with self.subTest(hidden_every=hidden_every):
+                small_nodes, small_vis = self._build_synthetic_tree(600, hidden_every=hidden_every)
+                large_nodes, large_vis = self._build_synthetic_tree(4800, hidden_every=hidden_every)
+                small_helper = self._make_state_helper(small_nodes, small_vis)
+                large_helper = self._make_state_helper(large_nodes, large_vis)
+
+                # Warm up once with full output to verify content, then measure default state() median of 3 runs.
+                small_out = str(small_helper.state(max=1_000_000))
+                large_out = str(large_helper.state(max=1_000_000))
+                self.assertIn("visible row item_1 content", small_out)
+                self.assertIn("visible row item_4799 content", large_out)
+                if hidden_every:
+                    self.assertNotIn("hidden banner", large_out)
+
+                def measure(helper):
+                    times = []
+                    for _ in range(3):
+                        t0 = time.perf_counter()
+                        helper.state()
+                        times.append(time.perf_counter() - t0)
+                    return sorted(times)[1]
+
+                t_small = measure(small_helper)
+                t_large = measure(large_helper)
+                # 8x node count: O(N) grows ~8x while O(N^2) grows ~64x.
+                self.assertLess(t_large, max(t_small * 24, 0.25))
+
+
 if __name__ == "__main__":
     unittest.main()
