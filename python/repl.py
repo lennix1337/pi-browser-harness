@@ -26,6 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ax  # noqa: E402  vendored from browser-use 1.0.12, never edited
 
 OUTPUT_LIMIT = 1_000_000
+PROGRESS_FLUSH_CHARS = 8192
+PROGRESS_FLUSH_INTERVAL = 0.05
 PAGE_TIMEOUT = 40.0
 NETWORK_LIMIT = 256
 NETWORK_HEADER_LIMIT = 64
@@ -1613,6 +1615,8 @@ class Tab:
                 exec(compiled, self.namespace)
             except BaseException as error:  # SystemExit and KeyboardInterrupt end the cell, never the REPL
                 failure = error
+            finally:
+                stdout.flush()
         if failure is None:
             return self._finish("ok")
         text = self._describe(failure)
@@ -1982,6 +1986,9 @@ class _Writer(io.TextIOBase):
     def __init__(self, sink, notify=None):
         self.sink = sink
         self.notify = notify
+        self._pending = []
+        self._pending_chars = 0
+        self._last_flush = time.monotonic()
 
     def writable(self):
         return True
@@ -1989,5 +1996,16 @@ class _Writer(io.TextIOBase):
     def write(self, text):
         self.sink.append(text)
         if self.notify is not None and text:
-            self.notify(text)
+            self._pending.append(text)
+            self._pending_chars += len(text)
+            if self._pending_chars >= PROGRESS_FLUSH_CHARS or (time.monotonic() - self._last_flush) >= PROGRESS_FLUSH_INTERVAL:
+                self.flush()
         return len(text)
+
+    def flush(self):
+        if self.notify is not None and self._pending:
+            chunk = "".join(self._pending)
+            self._pending.clear()
+            self._pending_chars = 0
+            self._last_flush = time.monotonic()
+            self.notify(chunk)

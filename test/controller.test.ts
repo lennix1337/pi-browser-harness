@@ -328,6 +328,26 @@ test('a cell that dies mid-run returns the output it had printed and reports it 
   assert.deepEqual(seen, ['tab 1\n', 'tab 1\ntab 2\n']);
 });
 
+test('exec progress ignores empty chunks and stops invoking the callback after PARTIAL_LIMIT', async () => {
+  const chunk = 'x'.repeat(100_000);
+  const controller = new Controller(async (request, _signal, progress) => {
+    if (request.action === 'open') return { target: 't', session: 's' };
+    progress?.('');
+    progress?.(chunk);
+    progress?.(chunk);
+    progress?.('dropped-1');
+    progress?.('dropped-2');
+    return { status: 'ok', output: 'done' };
+  });
+  await controller.execute({ action: 'open' });
+  const seen: string[] = [];
+  const result = await controller.execute({ action: 'exec', tab: 't', code: 'chatty()' }, undefined, text => seen.push(text));
+  assert.equal(result.value.status, 'ok');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].length, 100_000);
+  assert.equal(seen[1].length, 200_000);
+});
+
 test('cdpAlive rejects HTTP redirects without contacting the Location target', async () => {
   const targetHits: Array<string | undefined> = [];
   const targetServer = createServer((req, res) => {

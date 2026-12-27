@@ -151,6 +151,44 @@ class Serve(unittest.TestCase):
             self.assertTrue(all(m["id"] == 1 for m in self.progress))
             self.assertEqual(outbox[1]["result"]["output"], "a\nb\n")
 
+    def test_progress_coalesces_many_prints_and_flushes_on_completion_error_and_explicit_flush(self):
+        with tempfile.TemporaryDirectory() as root:
+            code = "for i in range(5000):\n    print(f'line-{i:04d} 0123456789abcdefghij')"
+            _, outbox, _, _ = self.run_worker([self.hello, self.cell(1, code)], root, self.page)
+            expected = "".join(f"line-{i:04d} 0123456789abcdefghij\n" for i in range(5000))
+            self.assertEqual("".join(m["progress"] for m in self.progress), expected)
+            self.assertEqual(outbox[1]["result"]["output"], expected)
+            self.assertLess(len(self.progress), 100, "5000 print() calls should coalesce into far fewer IPC frames")
+
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, _, _ = self.run_worker([self.hello, self.cell(1, "print('before error')\nraise RuntimeError('boom')")], root, self.page)
+            self.assertEqual("".join(m["progress"] for m in self.progress), "before error\n")
+            self.assertEqual(outbox[1]["result"]["status"], "error")
+            self.assertEqual(outbox[1]["result"]["output"], "before error\n")
+
+        with tempfile.TemporaryDirectory() as root:
+            code = "print('first', flush=True)\nprint('second', flush=True)"
+            _, outbox, _, _ = self.run_worker([self.hello, self.cell(1, code)], root, self.page)
+            self.assertEqual([m["progress"] for m in self.progress], ["first\n", "second\n"])
+            self.assertEqual(outbox[1]["result"]["output"], "first\nsecond\n")
+
+        import repl
+        seen = []
+        sink = []
+        now = [100.0]
+        with patch("repl.time.monotonic", side_effect=lambda: now[0]):
+            writer = repl._Writer(sink, seen.append)
+            writer.write("a")
+            writer.write("b")
+            self.assertEqual(seen, [])
+            self.assertEqual(sink, ["a", "b"])
+            now[0] += 0.06
+            writer.write("c")
+            self.assertEqual(seen, ["abc"])
+            writer.write("d")
+            writer.flush()
+            self.assertEqual(seen, ["abc", "d"])
+
     def test_a_cell_error_is_an_ok_reply_carrying_status_error_and_the_worker_keeps_serving(self):
         with tempfile.TemporaryDirectory() as root:
             _, outbox, _, _ = self.run_worker([self.hello, self.cell(1, "1/0"), {"id": 2, "control": "ping"}], root, self.page)
