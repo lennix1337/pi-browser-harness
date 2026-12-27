@@ -1403,17 +1403,132 @@ class ScreenshotAndPdf(unittest.TestCase):
     def test_element_screenshot_reports_detached_missing_and_zero_size_elements(self):
         harness, _, tab = make_tab(self)
         harness.answers["DOM.resolveNode"] = {"object": {}}
-        with self.assertRaisesRegex(RuntimeError, "detached"):
+        with self.assertRaisesRegex(RuntimeError, r"Element \[99\].*detached.*state\(\)"):
             tab.screenshot(id=99)
+
+        harness.fail["DOM.resolveNode"] = "{'code': -32000, 'message': 'No node with given id found'}"
+        with self.assertRaises(RuntimeError) as ctx:
+            tab.screenshot(id=99)
+        self.assertRegex(str(ctx.exception), r"Element \[99\].*detached.*state\(\)")
+        self.assertNotIn("{'code'", str(ctx.exception))
+        harness.fail.pop("DOM.resolveNode")
 
         harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-1"}}
         harness.answers["DOM.getContentQuads"] = {"quads": []}
-        with self.assertRaisesRegex(RuntimeError, "zero size"):
+        harness.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, "hidden or has zero size"):
             tab.screenshot(id=99)
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-1"}), harness.calls)
+
+        harness.answers["DOM.getContentQuads"] = {"quads": [[8, 8, 8, 8, 8, 8, 8, 8]]}
+        harness.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, "hidden or has zero size"):
+            tab.screenshot(id=99)
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-1"}), harness.calls)
+
+        for method, cdp_error in (
+            ("DOM.scrollIntoViewIfNeeded", "{'code': -32000, 'message': 'Node does not have a layout object'}"),
+            ("DOM.getContentQuads", "{'code': -32000, 'message': 'Could not compute content quads.'}"),
+        ):
+            for kwargs in ({"id": 99}, {"selector": "#hidden"}):
+                with self.subTest(method=method, kwargs=kwargs):
+                    harness.calls.clear()
+                    harness.fail.clear()
+                    harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-1"}}
+                    harness.answers["Runtime.evaluate"] = {"result": {"objectId": "obj-1"}}
+                    harness.fail[method] = cdp_error
+                    with self.assertRaises(RuntimeError) as ctx:
+                        tab.screenshot(**kwargs)
+                    self.assertRegex(str(ctx.exception), "hidden or has zero size")
+                    self.assertNotIn("{'code'", str(ctx.exception))
+                    self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-1"}), harness.calls)
+
+        harness.fail.clear()
+        harness.calls.clear()
+        harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-2"}}
+        harness.fail["DOM.scrollIntoViewIfNeeded"] = "{'code': -32000, 'message': 'Node is detached from document'}"
+        with self.assertRaisesRegex(RuntimeError, r"Element \[99\].*detached.*state\(\)"):
+            tab.screenshot(id=99)
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-2"}), harness.calls)
+        harness.fail.clear()
+
+        harness.answers["Runtime.evaluate"] = {"result": {"type": "object", "subtype": "null", "value": None}}
+        with self.assertRaises(RuntimeError) as ctx:
+            tab.screenshot(selector=".missing")
+        msg = str(ctx.exception)
+        self.assertIn("No element matches selector: .missing", msg)
+        self.assertIn("top document", msg)
+        self.assertIn("state()", msg)
+        self.assertIn("screenshot(id=...)", msg)
+        self.assertIn("screenshot(full=True)", msg)
 
         harness.answers["Runtime.evaluate"] = {"exceptionDetails": {"exception": {"description": "Error: No element matches selector: .missing"}}}
         with self.assertRaisesRegex(RuntimeError, "No element matches selector"):
             tab.screenshot(selector=".missing")
+
+    def test_element_screenshot_does_not_swallow_transport_or_session_errors(self):
+        harness, _, tab = make_tab(self)
+        harness.fail["DOM.resolveNode"] = "{'code': -32001, 'message': 'Session with given id not found'}"
+        with self.assertRaisesRegex(RuntimeError, r"^CDP -32001: Session with given id not found$"):
+            tab.screenshot(id=99)
+        self.assertTrue(tab.ended)
+
+        harness, _, tab = make_tab(self)
+        harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-3"}}
+        harness.fail["DOM.scrollIntoViewIfNeeded"] = "{'code': -32001, 'message': 'Session with given id not found'}"
+        with self.assertRaisesRegex(RuntimeError, r"^CDP -32001: Session with given id not found$"):
+            tab.screenshot(id=99)
+        self.assertTrue(tab.ended)
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-3"}), harness.calls)
+
+        harness, _, tab = make_tab(self)
+        harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-4"}}
+        original_cdp = harness.cdp
+
+        def disconnect_on_quads(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "DOM.getContentQuads":
+                raise ConnectionError("broken pipe")
+            return original_cdp(method, session_id=session_id, _response_timeout=_response_timeout, **params)
+
+        with patch.object(harness.helpers, "cdp", disconnect_on_quads):
+            with self.assertRaisesRegex(RuntimeError, "connection to the browser ended"):
+                tab.screenshot(id=99)
+        self.assertTrue(tab.ended)
+
+    def test_raw_normalizes_cdp_error_dicts_and_preserves_session_ended_and_ax_compat(self):
+        harness, _, tab = make_tab(self)
+        harness.fail["DOM.getDocument"] = "{'code': -32000, 'message': 'No node with given id found'}"
+        with self.assertRaises(RuntimeError) as ctx:
+            tab.cdp("DOM.getDocument")
+        self.assertEqual(str(ctx.exception), "CDP -32000: No node with given id found")
+        self.assertFalse(tab.ended)
+
+        harness.fail["Target.getTargetInfo"] = "{'code': -32602, 'message': 'No target with given id found'}"
+        with self.assertRaises(RuntimeError) as ctx:
+            tab.cdp("Target.getTargetInfo")
+        self.assertEqual(str(ctx.exception), "CDP -32602: No target with given id found")
+
+        harness.fail["Runtime.evaluate"] = "{'code': -32001, 'message': 'Session with given id not found'}"
+        with self.assertRaises(RuntimeError) as ctx:
+            tab.cdp("Runtime.evaluate", expression="1")
+        self.assertEqual(str(ctx.exception), "CDP -32001: Session with given id not found")
+        self.assertTrue(tab.ended)
+
+        for raw_msg in ("{not a dict", "plain failure", "{'message': 'missing code'}"):
+            with self.subTest(raw_msg=raw_msg):
+                harness.fail["DOM.getDocument"] = raw_msg
+                with self.assertRaises(RuntimeError) as ctx:
+                    tab.cdp("DOM.getDocument")
+                self.assertEqual(str(ctx.exception), raw_msg)
+
+        harness, _, tab = make_tab(self)
+        harness.fail["DOM.resolveNode"] = "{'code': -32000, 'message': 'No node with given id found'}"
+        with patch.object(repl.ax.threading, "Thread") as fake_thread:
+            fake_thread.return_value.start.return_value = None
+            ax_helpers = repl.ax.AxHelpers(tab._ax_cdp, tab._emit)
+        with self.assertRaises(RuntimeError) as ctx:
+            ax_helpers.cdp("DOM.resolveNode", backendNodeId=99)
+        self.assertEqual(str(ctx.exception), "CDP -32000: No node with given id found")
 
     def test_repl_screenshot_writes_matching_extension_and_is_read_only(self):
         import os

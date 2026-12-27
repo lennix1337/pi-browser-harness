@@ -41,6 +41,26 @@ SETTLE_MS, ACTION_SETTLE_MS = 3000, 800
 JS_ACTION = re.compile(r"\.click\(|\.(?:requestS|s)ubmit\(|dispatchEvent\(|\blocation(?:\.href)?\s*=(?!=)|\blocation\.(?:assign|replace|reload)\(|\bhistory\.(?:back|forward|go)\(")
 
 SESSION_ENDED = "Session with given id not found"
+_CDP_DETACHED_NODE = re.compile(
+    r"No node with given id found|Could not find (?:node|object) with given id|Node is detached from document",
+    re.IGNORECASE,
+)
+_CDP_NO_LAYOUT = re.compile(
+    r"Node does not have a layout object|Could not compute (?:content quads|box model)",
+    re.IGNORECASE,
+)
+
+
+def _format_cdp_error(error):
+    text = str(error)
+    if text.startswith("{"):
+        try:
+            parsed = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            parsed = None
+        if isinstance(parsed, dict) and "code" in parsed:
+            return f'CDP {parsed["code"]}: {parsed.get("message")}'
+    return text
 BLOCKED_MODULES = {"browser_harness", "websockets", "cdp_use", "socket", "subprocess", "ctypes", "importlib", "multiprocessing", "pty"}
 BLOCKED_OS = {"system", "popen", "startfile", "execv", "execve", "execl", "execle", "execlp", "execlpe", "execvp", "execvpe",
               "spawnv", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnve", "spawnvp", "spawnvpe", "fork", "forkpty", "kill", "killpg",
@@ -1009,13 +1029,23 @@ class Tab:
     def _raw(self, method, params):
         chosen = params.pop("_response_timeout", None)
         if method == "Target.getTargetInfo":
-            return self.helpers.cdp(method, _response_timeout=chosen or PAGE_TIMEOUT, targetId=self.target)
+            try:
+                return self.helpers.cdp(method, _response_timeout=chosen or PAGE_TIMEOUT, targetId=self.target)
+            except RuntimeError as error:
+                formatted = _format_cdp_error(error)
+                if formatted != str(error):
+                    raise RuntimeError(formatted) from None
+                raise
         # The host kills the worker a moment after the cell's time: a call that ends first keeps the variables and says why.
         timeout = min(chosen or PAGE_TIMEOUT, max(1.0, self.deadline - time.monotonic()))
         try:
             return self.helpers.cdp(method, session_id=self.session, _response_timeout=timeout, **params)
         except RuntimeError as error:
-            self.ended = self.ended or SESSION_ENDED in str(error)
+            raw_text = str(error)
+            formatted = _format_cdp_error(error)
+            self.ended = self.ended or SESSION_ENDED in raw_text or SESSION_ENDED in formatted
+            if formatted != raw_text:
+                raise RuntimeError(formatted) from None
             raise
         except TimeoutError:
             if timeout == chosen:
@@ -1640,11 +1670,22 @@ class Tab:
 
     def _element_box(self, id=None, selector=None):
         """The page rectangle the screen shows for the element: its content quads, limited to the visible area."""
-        hint = "an element inside a cross-site iframe cannot be captured alone: use screenshot(full=True)"
+        detached_msg = (
+            f"Element [{id}] is detached or could not be resolved; run state() for a fresh ID, or use screenshot(full=True) for cross-site iframes"
+            if id is not None
+            else f"Element matching selector: {selector} is detached; retry or run state() to inspect the page"
+        )
+        hidden_msg = "Target is hidden or has zero size"
         if id is not None:
-            object_id = (self._read("DOM.resolveNode", backendNodeId=id).get("object") or {}).get("objectId")
+            try:
+                resolved = self._read("DOM.resolveNode", backendNodeId=id)
+            except RuntimeError as error:
+                if _CDP_DETACHED_NODE.search(str(error)):
+                    raise RuntimeError(detached_msg) from None
+                raise
+            object_id = (resolved.get("object") or {}).get("objectId")
             if not object_id:
-                raise RuntimeError(f"Element [{id}] is detached or could not be resolved; {hint}")
+                raise RuntimeError(detached_msg)
         else:
             result = self._read("Runtime.evaluate", expression=f"document.querySelector({json.dumps(selector)})")
             details = result.get("exceptionDetails")
@@ -1652,17 +1693,29 @@ class Tab:
                 raise RuntimeError((details.get("exception") or {}).get("description") or details.get("text", "exception"))
             object_id = (result.get("result") or {}).get("objectId")
             if not object_id:
-                raise RuntimeError(f"No element matches selector: {selector}; {hint}")
+                raise RuntimeError(
+                    f"No element matches selector: {selector} (selector searches only the top document; "
+                    "run state() and use screenshot(id=...) for same-origin iframes, or screenshot(full=True) for cross-site iframes)"
+                )
         try:
             self._read("DOM.scrollIntoViewIfNeeded", objectId=object_id)
             quads = self._read("DOM.getContentQuads", objectId=object_id).get("quads")
+        except RuntimeError as error:
+            message = str(error)
+            if _CDP_NO_LAYOUT.search(message):
+                raise RuntimeError(hidden_msg) from None
+            if _CDP_DETACHED_NODE.search(message):
+                raise RuntimeError(detached_msg) from None
+            raise
         finally:
             with contextlib.suppress(Exception):
                 self._read("Runtime.releaseObject", objectId=object_id)
         if not quads:
-            raise RuntimeError("Target has zero size")
-        view = self._read("Page.getLayoutMetrics")["cssVisualViewport"]
+            raise RuntimeError(hidden_msg)
         xs, ys = [x for quad in quads for x in quad[::2]], [y for quad in quads for y in quad[1::2]]
+        if not xs or not ys or max(xs) <= min(xs) or max(ys) <= min(ys):
+            raise RuntimeError(hidden_msg)
+        view = self._read("Page.getLayoutMetrics")["cssVisualViewport"]
         left, top = max(min(xs), view["offsetX"]), max(min(ys), view["offsetY"])
         width = min(max(xs), view["offsetX"] + view["clientWidth"]) - left
         height = min(max(ys), view["offsetY"] + view["clientHeight"]) - top
