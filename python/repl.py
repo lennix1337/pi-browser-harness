@@ -26,6 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ax  # noqa: E402  vendored from browser-use 1.0.12, never edited
 
 OUTPUT_LIMIT = 1_000_000
+PROGRESS_FLUSH_CHARS = 8192
+PROGRESS_FLUSH_INTERVAL = 0.05
 PAGE_TIMEOUT = 40.0
 NETWORK_LIMIT = 256
 NETWORK_HEADER_LIMIT = 64
@@ -41,6 +43,26 @@ SETTLE_MS, ACTION_SETTLE_MS = 3000, 800
 JS_ACTION = re.compile(r"\.click\(|\.(?:requestS|s)ubmit\(|dispatchEvent\(|\blocation(?:\.href)?\s*=(?!=)|\blocation\.(?:assign|replace|reload)\(|\bhistory\.(?:back|forward|go)\(")
 
 SESSION_ENDED = "Session with given id not found"
+_CDP_DETACHED_NODE = re.compile(
+    r"No node with given id found|Could not find (?:node|object) with given id|Node is detached from document",
+    re.IGNORECASE,
+)
+_CDP_NO_LAYOUT = re.compile(
+    r"Node does not have a layout object|Could not compute (?:content quads|box model)",
+    re.IGNORECASE,
+)
+
+
+def _format_cdp_error(error):
+    text = str(error)
+    if text.startswith("{"):
+        try:
+            parsed = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            parsed = None
+        if isinstance(parsed, dict) and "code" in parsed:
+            return f'CDP {parsed["code"]}: {parsed.get("message")}'
+    return text
 BLOCKED_MODULES = {"browser_harness", "websockets", "cdp_use", "socket", "subprocess", "ctypes", "importlib", "multiprocessing", "pty"}
 BLOCKED_OS = {"system", "popen", "startfile", "execv", "execve", "execl", "execle", "execlp", "execlpe", "execvp", "execvpe",
               "spawnv", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnve", "spawnvp", "spawnvpe", "fork", "forkpty", "kill", "killpg",
@@ -48,6 +70,8 @@ BLOCKED_OS = {"system", "popen", "startfile", "execv", "execve", "execl", "execl
 BLOCKED_NAMES = {"_send", "__import__"}
 BLOCKED_METHODS = {"Storage.getCookies", "Network.getAllCookies"}
 READ_METHOD = re.compile(r"^[A-Za-z]+\.(get\w*|query\w*|describe\w*|resolve\w*|search\w*|captureScreenshot|printToPDF|enable|disable)$")
+AX_MUTATING_METHODS = frozenset({"Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Input.insertText", "DOM.focus"})
+AX_MUTATING_SCRIPTS = frozenset({ax.SELECT_JS, ax.DATE_JS})
 
 
 class Refused(Exception):
@@ -1055,13 +1079,23 @@ class Tab:
     def _raw(self, method, params):
         chosen = params.pop("_response_timeout", None)
         if method == "Target.getTargetInfo":
-            return self.helpers.cdp(method, _response_timeout=chosen or PAGE_TIMEOUT, targetId=self.target)
+            try:
+                return self.helpers.cdp(method, _response_timeout=chosen or PAGE_TIMEOUT, targetId=self.target)
+            except RuntimeError as error:
+                formatted = _format_cdp_error(error)
+                if formatted != str(error):
+                    raise RuntimeError(formatted) from None
+                raise
         # The host kills the worker a moment after the cell's time: a call that ends first keeps the variables and says why.
         timeout = min(chosen or PAGE_TIMEOUT, max(1.0, self.deadline - time.monotonic()))
         try:
             return self.helpers.cdp(method, session_id=self.session, _response_timeout=timeout, **params)
         except RuntimeError as error:
-            self.ended = self.ended or SESSION_ENDED in str(error)
+            raw_text = str(error)
+            formatted = _format_cdp_error(error)
+            self.ended = self.ended or SESSION_ENDED in raw_text or SESSION_ENDED in formatted
+            if formatted != raw_text:
+                raise RuntimeError(formatted) from None
             raise
         except TimeoutError:
             if timeout == chosen:
@@ -1082,6 +1116,17 @@ class Tab:
 
     def _ax_cdp(self, method, session_id=None, **params):
         self._guard(method)
+        if method in AX_MUTATING_METHODS:
+            self.effect = True
+        if method == "Runtime.callFunctionOn" and params.get("functionDeclaration") in AX_MUTATING_SCRIPTS:
+            try:
+                result = self._raw(method, params)
+            except BaseException:
+                self.effect = True
+                raise
+            if not (isinstance(result, dict) and result.get("exceptionDetails")):
+                self.effect = True
+            return result
         return self._raw(method, params)
 
     def cdp(self, method, session_id=None, **params):
@@ -1204,12 +1249,14 @@ class Tab:
             return text_only
 
         def click(id):
+            result = tab.ax.click(id)
             tab.effect = True
-            return tab.ax.click(id)
+            return result
 
         def _type_helper(id, text, enter=False):
+            result = tab.ax.type(id, text, enter=enter)
             tab.effect = True
-            return tab.ax.type(id, text, enter=enter)
+            return result
 
         def type_(*args, **kwargs):
             return _type_dispatch(_type_helper, *args, **kwargs)
@@ -1659,6 +1706,8 @@ class Tab:
                 exec(compiled, self.namespace)
             except BaseException as error:  # SystemExit and KeyboardInterrupt end the cell, never the REPL
                 failure = error
+            finally:
+                stdout.flush()
         if failure is None:
             return self._finish("ok")
         text = self._describe(failure)
@@ -1686,11 +1735,22 @@ class Tab:
 
     def _element_box(self, id=None, selector=None):
         """The page rectangle the screen shows for the element: its content quads, limited to the visible area."""
-        hint = "an element inside a cross-site iframe cannot be captured alone: use screenshot(full=True)"
+        detached_msg = (
+            f"Element [{id}] is detached or could not be resolved; run state() for a fresh ID, or use screenshot(full=True) for cross-site iframes"
+            if id is not None
+            else f"Element matching selector: {selector} is detached; retry or run state() to inspect the page"
+        )
+        hidden_msg = "Target is hidden or has zero size"
         if id is not None:
-            object_id = (self._read("DOM.resolveNode", backendNodeId=id).get("object") or {}).get("objectId")
+            try:
+                resolved = self._read("DOM.resolveNode", backendNodeId=id)
+            except RuntimeError as error:
+                if _CDP_DETACHED_NODE.search(str(error)):
+                    raise RuntimeError(detached_msg) from None
+                raise
+            object_id = (resolved.get("object") or {}).get("objectId")
             if not object_id:
-                raise RuntimeError(f"Element [{id}] is detached or could not be resolved; {hint}")
+                raise RuntimeError(detached_msg)
         else:
             result = self._read("Runtime.evaluate", expression=f"document.querySelector({json.dumps(selector)})")
             details = result.get("exceptionDetails")
@@ -1698,17 +1758,29 @@ class Tab:
                 raise RuntimeError((details.get("exception") or {}).get("description") or details.get("text", "exception"))
             object_id = (result.get("result") or {}).get("objectId")
             if not object_id:
-                raise RuntimeError(f"No element matches selector: {selector}; {hint}")
+                raise RuntimeError(
+                    f"No element matches selector: {selector} (selector searches only the top document; "
+                    "run state() and use screenshot(id=...) for same-origin iframes, or screenshot(full=True) for cross-site iframes)"
+                )
         try:
             self._read("DOM.scrollIntoViewIfNeeded", objectId=object_id)
             quads = self._read("DOM.getContentQuads", objectId=object_id).get("quads")
+        except RuntimeError as error:
+            message = str(error)
+            if _CDP_NO_LAYOUT.search(message):
+                raise RuntimeError(hidden_msg) from None
+            if _CDP_DETACHED_NODE.search(message):
+                raise RuntimeError(detached_msg) from None
+            raise
         finally:
             with contextlib.suppress(Exception):
                 self._read("Runtime.releaseObject", objectId=object_id)
         if not quads:
-            raise RuntimeError("Target has zero size")
-        view = self._read("Page.getLayoutMetrics")["cssVisualViewport"]
+            raise RuntimeError(hidden_msg)
         xs, ys = [x for quad in quads for x in quad[::2]], [y for quad in quads for y in quad[1::2]]
+        if not xs or not ys or max(xs) <= min(xs) or max(ys) <= min(ys):
+            raise RuntimeError(hidden_msg)
+        view = self._read("Page.getLayoutMetrics")["cssVisualViewport"]
         left, top = max(min(xs), view["offsetX"]), max(min(ys), view["offsetY"])
         width = min(max(xs), view["offsetX"] + view["clientWidth"]) - left
         height = min(max(ys), view["offsetY"] + view["clientHeight"]) - top
@@ -2028,6 +2100,9 @@ class _Writer(io.TextIOBase):
     def __init__(self, sink, notify=None):
         self.sink = sink
         self.notify = notify
+        self._pending = []
+        self._pending_chars = 0
+        self._last_flush = time.monotonic()
 
     def writable(self):
         return True
@@ -2035,5 +2110,16 @@ class _Writer(io.TextIOBase):
     def write(self, text):
         self.sink.append(text)
         if self.notify is not None and text:
-            self.notify(text)
+            self._pending.append(text)
+            self._pending_chars += len(text)
+            if self._pending_chars >= PROGRESS_FLUSH_CHARS or (time.monotonic() - self._last_flush) >= PROGRESS_FLUSH_INTERVAL:
+                self.flush()
         return len(text)
+
+    def flush(self):
+        if self.notify is not None and self._pending:
+            chunk = "".join(self._pending)
+            self._pending.clear()
+            self._pending_chars = 0
+            self._last_flush = time.monotonic()
+            self.notify(chunk)

@@ -1403,17 +1403,132 @@ class ScreenshotAndPdf(unittest.TestCase):
     def test_element_screenshot_reports_detached_missing_and_zero_size_elements(self):
         harness, _, tab = make_tab(self)
         harness.answers["DOM.resolveNode"] = {"object": {}}
-        with self.assertRaisesRegex(RuntimeError, "detached"):
+        with self.assertRaisesRegex(RuntimeError, r"Element \[99\].*detached.*state\(\)"):
             tab.screenshot(id=99)
+
+        harness.fail["DOM.resolveNode"] = "{'code': -32000, 'message': 'No node with given id found'}"
+        with self.assertRaises(RuntimeError) as ctx:
+            tab.screenshot(id=99)
+        self.assertRegex(str(ctx.exception), r"Element \[99\].*detached.*state\(\)")
+        self.assertNotIn("{'code'", str(ctx.exception))
+        harness.fail.pop("DOM.resolveNode")
 
         harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-1"}}
         harness.answers["DOM.getContentQuads"] = {"quads": []}
-        with self.assertRaisesRegex(RuntimeError, "zero size"):
+        harness.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, "hidden or has zero size"):
             tab.screenshot(id=99)
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-1"}), harness.calls)
+
+        harness.answers["DOM.getContentQuads"] = {"quads": [[8, 8, 8, 8, 8, 8, 8, 8]]}
+        harness.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, "hidden or has zero size"):
+            tab.screenshot(id=99)
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-1"}), harness.calls)
+
+        for method, cdp_error in (
+            ("DOM.scrollIntoViewIfNeeded", "{'code': -32000, 'message': 'Node does not have a layout object'}"),
+            ("DOM.getContentQuads", "{'code': -32000, 'message': 'Could not compute content quads.'}"),
+        ):
+            for kwargs in ({"id": 99}, {"selector": "#hidden"}):
+                with self.subTest(method=method, kwargs=kwargs):
+                    harness.calls.clear()
+                    harness.fail.clear()
+                    harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-1"}}
+                    harness.answers["Runtime.evaluate"] = {"result": {"objectId": "obj-1"}}
+                    harness.fail[method] = cdp_error
+                    with self.assertRaises(RuntimeError) as ctx:
+                        tab.screenshot(**kwargs)
+                    self.assertRegex(str(ctx.exception), "hidden or has zero size")
+                    self.assertNotIn("{'code'", str(ctx.exception))
+                    self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-1"}), harness.calls)
+
+        harness.fail.clear()
+        harness.calls.clear()
+        harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-2"}}
+        harness.fail["DOM.scrollIntoViewIfNeeded"] = "{'code': -32000, 'message': 'Node is detached from document'}"
+        with self.assertRaisesRegex(RuntimeError, r"Element \[99\].*detached.*state\(\)"):
+            tab.screenshot(id=99)
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-2"}), harness.calls)
+        harness.fail.clear()
+
+        harness.answers["Runtime.evaluate"] = {"result": {"type": "object", "subtype": "null", "value": None}}
+        with self.assertRaises(RuntimeError) as ctx:
+            tab.screenshot(selector=".missing")
+        msg = str(ctx.exception)
+        self.assertIn("No element matches selector: .missing", msg)
+        self.assertIn("top document", msg)
+        self.assertIn("state()", msg)
+        self.assertIn("screenshot(id=...)", msg)
+        self.assertIn("screenshot(full=True)", msg)
 
         harness.answers["Runtime.evaluate"] = {"exceptionDetails": {"exception": {"description": "Error: No element matches selector: .missing"}}}
         with self.assertRaisesRegex(RuntimeError, "No element matches selector"):
             tab.screenshot(selector=".missing")
+
+    def test_element_screenshot_does_not_swallow_transport_or_session_errors(self):
+        harness, _, tab = make_tab(self)
+        harness.fail["DOM.resolveNode"] = "{'code': -32001, 'message': 'Session with given id not found'}"
+        with self.assertRaisesRegex(RuntimeError, r"^CDP -32001: Session with given id not found$"):
+            tab.screenshot(id=99)
+        self.assertTrue(tab.ended)
+
+        harness, _, tab = make_tab(self)
+        harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-3"}}
+        harness.fail["DOM.scrollIntoViewIfNeeded"] = "{'code': -32001, 'message': 'Session with given id not found'}"
+        with self.assertRaisesRegex(RuntimeError, r"^CDP -32001: Session with given id not found$"):
+            tab.screenshot(id=99)
+        self.assertTrue(tab.ended)
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-3"}), harness.calls)
+
+        harness, _, tab = make_tab(self)
+        harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-4"}}
+        original_cdp = harness.cdp
+
+        def disconnect_on_quads(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "DOM.getContentQuads":
+                raise ConnectionError("broken pipe")
+            return original_cdp(method, session_id=session_id, _response_timeout=_response_timeout, **params)
+
+        with patch.object(harness.helpers, "cdp", disconnect_on_quads):
+            with self.assertRaisesRegex(RuntimeError, "connection to the browser ended"):
+                tab.screenshot(id=99)
+        self.assertTrue(tab.ended)
+
+    def test_raw_normalizes_cdp_error_dicts_and_preserves_session_ended_and_ax_compat(self):
+        harness, _, tab = make_tab(self)
+        harness.fail["DOM.getDocument"] = "{'code': -32000, 'message': 'No node with given id found'}"
+        with self.assertRaises(RuntimeError) as ctx:
+            tab.cdp("DOM.getDocument")
+        self.assertEqual(str(ctx.exception), "CDP -32000: No node with given id found")
+        self.assertFalse(tab.ended)
+
+        harness.fail["Target.getTargetInfo"] = "{'code': -32602, 'message': 'No target with given id found'}"
+        with self.assertRaises(RuntimeError) as ctx:
+            tab.cdp("Target.getTargetInfo")
+        self.assertEqual(str(ctx.exception), "CDP -32602: No target with given id found")
+
+        harness.fail["Runtime.evaluate"] = "{'code': -32001, 'message': 'Session with given id not found'}"
+        with self.assertRaises(RuntimeError) as ctx:
+            tab.cdp("Runtime.evaluate", expression="1")
+        self.assertEqual(str(ctx.exception), "CDP -32001: Session with given id not found")
+        self.assertTrue(tab.ended)
+
+        for raw_msg in ("{not a dict", "plain failure", "{'message': 'missing code'}"):
+            with self.subTest(raw_msg=raw_msg):
+                harness.fail["DOM.getDocument"] = raw_msg
+                with self.assertRaises(RuntimeError) as ctx:
+                    tab.cdp("DOM.getDocument")
+                self.assertEqual(str(ctx.exception), raw_msg)
+
+        harness, _, tab = make_tab(self)
+        harness.fail["DOM.resolveNode"] = "{'code': -32000, 'message': 'No node with given id found'}"
+        with patch.object(repl.ax.threading, "Thread") as fake_thread:
+            fake_thread.return_value.start.return_value = None
+            ax_helpers = repl.ax.AxHelpers(tab._ax_cdp, tab._emit)
+        with self.assertRaises(RuntimeError) as ctx:
+            ax_helpers.cdp("DOM.resolveNode", backendNodeId=99)
+        self.assertEqual(str(ctx.exception), "CDP -32000: No node with given id found")
 
     def test_repl_screenshot_writes_matching_extension_and_is_read_only(self):
         import os
@@ -1616,6 +1731,262 @@ class VisibleTextMatcher(unittest.TestCase):
                 t_large = measure(large_helper)
                 # 8x node count: O(N) grows ~8x while O(N^2) grows ~64x.
                 self.assertLess(t_large, max(t_small * 24, 0.25))
+
+
+class EffectTracking(unittest.TestCase):
+    def _make_real_ax_tab(self, on_cdp):
+        harness = Harness(self)
+
+        def scripted_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            harness.calls.append((method, session_id, params))
+            harness.timeouts.setdefault(method, []).append(_response_timeout)
+            handled, value = on_cdp(method, params)
+            if handled:
+                return value
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"url": "http://127.0.0.1:8080/page"}}
+            if method == "DOM.resolveNode":
+                return {"object": {"objectId": f"obj-{params.get('backendNodeId')}"}}
+            if method == "Runtime.evaluate":
+                return {"result": {"value": {"url": "http://127.0.0.1:8080/page", "doc": 1, "n": 10, "ready": "complete", "title": "Test"}}}
+            if method == "Accessibility.getFullAXTree":
+                return {"nodes": []}
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "main", "url": "http://127.0.0.1:8080/page"}}}
+            if method == "DOM.getDocument":
+                return {"root": {"nodeId": 1}}
+            if method == "DOM.querySelectorAll":
+                return {"nodeIds": []}
+            return {}
+
+        harness.cdp = scripted_cdp
+        p = patch.object(harness.helpers, "cdp", scripted_cdp)
+        p.start()
+        self.addCleanup(p.stop)
+        router = repl.Router(min_interval=0)
+        tab = repl.Tab(router, ENDPOINT, "owned-target", "owned-session")
+        self.addCleanup(lambda: tab._ax.close() if tab._ax is not None else None)
+        return harness, tab
+
+    def test_click_pre_dispatch_point_failures_return_error_and_leave_effect_false(self):
+        cases = [
+            ("detached", "Error: Target detached"),
+            ("disabled", "Error: Target disabled"),
+            ("hidden", "Error: Target hidden"),
+            ("off-viewport", "Error: Target outside viewport"),
+            ("covered", None),
+        ]
+        for label, js_error in cases:
+            with self.subTest(case=label):
+                def on_cdp(method, params, js_error=js_error):
+                    if method == "Runtime.callFunctionOn":
+                        fn = params.get("functionDeclaration")
+                        if fn == repl.ax.POINT_JS:
+                            if js_error is not None:
+                                return True, {"exceptionDetails": {"exception": {"description": js_error}}}
+                            return True, {"result": {"value": {"x": 20, "y": 30, "covered": True}}}
+                        if fn == repl.ax.CENTER_JS:
+                            return True, {"result": {"value": None}}
+                        if fn == repl.DRAWN_JS:
+                            return True, {"result": {"value": None}}
+                    if method == "DOM.getNodeForLocation":
+                        return True, {"backendNodeId": 99}
+                    if method == "Accessibility.getPartialAXTree":
+                        return True, {"nodes": [{"nodeId": "1", "backendDOMNodeId": 99, "role": {"value": "dialog"}, "name": {"value": "Cookie banner"}}]}
+                    return False, None
+
+                harness, tab = self._make_real_ax_tab(on_cdp)
+                res = tab.run("click(5)")
+                self.assertEqual(res["status"], "error", res)
+                self.assertFalse(tab.effect)
+                self.assertNotIn("Input.dispatchMouseEvent", harness.methods())
+                if label == "covered":
+                    self.assertIn("nothing was clicked", res["error"])
+
+    def test_type_pre_dispatch_failures_return_error_and_leave_effect_false(self):
+        # Non-string input raises TypeError before any CDP call.
+        harness, tab = self._make_real_ax_tab(lambda m, p: (False, None))
+        res = tab.run("type(5, 123)")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("TypeError", res["error"])
+        self.assertFalse(tab.effect)
+        self.assertNotIn("Input.dispatchMouseEvent", harness.methods())
+        self.assertNotIn("Input.dispatchKeyEvent", harness.methods())
+
+        # KIND_JS rejections (detached, disabled, hidden).
+        for reason in ("Error: Target detached", "Error: Target disabled", "Error: Target hidden"):
+            with self.subTest(kind_error=reason):
+                def on_kind(method, params, reason=reason):
+                    if method == "Runtime.callFunctionOn" and params.get("functionDeclaration") == repl.ax.KIND_JS:
+                        return True, {"exceptionDetails": {"exception": {"description": reason}}}
+                    return False, None
+
+                harness, tab = self._make_real_ax_tab(on_kind)
+                res = tab.run("type(5, 'hello')")
+                self.assertEqual(res["status"], "error")
+                self.assertFalse(tab.effect)
+                self.assertNotIn("Input.dispatchMouseEvent", harness.methods())
+
+        # _point() rejection on a text input (covered).
+        def on_covered_input(method, params):
+            if method == "Runtime.callFunctionOn":
+                fn = params.get("functionDeclaration")
+                if fn == repl.ax.KIND_JS:
+                    return True, {"result": {"value": {"tag": "INPUT", "type": "text"}}}
+                if fn == repl.ax.POINT_JS:
+                    return True, {"result": {"value": {"x": 10, "y": 10, "covered": True}}}
+                if fn in (repl.ax.CENTER_JS, repl.DRAWN_JS):
+                    return True, {"result": {"value": None}}
+            return False, None
+
+        harness, tab = self._make_real_ax_tab(on_covered_input)
+        res = tab.run("type(5, 'hello')")
+        self.assertEqual(res["status"], "error")
+        self.assertFalse(tab.effect)
+        self.assertNotIn("Input.dispatchMouseEvent", harness.methods())
+
+        # SELECT_JS missing option rejection leaves tab.effect False.
+        def on_bad_select(method, params):
+            if method == "Runtime.callFunctionOn":
+                fn = params.get("functionDeclaration")
+                if fn == repl.ax.KIND_JS:
+                    return True, {"result": {"value": {"tag": "SELECT", "type": "select-one"}}}
+                if fn == repl.ax.SELECT_JS:
+                    return True, {"exceptionDetails": {"exception": {"description": 'Error: no option "Mars". Options: Earth | Venus'}}}
+            return False, None
+
+        harness, tab = self._make_real_ax_tab(on_bad_select)
+        res = tab.run("type(5, 'Mars')")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("no option", res["error"])
+        self.assertFalse(tab.effect)
+
+        # DATE_JS invalid native date rejection leaves tab.effect False.
+        def on_bad_date(method, params):
+            if method == "Runtime.callFunctionOn":
+                fn = params.get("functionDeclaration")
+                if fn == repl.ax.KIND_JS:
+                    return True, {"result": {"value": {"tag": "INPUT", "type": "date"}}}
+                if fn == repl.ax.DATE_JS:
+                    return True, {"exceptionDetails": {"exception": {"description": "Error: Invalid native date/time value; use its ISO format"}}}
+            return False, None
+
+        harness, tab = self._make_real_ax_tab(on_bad_date)
+        res = tab.run("type(5, '12/25/2026')")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("Invalid native date/time value", res["error"])
+        self.assertFalse(tab.effect)
+
+    def test_mid_dispatch_and_post_mutation_failures_return_outcome_uncertain(self):
+        # Failure during Input.dispatchMouseEvent, Input.dispatchKeyEvent, Input.insertText.
+        for fail_method, cell in (
+            ("Input.dispatchMouseEvent", "click(5)"),
+            ("Input.dispatchKeyEvent", "type(5, 'ab')"),
+            ("Input.insertText", "type(5, 'ab')"),
+        ):
+            with self.subTest(fail_method=fail_method):
+                def on_fail(method, params, fail_method=fail_method):
+                    if method == fail_method:
+                        raise TimeoutError(f"{method} timed out")
+                    if method == "Runtime.callFunctionOn":
+                        fn = params.get("functionDeclaration")
+                        if fn == repl.ax.KIND_JS:
+                            return True, {"result": {"value": {"tag": "INPUT", "type": "text"}}}
+                        if fn == repl.ax.POINT_JS:
+                            return True, {"result": {"value": {"x": 10, "y": 10, "covered": False}}}
+                        if fn == repl.ax.MOVED_JS:
+                            return True, {"result": {"value": False}}
+                        if fn == repl.ax.VALUE_JS:
+                            return True, {"result": {"value": "ab"}}
+                    return False, None
+
+                _, tab = self._make_real_ax_tab(on_fail)
+                res = tab.run(cell)
+                self.assertEqual(res["status"], "outcome_uncertain")
+                self.assertTrue(tab.effect)
+
+        # DOM.focus sets effect immediately before dispatch.
+        _, tab = self._make_real_ax_tab(lambda m, p: (_ for _ in ()).throw(RuntimeError("disconnect")) if m == "DOM.focus" else (False, None))
+        with self.assertRaises(RuntimeError):
+            tab._ax_cdp("DOM.focus", backendNodeId=5)
+        self.assertTrue(tab.effect)
+
+        # Transport/timeout failure during SELECT_JS and DATE_JS sets effect and returns outcome_uncertain.
+        for tag, input_type, script in (
+            ("SELECT", "select-one", repl.ax.SELECT_JS),
+            ("INPUT", "date", repl.ax.DATE_JS),
+        ):
+            with self.subTest(transport_fail=tag):
+                def on_transport_fail(method, params, tag=tag, input_type=input_type, script=script):
+                    if method == "Runtime.callFunctionOn":
+                        fn = params.get("functionDeclaration")
+                        if fn == repl.ax.KIND_JS:
+                            return True, {"result": {"value": {"tag": tag, "type": input_type}}}
+                        if fn == script:
+                            raise TimeoutError("browser disconnected mid-mutation")
+                    return False, None
+
+                _, tab = self._make_real_ax_tab(on_transport_fail)
+                res = tab.run("type(5, '2026-01-01')")
+                self.assertEqual(res["status"], "outcome_uncertain")
+                self.assertTrue(tab.effect)
+
+        # Failure during settle() after SELECT_JS or click() returns outcome_uncertain.
+        for cell, kind in (("click(5)", None), ("type(5, 'Earth')", {"tag": "SELECT", "type": "select-one"})):
+            with self.subTest(settle_fail=cell):
+                def on_ok(method, params, kind=kind):
+                    if method == "Runtime.callFunctionOn":
+                        fn = params.get("functionDeclaration")
+                        if fn == repl.ax.KIND_JS:
+                            return True, {"result": {"value": kind}}
+                        if fn == repl.ax.SELECT_JS:
+                            return True, {"result": {"value": "Earth"}}
+                        if fn == repl.ax.POINT_JS:
+                            return True, {"result": {"value": {"x": 10, "y": 10, "covered": False}}}
+                    return False, None
+
+                _, tab = self._make_real_ax_tab(on_ok)
+                tab.ax.settle = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("settle boom"))
+                res = tab.run(cell)
+                self.assertEqual(res["status"], "outcome_uncertain")
+                self.assertTrue(tab.effect)
+
+        # Exception after a successful click() returns outcome_uncertain.
+        def on_click_ok(method, params):
+            if method == "Runtime.callFunctionOn" and params.get("functionDeclaration") == repl.ax.POINT_JS:
+                return True, {"result": {"value": {"x": 10, "y": 10, "covered": False}}}
+            return False, None
+
+        _, tab = self._make_real_ax_tab(on_click_ok)
+        tab.ax.settle = lambda *a, **kw: {"why": "quiet", "ms": 0, "pending": 0}
+        res = tab.run("click(5)\nraise RuntimeError('after click')")
+        self.assertEqual(res["status"], "outcome_uncertain")
+        self.assertTrue(tab.effect)
+
+    def test_multi_step_cell_preserves_effect_when_later_action_fails_pre_dispatch(self):
+        def on_cdp(method, params):
+            if method == "Runtime.callFunctionOn":
+                fn = params.get("functionDeclaration")
+                obj = params.get("objectId")
+                if fn == repl.ax.POINT_JS:
+                    if obj == "obj-1":
+                        return True, {"result": {"value": {"x": 10, "y": 10, "covered": False}}}
+                    return True, {"exceptionDetails": {"exception": {"description": "Error: Target hidden"}}}
+                if fn == repl.DRAWN_JS:
+                    return True, {"result": {"value": None}}
+                if fn == repl.ax.KIND_JS:
+                    return True, {"result": {"value": {"tag": "SELECT", "type": "select-one"}}}
+                if fn == repl.ax.SELECT_JS:
+                    return True, {"exceptionDetails": {"exception": {"description": 'Error: no option "Nope". Options: Yes'}}}
+            return False, None
+
+        for second in ("click(2)", "type(2, 123)", "type(2, 'Nope')"):
+            with self.subTest(second=second):
+                _, tab = self._make_real_ax_tab(on_cdp)
+                tab.ax.settle = lambda *a, **kw: {"why": "quiet", "ms": 0, "pending": 0}
+                res = tab.run(f"click(1)\n{second}")
+                self.assertEqual(res["status"], "outcome_uncertain")
+                self.assertTrue(tab.effect)
 
 
 if __name__ == "__main__":
