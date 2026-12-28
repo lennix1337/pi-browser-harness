@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BridgeSession } from '../src/bridge-worker.ts';
@@ -41,6 +41,17 @@ const app = createServer((req, res) => {
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ popup: true }));
     }, 50);
+    return;
+  }
+  if (req.url === '/auth-cookie') {
+    res.setHeader('Set-Cookie', 'sid=secret-http-only; HttpOnly; Path=/');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.end('<title>Auth</title><p>Logged in</p>');
+    return;
+  }
+  if (req.url === '/echo-cookie') {
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ cookie: req.headers.cookie ?? '' }));
     return;
   }
   if (req.method === 'POST' && req.url === '/save') { writes++; res.end('Saved through browser'); return; }
@@ -138,7 +149,7 @@ try {
   assert.equal((await cell('task-owner', mainTab, 'print(len(network(urlContains="/sentinel")))')).output.trim(), '0', 'network stays isolated to the owned tab');
 
 
-  for (const code of ['import socket', 'cdp("Target.createTarget", url="about:blank")', 'from browser_harness import helpers']) {
+  for (const code of ['import socket', 'cdp("Target.createTarget", url="about:blank")', 'cdp("Storage.getCookies")', 'cdp("Network.getAllCookies")', 'from browser_harness import helpers']) {
     const refused = await tool.execute('guard', { action: 'exec', tab: mainTab, code }, undefined, undefined, owner('task-owner'));
     assert.equal(refused.isError, true, code);
     assert.match(text(refused), /refused/i, code);
@@ -331,6 +342,44 @@ try {
   const isoPopupReopened = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'popup-iso' })).details.tab;
   assert.equal((await cell('task-owner', isoPopupReopened, 'print(repr(js("document.cookie")))')).output.trim(), "''", 'isolatedContext disposed cleanly after parent and adopted child closed');
   await call('task-owner', { action: 'close', tab: isoPopupReopened });
+
+  const storageSrc = (await call('task-owner', { action: 'open', endpoint, url: base + '/auth-cookie', isolatedContext: 'storage-src' })).details.tab;
+  const redactedCookies = JSON.parse((await cell('task-owner', storageSrc, 'import json\nprint(json.dumps(cookies()))')).output.trim());
+  assert.equal(redactedCookies.length, 1);
+  assert.equal(redactedCookies[0].name, 'sid');
+  assert.equal(redactedCookies[0].value, '[redacted]');
+  assert.equal(redactedCookies[0].httpOnly, true);
+  const rawSid = JSON.parse((await cell('task-owner', storageSrc, 'import json\nprint(json.dumps(cookies(name="sid", redact=False)))')).output.trim());
+  assert.equal(rawSid.value, 'secret-http-only');
+  await cell('task-owner', storageSrc, 'cookie_set("custom_auth", "v42", http_only=True)\nlocal_storage_set("feature_x", "1")\nsession_storage_set("step", "2")');
+  const echoedSrc = await run('task-owner', storageSrc, 'fetch("/echo-cookie").then(r=>r.json())');
+  assert.match(echoedSrc.cookie, /sid=secret-http-only/);
+  assert.match(echoedSrc.cookie, /custom_auth=v42/);
+  const storageReads = JSON.parse((await cell('task-owner', storageSrc, 'import json\nprint(json.dumps({"lsBulk": local_storage(), "lsOne": local_storage("feature_x"), "ssOne": session_storage("step"), "ssMissing": session_storage("missing")}))')).output.trim());
+  assert.deepEqual(storageReads, { lsBulk: { feature_x: '[redacted]' }, lsOne: '1', ssOne: '2', ssMissing: null });
+  await cell('task-owner', storageSrc, 'session_storage_delete("step")\nsession_storage_clear()');
+  const saveOut = await cell('task-owner', storageSrc, 'import json\nsaved = storage_state_save()\nprint("STATE_JSON:" + json.dumps(saved))');
+  const stateLine = saveOut.output.split('\n').find(line => line.startsWith('STATE_JSON:'));
+  assert.ok(stateLine, saveOut.output);
+  const savedState = JSON.parse(stateLine!.slice('STATE_JSON:'.length));
+  assert.equal(savedState.cookies, 2);
+  assert.equal(savedState.localStorage, 1);
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(savedState.path).mode & 0o777, 0o600, 'storage state snapshot has 0600 permissions');
+  }
+  await call('task-owner', { action: 'close', tab: storageSrc });
+
+  const storageDst = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'storage-dst' })).details.tab;
+  const loadOut = JSON.parse((await cell('task-owner', storageDst, `import json\nprint(json.dumps(storage_state_load(${JSON.stringify(savedState.path)}, clear=True)))`)).output.trim());
+  assert.equal(loadOut.cookiesRestored, 2);
+  assert.equal(loadOut.localStorageRestored, 1);
+  const echoedDst = await run('task-owner', storageDst, 'fetch("/echo-cookie").then(r=>r.json())');
+  assert.match(echoedDst.cookie, /sid=secret-http-only/);
+  assert.match(echoedDst.cookie, /custom_auth=v42/);
+  assert.equal((await cell('task-owner', storageDst, 'local_storage("feature_x")')).output.trim(), "'1'");
+  await cell('task-owner', storageDst, 'cookie_delete("custom_auth")\ncookie_clear()\nlocal_storage_clear()');
+  assert.equal((await cell('task-owner', storageDst, 'len(cookies())')).output.trim(), '0');
+  await call('task-owner', { action: 'close', tab: storageDst });
 
   const openSwept = async () => {
     const reply = await crashController.execute({ action: 'open', endpoint, url: base + '/form', isolatedContext: 'swept' });

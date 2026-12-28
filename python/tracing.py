@@ -382,6 +382,9 @@ class TraceRecorder:
             else:
                 writer_cm = open(output, 'wb')
             decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if stream_compression == 'gzip' else None
+            analyzer = _TraceAnalyzer()
+            parser = _TraceJsonStreamParser(analyzer.feed_event)
+            utf8_decoder = codecs.getincrementaldecoder('utf-8')()
 
             with writer_cm as fh:
                 while True:
@@ -400,11 +403,18 @@ class TraceRecorder:
                             if total_bytes > self.max_bytes or decompressor.unconsumed_tail:
                                 raise RuntimeError(f'Trace exceeded max_bytes limit ({self.max_bytes} bytes); partial file removed')
                             fh.write(chunk if want_gzip else decompressed)
+                            if decompressed:
+                                text = utf8_decoder.decode(decompressed, final=False)
+                                if text:
+                                    parser.feed(text)
                         else:
                             total_bytes += len(chunk)
                             if total_bytes > self.max_bytes:
                                 raise RuntimeError(f'Trace exceeded max_bytes limit ({self.max_bytes} bytes); partial file removed')
                             fh.write(chunk)
+                            text = utf8_decoder.decode(chunk, final=False)
+                            if text:
+                                parser.feed(text)
                     if not isinstance(chunk_res, dict) or chunk_res.get('eof'):
                         break
                 if decompressor is not None:
@@ -415,6 +425,9 @@ class TraceRecorder:
                             raise RuntimeError(f'Trace exceeded max_bytes limit ({self.max_bytes} bytes); partial file removed')
                         if not want_gzip:
                             fh.write(flushed)
+                        text = utf8_decoder.decode(flushed, final=False)
+                        if text:
+                            parser.feed(text)
 
             written_path = None
             size_bytes = output.stat().st_size
@@ -434,7 +447,11 @@ class TraceRecorder:
                     pass
             self._disconnect(deadline=deadline)
 
-        summary = analyze_trace_file(output)
+        tail = utf8_decoder.decode(b'', final=True)
+        if tail:
+            parser.feed(tail)
+        parser.finish()
+        summary = analyzer.finalize()
         summary['path'] = str(output)
         summary['sizeBytes'] = size_bytes
         summary['dataLossOccurred'] = data_loss
