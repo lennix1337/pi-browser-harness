@@ -558,16 +558,17 @@ class RecorderLifecycle(unittest.TestCase):
     def test_max_bytes_enforced_during_gzip_streaming_decompression(self):
         gz = gzip.compress(b'a' * 8192)
         self.assertLess(len(gz), 1024)
-        socket = MockTraceSocket(chunks=[gz], stream_compression='gzip')
-        with tempfile.TemporaryDirectory() as home:
-            out_path = Path(home) / 'traces' / 'oversize-gz.json'
-            with patch('websockets.sync.client.connect', return_value=socket):
-                recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1', max_bytes=1024)
-                with self.assertRaisesRegex(RuntimeError, 'max_bytes'):
-                    recorder.stop(out_path)
-            self.assertFalse(out_path.exists())
-            self.assertEqual(socket.io_closed, ['stream-42'])
-            self.assertTrue(socket.closed)
+        for ext in ('.json', '.json.gz'):
+            socket = MockTraceSocket(chunks=[gz], stream_compression='gzip')
+            with self.subTest(ext=ext), tempfile.TemporaryDirectory() as home:
+                out_path = Path(home) / 'traces' / f'oversize-gz{ext}'
+                with patch('websockets.sync.client.connect', return_value=socket):
+                    recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1', max_bytes=1024)
+                    with self.assertRaisesRegex(RuntimeError, 'max_bytes'):
+                        recorder.stop(out_path)
+                self.assertFalse(out_path.exists())
+                self.assertEqual(socket.io_closed, ['stream-42'])
+                self.assertTrue(socket.closed)
 
     def test_gzip_4mib_chunk_reduces_reads_and_latency_on_10mib_trace(self):
         payload = sample_trace_payload()

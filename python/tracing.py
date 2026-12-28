@@ -379,7 +379,7 @@ class TraceRecorder:
                 writer_cm = gzip.open(output, 'wb')
             else:
                 writer_cm = open(output, 'wb')
-            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if (stream_compression == 'gzip' and not want_gzip) else None
+            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if stream_compression == 'gzip' else None
 
             with writer_cm as fh:
                 while True:
@@ -397,8 +397,7 @@ class TraceRecorder:
                             total_bytes += len(decompressed)
                             if total_bytes > self.max_bytes or decompressor.unconsumed_tail:
                                 raise RuntimeError(f'Trace exceeded max_bytes limit ({self.max_bytes} bytes); partial file removed')
-                            if decompressed:
-                                fh.write(decompressed)
+                            fh.write(chunk if want_gzip else decompressed)
                         else:
                             total_bytes += len(chunk)
                             if total_bytes > self.max_bytes:
@@ -412,7 +411,8 @@ class TraceRecorder:
                         total_bytes += len(flushed)
                         if total_bytes > self.max_bytes:
                             raise RuntimeError(f'Trace exceeded max_bytes limit ({self.max_bytes} bytes); partial file removed')
-                        fh.write(flushed)
+                        if not want_gzip:
+                            fh.write(flushed)
 
             written_path = None
             size_bytes = output.stat().st_size
