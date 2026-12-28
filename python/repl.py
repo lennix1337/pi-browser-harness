@@ -1948,6 +1948,72 @@ class Tab:
             print(f"[pdf] {path}")
             return ax.Printed(str(path))
 
+        def cookies(name=None, redact=None):
+            import storage
+            return storage.list_cookies(tab, name=name, redact=redact)
+
+        def cookie_set(name, value, path=None, domain=None, secure=None, http_only=None, same_site=None, expires=None):
+            import storage
+            return storage.set_cookie(
+                tab,
+                name,
+                value,
+                path=path,
+                domain=domain,
+                secure=secure,
+                http_only=http_only,
+                same_site=same_site,
+                expires=expires,
+            )
+
+        def cookie_delete(name, path=None, domain=None):
+            import storage
+            return storage.delete_cookie(tab, name, path=path, domain=domain)
+
+        def cookie_clear():
+            import storage
+            return storage.clear_cookies(tab)
+
+        def local_storage(key=None, redact=None):
+            import storage
+            return storage.read_storage(tab, "localStorage", key=key, redact=redact)
+
+        def local_storage_set(key, value):
+            import storage
+            return storage.set_storage_item(tab, "localStorage", key, value)
+
+        def local_storage_delete(key):
+            import storage
+            return storage.delete_storage_item(tab, "localStorage", key)
+
+        def local_storage_clear():
+            import storage
+            return storage.clear_storage(tab, "localStorage")
+
+        def session_storage(key=None, redact=None):
+            import storage
+            return storage.read_storage(tab, "sessionStorage", key=key, redact=redact)
+
+        def session_storage_set(key, value):
+            import storage
+            return storage.set_storage_item(tab, "sessionStorage", key, value)
+
+        def session_storage_delete(key):
+            import storage
+            return storage.delete_storage_item(tab, "sessionStorage", key)
+
+        def session_storage_clear():
+            import storage
+            return storage.clear_storage(tab, "sessionStorage")
+
+        def storage_state_save(file_path=None):
+            import storage
+            return storage.save_storage_state(tab, file_path=file_path, refused_cls=Refused)
+
+        def storage_state_load(file_path, clear=True):
+            import storage
+            return storage.load_storage_state(tab, file_path, clear=clear, refused_cls=Refused)
+
         def cdp(method, session_id=None, **params):
             return tab.cdp(method, session_id=session_id, **params)
 
@@ -1960,6 +2026,12 @@ class Tab:
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
                 "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop,
                 "trace_start": trace_start, "trace_stop": trace_stop, "trace_status": trace_status,
+                "cookies": cookies, "cookie_set": cookie_set, "cookie_delete": cookie_delete, "cookie_clear": cookie_clear,
+                "local_storage": local_storage, "local_storage_set": local_storage_set,
+                "local_storage_delete": local_storage_delete, "local_storage_clear": local_storage_clear,
+                "session_storage": session_storage, "session_storage_set": session_storage_set,
+                "session_storage_delete": session_storage_delete, "session_storage_clear": session_storage_clear,
+                "storage_state_save": storage_state_save, "storage_state_load": storage_state_load,
                 "resize": resize, "emulate": emulate, "screenshot": screenshot, "pdf": pdf}
 
     def _read(self, method, **params):

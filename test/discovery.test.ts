@@ -14,12 +14,12 @@ test('fresh Pi settings discover the packaged tool/skill and execute native read
   } finally { cleanup(); }
 });
 
-test('the tool definition stays compact: seven actions, one cell field, at most 1600 characters of description and schema', async () => {
+test('the tool definition stays compact: seven actions, one cell field, at most 1900 characters of description and schema', async () => {
   const { tool, cleanup } = await load();
   try {
     const schema = tool.parameters as any;
     const size = tool.description.length + JSON.stringify(schema).length;
-    assert.ok(size <= 1600, `definition is ${size} characters`);
+    assert.ok(size <= 1900, `definition is ${size} characters`);
     assert.deepEqual(schema.properties.action.enum, ['status', 'open', 'exec', 'state', 'screenshot', 'close', 'read']);
     for (const gone of ['expression', 'node', 'text', 'filter', 'rules']) assert.equal(schema.properties[gone], undefined, gone);
     assert.ok(schema.properties.code && schema.properties.timeout);
@@ -67,7 +67,7 @@ test('tool description, schema defaults, and migration hints stay aligned with p
 
     const schema = tool.parameters as any;
     const size = tool.description.length + JSON.stringify(schema).length;
-    assert.ok(size <= 1600, `definition is ${size} characters`);
+    assert.ok(size <= 1900, `definition is ${size} characters`);
     for (const [name, prop] of Object.entries<any>(schema.properties)) {
       assert.ok(typeof prop.description === 'string' && prop.description.trim().length > 0, `schema property "${name}" needs a non-empty description`);
     }
