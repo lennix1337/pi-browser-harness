@@ -40,7 +40,8 @@ NETWORK_DETAIL_ONLY_KEYS = frozenset({"requestHeaders", "responseHeaders"})
 DOWNLOAD_STATES = frozenset({"inProgress", "completed", "canceled"})
 _DOWNLOAD_UNSAFE_CHARS = re.compile(r'[<>:"|?*]')
 _DOWNLOAD_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
-_DOWNLOAD_FS_LOCK = threading.Lock()
+_DOWNLOAD_FS_LOCK = threading.RLock()
+_DOWNLOAD_NEXT_COUNTER = {}
 CAPTURE_TIMEOUT = 4.0
 CAPTURE_RETRY_TIMEOUT = 60.0
 SETTLE_MS, ACTION_SETTLE_MS = 3000, 800
@@ -232,19 +233,48 @@ def sanitize_download_filename(name):
 
 def _unique_download_path(directory, suggested_filename, claimed=None):
     root = Path(directory).resolve()
+    root_str = str(root)
     sanitized = sanitize_download_filename(suggested_filename)
     stem = Path(sanitized).stem or "download"
     suffix = Path(sanitized).suffix
     claimed_set = claimed or ()
-    counter = 0
-    while True:
-        name = sanitized if counter == 0 else f"{stem}-{counter}{suffix}"
-        candidate = (root / name).resolve()
-        if candidate.parent != root:
-            raise ValueError("download path escaped managed downloads directory")
-        if not candidate.exists() and str(candidate) not in claimed_set:
-            return candidate
-        counter += 1
+    first = root / sanitized
+    if first.parent != root:
+        raise ValueError("download path escaped managed downloads directory")
+    first_str = str(first)
+    key = (root_str, stem, suffix)
+    with _DOWNLOAD_FS_LOCK:
+        if not os.path.lexists(first_str) and first_str not in claimed_set:
+            return first
+        counter = _DOWNLOAD_NEXT_COUNTER.get(key)
+        if counter is None:
+            prefix = f"{stem}-"
+            prefix_len = len(prefix)
+            suffix_len = len(suffix)
+            min_len = prefix_len + suffix_len
+            max_n = 0
+            try:
+                with os.scandir(root) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if len(name) > min_len and name.startswith(prefix) and (not suffix_len or name.endswith(suffix)):
+                            middle = name[prefix_len: len(name) - suffix_len if suffix_len else None]
+                            if middle.isascii() and middle.isdigit():
+                                n = int(middle)
+                                if n > max_n:
+                                    max_n = n
+            except FileNotFoundError:
+                pass
+            counter = max_n + 1
+        while True:
+            candidate = root / f"{stem}-{counter}{suffix}"
+            if candidate.parent != root:
+                raise ValueError("download path escaped managed downloads directory")
+            candidate_str = str(candidate)
+            if not os.path.lexists(candidate_str) and candidate_str not in claimed_set:
+                _DOWNLOAD_NEXT_COUNTER[key] = counter + 1
+                return candidate
+            counter += 1
 
 
 def apply_network_event(entries, event):
@@ -877,6 +907,7 @@ class Router:
         ax_pumps = []
         seen_ax = set()
         dialogs = []
+        downloads = []
         with self._drain_lock:
             events = self.helpers._send({"meta": "drain_events"}).get("events", [])
             for event in events:
@@ -897,6 +928,8 @@ class Router:
                         kind, action = pending
                         if kind == "dialog":
                             dialogs.append(action)
+                        elif kind == "download":
+                            downloads.append(action)
                         elif kind == "ax":
                             key = id(getattr(action, "__self__", action))
                             if key not in seen_ax:
@@ -906,6 +939,8 @@ class Router:
             ax_pump()
         for handle_dialog in dialogs:
             handle_dialog()
+        for finalize_download in downloads:
+            finalize_download()
         return len(events)
 
     def _loop(self):
@@ -1094,6 +1129,7 @@ class Tab:
         self.download_entries = {}
         self.download_reports = []
         self._waited_downloads = set()
+        self._finalizing_downloads = set()
         self.inflight = {}
         self.last_net = 0.0
         self.dialog_accept = False
@@ -1146,8 +1182,7 @@ class Tab:
         method, params = event.get("method", ""), event.get("params") or {}
         discovered_frame = None
         if method in ("Browser.downloadWillBegin", "Browser.downloadProgress", "Page.downloadWillBegin", "Page.downloadProgress"):
-            self._on_download_event(method, params)
-            return None
+            return self._on_download_event(method, params)
         with self.lock:
             frame_id = params.get("frameId")
             if not frame_id and method == "Page.frameNavigated" and isinstance(params.get("frame"), dict):
@@ -1177,7 +1212,7 @@ class Tab:
     def _on_download_event(self, method, params):
         guid = params.get("guid")
         if not isinstance(guid, str) or not guid:
-            return
+            return None
         if method in ("Browser.downloadWillBegin", "Page.downloadWillBegin"):
             with self.lock:
                 self.download_entries[guid] = {
@@ -1189,7 +1224,7 @@ class Tab:
                     "totalBytes": 0,
                     "path": None,
                 }
-            return
+            return None
         if method in ("Browser.downloadProgress", "Page.downloadProgress"):
             state = params.get("state") or "inProgress"
             file_path = params.get("filePath")
@@ -1211,18 +1246,29 @@ class Tab:
                     entry["receivedBytes"] = params["receivedBytes"]
                 if "totalBytes" in params and params["totalBytes"] is not None:
                     entry["totalBytes"] = params["totalBytes"]
+                if state == "completed":
+                    if entry["path"] is not None or guid in self._finalizing_downloads:
+                        return None
+                    self._finalizing_downloads.add(guid)
+                    suggested = entry["suggestedFilename"]
+                    return ("download", lambda: self._complete_download(guid, entry, suggested, file_path))
                 entry["state"] = state
-                suggested = entry["suggestedFilename"]
-                needs_finalize = state == "completed" and entry["path"] is None
-                claimed = {e["path"] for e in self.download_entries.values() if e.get("path")}
-            if needs_finalize:
-                final_path = self._finalize_download(guid, suggested, file_path, claimed)
-                with self.lock:
-                    entry["path"] = final_path
-                    self.download_reports.append(f"[download completed] {entry['suggestedFilename']} -> {final_path}")
-            elif state == "canceled" and prev_state != "canceled":
-                with self.lock:
+                if state == "canceled" and prev_state != "canceled":
                     self.download_reports.append(f"[download canceled] {entry['suggestedFilename']}")
+        return None
+
+    def _complete_download(self, guid, entry, suggested, file_path=None):
+        try:
+            with self.lock:
+                claimed = {e["path"] for e in self.download_entries.values() if e.get("path")}
+            final_path = self._finalize_download(guid, suggested, file_path, claimed)
+            with self.lock:
+                entry["path"] = final_path
+                entry["state"] = "completed"
+                self.download_reports.append(f"[download completed] {entry['suggestedFilename']} -> {final_path}")
+        finally:
+            with self.lock:
+                self._finalizing_downloads.discard(guid)
 
     def _finalize_download(self, guid, suggested_filename, file_path=None, claimed=None):
         directory = downloads_dir()
