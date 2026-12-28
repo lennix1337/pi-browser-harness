@@ -2556,10 +2556,121 @@ class Tracing(unittest.TestCase):
                 raise RuntimeError("tracer teardown failed")
 
         tab.tracer = BrokenTracer()
+        self.assertIn("tracing", tab.overrides())
+        dup = tab.run("trace_start()")
+        self.assertEqual(dup["status"], "error")
+        self.assertIn("already active", dup["error"])
         with self.assertRaisesRegex(RuntimeError, "tracer teardown failed"):
             tab.close()
         self.assertIsNone(tab.tracer)
         self.assertIsNone(router.get(tab.session))
+
+    def test_trace_timeout_marks_override_inactive_and_allows_restart(self):
+        import json
+        import os
+        import tempfile
+        import time
+
+        _, _, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+        self.addCleanup(tab.close)
+        socket1 = self._mock_trace_socket()
+        with patch("websockets.sync.client.connect", return_value=socket1):
+            started = tab.run("trace_start(max_duration_s=0.5)")
+            self.assertEqual(started["status"], "ok", started)
+        self.assertIn("tracing", tab.overrides())
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not tab.tracer.status()["timedOut"]:
+            time.sleep(0.02)
+
+        status_res = tab.run("import json\nprint(json.dumps(trace_status()))")
+        self.assertEqual(status_res["status"], "ok", status_res)
+        status = json.loads(status_res["output"].strip())
+        self.assertFalse(status["active"])
+        self.assertTrue(status["timedOut"])
+        self.assertIn("max_duration_s", status["error"])
+        self.assertNotIn("tracing", tab.overrides())
+
+        socket2 = self._mock_trace_socket()
+        with tempfile.TemporaryDirectory() as home:
+            with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": home}), patch("websockets.sync.client.connect", return_value=socket2):
+                restarted = tab.run("import json\nprint(json.dumps(trace_start()))")
+                self.assertEqual(restarted["status"], "ok", restarted)
+                self.assertTrue(socket1.closed)
+                self.assertIn("tracing", tab.overrides())
+                stopped = tab.run("trace_stop()")
+                self.assertEqual(stopped["status"], "ok", stopped)
+        self.assertNotIn("tracing", tab.overrides())
+
+        socket3 = self._mock_trace_socket()
+        with patch("websockets.sync.client.connect", return_value=socket3):
+            started3 = tab.run("trace_start(max_duration_s=0.5)")
+            self.assertEqual(started3["status"], "ok", started3)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not tab.tracer.status()["timedOut"]:
+            time.sleep(0.02)
+        self.assertNotIn("tracing", tab.overrides())
+        tab.join("session-2")
+        self.assertIsNone(tab.tracer)
+        self.assertNotIn("tracing", tab.take_cleared())
+
+        socket4 = self._mock_trace_socket()
+        with patch("websockets.sync.client.connect", return_value=socket4):
+            started4 = tab.run("trace_start(max_duration_s=0.5)")
+            self.assertEqual(started4["status"], "ok", started4)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not tab.tracer.status()["timedOut"]:
+            time.sleep(0.02)
+        stop_err = tab.run("trace_stop()")
+        self.assertEqual(stop_err["status"], "error")
+        self.assertIn("RuntimeError", stop_err["error"])
+        self.assertIsNone(tab.tracer)
+
+    def test_trace_detach_marks_override_inactive_and_allows_restart(self):
+        import json
+        import time
+
+        _, _, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+        self.addCleanup(tab.close)
+        socket1 = self._mock_trace_socket()
+        with patch("websockets.sync.client.connect", return_value=socket1):
+            self.assertEqual(tab.run("trace_start()")["status"], "ok")
+        self.assertIn("tracing", tab.overrides())
+
+        socket1.incoming.put(json.dumps({
+            "method": "Target.detachedFromTarget",
+            "params": {"sessionId": "trace-sess"},
+        }))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and tab.tracer.status()["active"]:
+            time.sleep(0.01)
+
+        status_res = tab.run("import json\nprint(json.dumps(trace_status()))")
+        self.assertEqual(status_res["status"], "ok", status_res)
+        status = json.loads(status_res["output"].strip())
+        self.assertFalse(status["active"])
+        self.assertFalse(status["timedOut"])
+        self.assertIn("detached", status["error"].lower())
+        self.assertNotIn("tracing", tab.overrides())
+
+        socket2 = self._mock_trace_socket()
+        with patch("websockets.sync.client.connect", return_value=socket2):
+            restarted = tab.run("import json\nprint(json.dumps(trace_start()))")
+        self.assertEqual(restarted["status"], "ok", restarted)
+        self.assertTrue(socket1.closed)
+        self.assertIn("tracing", tab.overrides())
+
+        socket2.incoming.put(json.dumps({
+            "method": "Target.detachedFromTarget",
+            "params": {"sessionId": "trace-sess"},
+        }))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and tab.tracer.status()["active"]:
+            time.sleep(0.01)
+        self.assertNotIn("tracing", tab.overrides())
+        tab.join("session-2")
+        self.assertIsNone(tab.tracer)
+        self.assertNotIn("tracing", tab.take_cleared())
 
 
 if __name__ == "__main__":
