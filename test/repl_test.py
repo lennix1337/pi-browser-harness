@@ -931,6 +931,89 @@ class RouterLifecycleAndConcurrency(unittest.TestCase):
             self.assertTrue(pump_done.is_set())
             self.assertIn("[dialog confirm] \"slow?\" (dismissed)", tab1.run("1")["output"])
 
+    def test_blocking_download_finalization_on_one_tab_does_not_stall_other_tabs(self):
+        import os
+        import tempfile
+
+        harness = Harness(self)
+        finalize_entered = threading.Event()
+        finalize_release = threading.Event()
+
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}):
+            dl_dir = Path(root) / "downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            (dl_dir / "g-slow").write_text("slow-data", encoding="utf-8")
+
+            router = repl.Router(min_interval=0.01)
+            tab1 = repl.Tab(router, ENDPOINT, "target-1", "session-1", ax_factory=FakeAx)
+            tab2 = repl.Tab(router, ENDPOINT, "target-2", "session-2", ax_factory=FakeAx)
+            self.addCleanup(tab1.close)
+            self.addCleanup(tab2.close)
+
+            orig_finalize = tab1._finalize_download
+
+            def blocking_finalize(guid, suggested_filename, file_path=None, claimed=None):
+                finalize_entered.set()
+                finalize_release.wait(timeout=5.0)
+                return orig_finalize(guid, suggested_filename, file_path=file_path, claimed=claimed)
+
+            with patch.object(tab1, "_finalize_download", blocking_finalize):
+                harness.events = [
+                    {
+                        "method": "Browser.downloadWillBegin",
+                        "session_id": None,
+                        "params": {"frameId": "target-1", "guid": "g-slow", "url": "http://x/slow.csv", "suggestedFilename": "slow.csv"},
+                    },
+                    {
+                        "method": "Browser.downloadProgress",
+                        "session_id": None,
+                        "params": {"guid": "g-slow", "state": "completed", "receivedBytes": 9, "totalBytes": 9},
+                    },
+                    {
+                        "method": "Network.requestWillBeSent",
+                        "session_id": "session-2",
+                        "params": {"requestId": "r2", "type": "Fetch", "request": {"method": "GET", "url": "http://x/tab2"}},
+                    },
+                ]
+
+                pump_done = threading.Event()
+
+                def run_pump():
+                    router.pump()
+                    pump_done.set()
+
+                pumper = threading.Thread(target=run_pump, daemon=True)
+                pumper.start()
+                self.assertTrue(finalize_entered.wait(timeout=1.0), "tab1 download finalization should start")
+
+                t0 = time.monotonic()
+                # tab1 must not report completed until path is set.
+                with tab1.lock:
+                    self.assertNotEqual(tab1.download_entries["g-slow"]["state"], "completed")
+                    self.assertIsNone(tab1.download_entries["g-slow"]["path"])
+                # tab2 operations and tab3 registration must complete immediately while tab1 finalizes.
+                self.assertTrue(tab2._requesting())
+                net_items = tab2.namespace["network"]()
+                self.assertEqual([item["url"] for item in net_items], ["http://x/tab2"])
+                tab3 = repl.Tab(router, ENDPOINT, "target-3", "session-3", ax_factory=FakeAx)
+                self.addCleanup(tab3.close)
+                self.assertIs(router.get("session-3"), tab3)
+                tab2.close()
+                elapsed = time.monotonic() - t0
+
+                self.assertLess(elapsed, 0.5, "tab2 and register operations must not wait for tab1's blocked download finalization")
+                self.assertFalse(pump_done.is_set(), "router.pump() remains synchronous until download finalization finishes")
+
+                finalize_release.set()
+                pumper.join(timeout=2.0)
+                self.assertTrue(pump_done.is_set())
+
+            d1 = tab1.namespace["downloads"]()
+            self.assertEqual(len(d1), 1)
+            self.assertEqual(d1[0]["state"], "completed")
+            self.assertEqual(Path(d1[0]["path"]).read_text(encoding="utf-8"), "slow-data")
+            self.assertIn("[download completed] slow.csv -> ", tab1.run("1")["output"])
+
     def test_router_stop_terminates_thread_and_returns_thread_count_to_baseline(self):
         Harness(self)
         baseline = threading.active_count()
@@ -2210,6 +2293,146 @@ class Downloads(unittest.TestCase):
         self.assertEqual(blocked["status"], "error")
         self.assertIn("refused", blocked["error"].lower())
         self.assertEqual(set(harness.methods()) - {"Target.getTargetInfo"}, set())
+
+    def test_duplicate_completion_events_finalize_once_and_failure_clears_guard(self):
+        import os
+        import tempfile
+
+        harness, router, tab = make_tab(self)
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}):
+            dl_dir = Path(root) / "downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            (dl_dir / "g-dup").write_text("dup-data", encoding="utf-8")
+            (dl_dir / "g-fail").write_text("retry-data", encoding="utf-8")
+
+            orig_finalize = tab._finalize_download
+            calls = []
+
+            def counting_finalize(guid, suggested_filename, file_path=None, claimed=None):
+                calls.append(guid)
+                return orig_finalize(guid, suggested_filename, file_path=file_path, claimed=claimed)
+
+            with patch.object(tab, "_finalize_download", counting_finalize):
+                harness.events = [
+                    self.begin("owned-target", "g-dup", filename="dup.csv"),
+                    self.progress("g-dup", state="completed", received=8, total=8),
+                    self.progress("g-dup", state="completed", received=8, total=8),
+                ]
+                router.pump()
+                # A follow-up duplicate completion event must also be ignored.
+                harness.events = [self.progress("g-dup", state="completed", received=8, total=8)]
+                router.pump()
+            self.assertEqual(calls, ["g-dup"])
+
+            # Cross-device move failure must clear _finalizing_downloads in finally and not mark completed.
+            with patch("repl.os.replace", side_effect=OSError("EXDEV")), patch("repl.shutil.move", side_effect=OSError("disk full")):
+                harness.events = [
+                    self.begin("owned-target", "g-fail", filename="retry.csv"),
+                    self.progress("g-fail", state="completed", received=10, total=10),
+                ]
+                with self.assertRaises(OSError):
+                    router.pump()
+            with tab.lock:
+                self.assertNotIn("g-fail", tab._finalizing_downloads)
+                self.assertNotEqual(tab.download_entries["g-fail"]["state"], "completed")
+                self.assertIsNone(tab.download_entries["g-fail"]["path"])
+
+            # Re-registering ownership or sending a session-scoped retry succeeds cleanly.
+            harness.events = [
+                {"method": "Page.downloadProgress", "session_id": "owned-session", "params": {"guid": "g-fail", "state": "completed", "receivedBytes": 10, "totalBytes": 10}},
+            ]
+            router.pump()
+            entry = next(d for d in tab.namespace["downloads"]() if d["guid"] == "g-fail")
+            self.assertEqual(entry["state"], "completed")
+            self.assertEqual(Path(entry["path"]).read_text(encoding="utf-8"), "retry-data")
+
+    def test_one_failed_finalization_does_not_strand_the_next_download(self):
+        import os
+        import tempfile
+
+        harness, router, tab = make_tab(self)
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}):
+            def finalize(guid, suggested_filename, file_path=None, claimed=None):
+                if guid == "g-bad":
+                    raise OSError("disk full")
+                return str(Path(root) / suggested_filename)
+
+            with patch.object(tab, "_finalize_download", finalize):
+                harness.events = [
+                    self.begin("owned-target", "g-bad", filename="bad.csv"),
+                    self.begin("owned-target", "g-good", filename="good.csv"),
+                    self.progress("g-bad", state="completed", received=1, total=1),
+                    self.progress("g-good", state="completed", received=1, total=1),
+                ]
+                with self.assertRaises(OSError):
+                    router.pump()
+            self.assertEqual(tab.download_entries["g-good"]["state"], "completed")
+            self.assertEqual(tab._finalizing_downloads, set())
+
+    def test_unique_download_path_indexes_counters_and_handles_external_collisions(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+
+            p0 = repl._unique_download_path(root_path, "report.csv")
+            self.assertEqual(p0, root_path / "report.csv")
+            p0.write_text("0", encoding="utf-8")
+
+            p1 = repl._unique_download_path(root_path, "report.csv")
+            self.assertEqual(p1, root_path / "report-1.csv")
+            p1.write_text("1", encoding="utf-8")
+
+            # External process creates report-2.csv and report-3.csv; counter must advance past them.
+            (root_path / "report-2.csv").write_text("ext2", encoding="utf-8")
+            (root_path / "report-3.csv").write_text("ext3", encoding="utf-8")
+            p4 = repl._unique_download_path(root_path, "report.csv")
+            self.assertEqual(p4, root_path / "report-4.csv")
+            self.assertEqual(p4.parent, root_path)
+            p4.write_text("4", encoding="utf-8")
+
+            # Cold-cache high-water-mark discovery via a single os.scandir call.
+            key = (str(root_path), "report", ".csv")
+            repl._DOWNLOAD_NEXT_COUNTER.pop(key, None)
+            (root_path / "report-20.csv").write_text("ext20", encoding="utf-8")
+            orig_scandir = os.scandir
+            scandir_calls = 0
+
+            def counting_scandir(path="."):
+                nonlocal scandir_calls
+                scandir_calls += 1
+                return orig_scandir(path)
+
+            with patch("repl.os.scandir", side_effect=counting_scandir):
+                p21 = repl._unique_download_path(root_path, "report.csv")
+                p21.write_text("21", encoding="utf-8")
+                p22 = repl._unique_download_path(root_path, "report.csv")
+                p22.write_text("22", encoding="utf-8")
+            self.assertEqual(p21, root_path / "report-21.csv")
+            self.assertEqual(p22, root_path / "report-22.csv")
+            self.assertEqual(scandir_calls, 1, "os.scandir should run once per key on first collision")
+
+            # O(1) amortized probing across 200 duplicate filenames.
+            orig_lexists = os.path.lexists
+            lexists_calls = 0
+            scandir_calls = 0
+
+            def counting_lexists(path):
+                nonlocal lexists_calls
+                lexists_calls += 1
+                return orig_lexists(path)
+
+            with patch("repl.os.scandir", side_effect=counting_scandir), patch("repl.os.path.lexists", side_effect=counting_lexists):
+                seen = set()
+                for _ in range(200):
+                    candidate = repl._unique_download_path(root_path, "scale.csv")
+                    self.assertEqual(candidate.parent, root_path)
+                    self.assertNotIn(candidate, seen)
+                    seen.add(candidate)
+                    candidate.write_text("x", encoding="utf-8")
+            self.assertEqual(scandir_calls, 1)
+            self.assertLessEqual(lexists_calls, 200 * 3, "probing must stay O(1) amortized per call")
 
 
 class Tracing(unittest.TestCase):
