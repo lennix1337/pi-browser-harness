@@ -2346,6 +2346,29 @@ class Downloads(unittest.TestCase):
             self.assertEqual(entry["state"], "completed")
             self.assertEqual(Path(entry["path"]).read_text(encoding="utf-8"), "retry-data")
 
+    def test_one_failed_finalization_does_not_strand_the_next_download(self):
+        import os
+        import tempfile
+
+        harness, router, tab = make_tab(self)
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}):
+            def finalize(guid, suggested_filename, file_path=None, claimed=None):
+                if guid == "g-bad":
+                    raise OSError("disk full")
+                return str(Path(root) / suggested_filename)
+
+            with patch.object(tab, "_finalize_download", finalize):
+                harness.events = [
+                    self.begin("owned-target", "g-bad", filename="bad.csv"),
+                    self.begin("owned-target", "g-good", filename="good.csv"),
+                    self.progress("g-bad", state="completed", received=1, total=1),
+                    self.progress("g-good", state="completed", received=1, total=1),
+                ]
+                with self.assertRaises(OSError):
+                    router.pump()
+            self.assertEqual(tab.download_entries["g-good"]["state"], "completed")
+            self.assertEqual(tab._finalizing_downloads, set())
+
     def test_unique_download_path_indexes_counters_and_handles_external_collisions(self):
         import os
         import tempfile

@@ -935,12 +935,15 @@ class Router:
                             if key not in seen_ax:
                                 seen_ax.add(key)
                                 ax_pumps.append(action)
-        for ax_pump in ax_pumps:
-            ax_pump()
-        for handle_dialog in dialogs:
-            handle_dialog()
-        for finalize_download in downloads:
-            finalize_download()
+        # A download is marked in flight when its event is read, so one failed action must not drop the ones after it.
+        failures = []
+        for action in (*ax_pumps, *dialogs, *downloads):
+            try:
+                action()
+            except Exception as exc:
+                failures.append(exc)
+        if failures:
+            raise failures[0]
         return len(events)
 
     def _loop(self):
