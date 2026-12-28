@@ -1,4 +1,5 @@
 """Origin-scoped cookie, web storage, and Playwright-compatible storage-state helpers for owned tabs."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -226,15 +227,12 @@ def delete_cookie(tab, name, path=None, domain=None):
     return {"deleted": name, "url": current_url}
 
 
-def clear_cookies(tab):
-    """Clear all cookies for the active origin."""
-    current_url, origin, _ = validate_active_origin(tab._page_url())
+def _clear_cookies_for_origin(tab, current_url, origin):
     result = tab._read("Network.getCookies", urls=[current_url])
     raw_cookies = result.get("cookies") if isinstance(result, dict) else []
     if not isinstance(raw_cookies, list):
         raw_cookies = []
-    tab.effect = True
-    count = 0
+    delete_params = []
     for item in raw_cookies:
         if not isinstance(item, dict) or not item.get("name"):
             continue
@@ -243,9 +241,22 @@ def clear_cookies(tab):
             params["domain"] = item["domain"]
         if item.get("path"):
             params["path"] = item["path"]
-        tab.cdp("Network.deleteCookies", **params)
-        count += 1
-    return {"cleared": count, "origin": origin}
+        delete_params.append(params)
+    tab.effect = True
+    if len(delete_params) == 1:
+        tab.cdp("Network.deleteCookies", **delete_params[0])
+    elif len(delete_params) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(delete_params))) as pool:
+            futures = [pool.submit(tab.cdp, "Network.deleteCookies", **params) for params in delete_params]
+            for future in futures:
+                future.result()
+    return {"cleared": len(delete_params), "origin": origin}
+
+
+def clear_cookies(tab):
+    """Clear all cookies for the active origin."""
+    current_url, origin, _ = validate_active_origin(tab._page_url())
+    return _clear_cookies_for_origin(tab, current_url, origin)
 
 
 def _eval_storage(tab, expression, mutating=False):
@@ -345,6 +356,32 @@ def delete_storage_item(tab, storage_name, key):
     )
     existed = bool(_eval_storage(tab, js, mutating=True))
     return {"storage": storage_name, "deleted": key, "existed": existed}
+
+
+def _restore_storage_items(tab, storage_name, pairs, clear=False):
+    if not clear and not pairs:
+        return 0
+    clear_stmt = "s.clear();" if clear else ""
+    if pairs:
+        js = (
+            f"(() => {{"
+            f"const s = window[{json.dumps(storage_name)}];"
+            f"{clear_stmt}"
+            f"const entries = {json.dumps(pairs)};"
+            f"for (const [k, v] of entries) s.setItem(k, v);"
+            f"return entries.length;"
+            f"}})()"
+        )
+    else:
+        js = (
+            f"(() => {{"
+            f"const s = window[{json.dumps(storage_name)}];"
+            f"s.clear();"
+            f"return 0;"
+            f"}})()"
+        )
+    _eval_storage(tab, js, mutating=True)
+    return len(pairs)
 
 
 def clear_storage(tab, storage_name):
@@ -491,12 +528,7 @@ def load_storage_state(tab, file_path, clear=True, refused_cls=PermissionError, 
     if not isinstance(raw_cookies, list) or not isinstance(raw_origins, list):
         raise ValueError("storage state JSON must contain 'cookies' and 'origins' lists")
 
-    tab.effect = True
-    if clear:
-        clear_cookies(tab)
-        clear_storage(tab, "localStorage")
-
-    cookies_restored = 0
+    cookie_params = []
     cookies_skipped = 0
     for item in raw_cookies[:MAX_COOKIES]:
         if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not isinstance(item.get("value"), str):
@@ -522,13 +554,9 @@ def load_storage_state(tab, file_path, clear=True, refused_cls=PermissionError, 
         expires = item.get("expires")
         if not isinstance(expires, bool) and isinstance(expires, (int, float)) and math.isfinite(float(expires)) and float(expires) > 0:
             params["expires"] = float(expires)
-        res = tab.cdp("Network.setCookie", **params)
-        if isinstance(res, dict) and res.get("success") is False:
-            cookies_skipped += 1
-        else:
-            cookies_restored += 1
+        cookie_params.append(params)
 
-    ls_restored = 0
+    ls_pairs = []
     for entry in raw_origins:
         if not isinstance(entry, dict) or entry.get("origin") != origin:
             continue
@@ -537,8 +565,38 @@ def load_storage_state(tab, file_path, clear=True, refused_cls=PermissionError, 
             continue
         for pair in items[:MAX_STORAGE_ITEMS]:
             if isinstance(pair, dict) and isinstance(pair.get("name"), str) and isinstance(pair.get("value"), str):
-                set_storage_item(tab, "localStorage", pair["name"], pair["value"])
-                ls_restored += 1
+                key = _validate_storage_key(pair["name"], "local_storage_set")
+                value = pair["value"]
+                if len(value) > MAX_STORAGE_SET_VALUE_LEN:
+                    raise ValueError(f"local_storage_set(value=...) must be a string (<= {MAX_STORAGE_SET_VALUE_LEN} chars)")
+                ls_pairs.append([key, value])
+
+    tab.effect = True
+    if clear:
+        _clear_cookies_for_origin(tab, current_url, origin)
+
+    cookies_restored = 0
+    if cookie_params:
+        try:
+            tab.cdp("Network.setCookies", cookies=cookie_params)
+            cookies_restored = len(cookie_params)
+        except RuntimeError:
+            if getattr(tab, "ended", False):
+                raise
+            for params in cookie_params:
+                try:
+                    res = tab.cdp("Network.setCookie", **params)
+                except RuntimeError:
+                    if getattr(tab, "ended", False):
+                        raise
+                    cookies_skipped += 1
+                    continue
+                if isinstance(res, dict) and res.get("success") is False:
+                    cookies_skipped += 1
+                else:
+                    cookies_restored += 1
+
+    ls_restored = _restore_storage_items(tab, "localStorage", ls_pairs, clear=clear)
 
     return {
         "path": str(resolved),

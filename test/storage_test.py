@@ -5,6 +5,8 @@ import os
 import stat
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -38,57 +40,100 @@ class StorageHarness:
         self.local_storage = {}
         self.session_storage = {}
         self.reject_set_cookie = False
+        self.fail_set_cookies = False
+        self.reject_cookie_names = set()
+        self.fail_delete_cookie_names = set()
+        self.storage_eval_error = None
+        self.cdp_delay_s = 0.0
+        self.max_concurrent_deletes = 0
+        self._active_deletes = 0
+        self._lock = threading.Lock()
         from browser_harness import helpers
         self.helpers = helpers
         for p in (patch.object(helpers, "cdp", self.cdp), patch.object(helpers, "_send", self.send)):
             p.start()
             test.addCleanup(p.stop)
 
+    def _upsert_cookie(self, params):
+        entry = {
+            "name": params["name"],
+            "value": params["value"],
+            "domain": params.get("domain", "app.example.com"),
+            "path": params.get("path", "/"),
+            "expires": params.get("expires", -1),
+            "httpOnly": bool(params.get("httpOnly", False)),
+            "secure": bool(params.get("secure", self.url.startswith("https://"))),
+            "sameSite": params.get("sameSite", "Lax"),
+        }
+        self.cookies = [
+            c for c in self.cookies
+            if not (c["name"] == entry["name"] and c["domain"] == entry["domain"] and c["path"] == entry["path"])
+        ]
+        self.cookies.append(entry)
+
     def cdp(self, method, session_id=None, _response_timeout=5.0, **params):
-        self.calls.append((method, session_id, params))
-        if method == "Target.getTargetInfo":
-            return {"targetInfo": {"url": self.url}}
-        if method == "Network.getCookies":
-            return {"cookies": [dict(c) for c in self.cookies]}
-        if method == "Network.setCookie":
-            if self.reject_set_cookie:
-                return {"success": False}
-            entry = {
-                "name": params["name"],
-                "value": params["value"],
-                "domain": params.get("domain", "app.example.com"),
-                "path": params.get("path", "/"),
-                "expires": params.get("expires", -1),
-                "httpOnly": bool(params.get("httpOnly", False)),
-                "secure": bool(params.get("secure", self.url.startswith("https://"))),
-                "sameSite": params.get("sameSite", "Lax"),
-            }
-            self.cookies = [
-                c for c in self.cookies
-                if not (c["name"] == entry["name"] and c["domain"] == entry["domain"] and c["path"] == entry["path"])
-            ]
-            self.cookies.append(entry)
-            return {"success": True}
         if method == "Network.deleteCookies":
-            name = params["name"]
-            domain = params.get("domain")
-            path = params.get("path")
-            self.cookies = [
-                c for c in self.cookies
-                if not (
-                    c["name"] == name
-                    and (domain is None or c.get("domain") == domain)
-                    and (path is None or c.get("path") == path)
-                )
-            ]
-            return {}
-        if method == "Runtime.evaluate":
-            expr = params.get("expression", "")
-            return self._eval_storage_expr(expr)
-        return {}
+            with self._lock:
+                self._active_deletes += 1
+                if self._active_deletes > self.max_concurrent_deletes:
+                    self.max_concurrent_deletes = self._active_deletes
+        try:
+            if self.cdp_delay_s > 0:
+                time.sleep(self.cdp_delay_s)
+            with self._lock:
+                self.calls.append((method, session_id, params))
+                if method == "Target.getTargetInfo":
+                    return {"targetInfo": {"url": self.url}}
+                if method == "Network.getCookies":
+                    return {"cookies": [dict(c) for c in self.cookies]}
+                if method == "Network.setCookies":
+                    if self.fail_set_cookies:
+                        raise RuntimeError("CDP -32602: Invalid cookie fields")
+                    for cookie in params.get("cookies", []):
+                        self._upsert_cookie(cookie)
+                    return {}
+                if method == "Network.setCookie":
+                    if self.reject_set_cookie or params.get("name") in self.reject_cookie_names:
+                        return {"success": False}
+                    self._upsert_cookie(params)
+                    return {"success": True}
+                if method == "Network.deleteCookies":
+                    name = params["name"]
+                    if name in self.fail_delete_cookie_names:
+                        raise RuntimeError(f"CDP -32000: Failed to delete cookie {name}")
+                    domain = params.get("domain")
+                    path = params.get("path")
+                    self.cookies = [
+                        c for c in self.cookies
+                        if not (
+                            c["name"] == name
+                            and (domain is None or c.get("domain") == domain)
+                            and (path is None or c.get("path") == path)
+                        )
+                    ]
+                    return {}
+                if method == "Runtime.evaluate":
+                    expr = params.get("expression", "")
+                    return self._eval_storage_expr(expr)
+                return {}
+        finally:
+            if method == "Network.deleteCookies":
+                with self._lock:
+                    self._active_deletes -= 1
 
     def _eval_storage_expr(self, expr):
+        if self.storage_eval_error:
+            return {"exceptionDetails": {"text": self.storage_eval_error}}
         store = self.local_storage if '"localStorage"' in expr else self.session_storage
+        if "const entries = " in expr:
+            if "s.clear();" in expr:
+                store.clear()
+            start = expr.index("const entries = ") + len("const entries = ")
+            end = expr.index(";for (const [k, v] of entries)", start)
+            entries = json.loads(expr[start:end])
+            for key, value in entries:
+                store[key] = value
+            return {"result": {"value": len(entries)}}
         if ".setItem(" in expr:
             start = expr.index(".setItem(") + len(".setItem(")
             end = expr.index("); return true;", start)
@@ -346,6 +391,183 @@ class StorageStateSnapshotTests(unittest.TestCase):
                 _, isolated_tab = make_tab(self, away=False, captures_downloads=False, browser_context_id="ctx-123")
                 res_iso = isolated_tab.run("storage_state_save()")
                 self.assertEqual(res_iso["status"], "ok")
+
+    def test_load_storage_state_batches_writes_with_constant_cdp_calls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": tmp}):
+                harness, tab = make_tab(self)
+                snap_path = Path(tmp) / "storage-state" / "batch.json"
+                snap_path.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "cookies": [
+                        {"name": f"c{i}", "value": f"v{i}", "domain": "app.example.com", "path": "/"}
+                        for i in range(50)
+                    ] + [{"name": "cross", "value": "skip", "domain": "other.example.org", "path": "/"}],
+                    "origins": [
+                        {
+                            "origin": "https://app.example.com",
+                            "localStorage": [{"name": f"k{i}", "value": f"val{i}"} for i in range(50)],
+                        }
+                    ],
+                }
+                snap_path.write_text(json.dumps(payload), encoding="utf-8")
+
+                harness.local_storage = {"stale": "old"}
+                harness.calls.clear()
+                loaded = storage.load_storage_state(tab, str(snap_path), clear=True)
+                self.assertTrue(tab.effect)
+                self.assertEqual(loaded["cookiesRestored"], 50)
+                self.assertEqual(loaded["cookiesSkipped"], 1)
+                self.assertEqual(loaded["localStorageRestored"], 50)
+                self.assertEqual(len(harness.cookies), 50)
+                self.assertEqual(len(harness.local_storage), 50)
+                self.assertNotIn("stale", harness.local_storage)
+
+                methods = [c[0] for c in harness.calls]
+                self.assertEqual(methods.count("Target.getTargetInfo"), 1)
+                self.assertEqual(methods.count("Network.getCookies"), 1)
+                self.assertEqual(methods.count("Network.deleteCookies"), 0)
+                self.assertEqual(methods.count("Network.setCookies"), 1)
+                self.assertEqual(methods.count("Network.setCookie"), 0)
+                self.assertEqual(methods.count("Runtime.evaluate"), 1)
+                self.assertEqual(len(methods), 4)
+
+                harness.calls.clear()
+                harness.local_storage["keep"] = "yes"
+                merged = storage.load_storage_state(tab, str(snap_path), clear=False)
+                self.assertEqual(merged["cookiesRestored"], 50)
+                self.assertEqual(harness.local_storage["keep"], "yes")
+                merge_methods = [c[0] for c in harness.calls]
+                self.assertEqual(merge_methods, ["Target.getTargetInfo", "Network.setCookies", "Runtime.evaluate"])
+
+    def test_load_storage_state_falls_back_to_set_cookie_on_batch_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": tmp}):
+                harness, tab = make_tab(self)
+                harness.fail_set_cookies = True
+                harness.reject_cookie_names = {"bad_cookie"}
+                snap_path = Path(tmp) / "storage-state" / "fallback.json"
+                snap_path.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "cookies": [
+                        {"name": "good1", "value": "1", "domain": "app.example.com", "path": "/"},
+                        {"name": "bad_cookie", "value": "x", "domain": "app.example.com", "path": "/"},
+                        {"name": "good2", "value": "2", "domain": "app.example.com", "path": "/"},
+                    ],
+                    "origins": [],
+                }
+                snap_path.write_text(json.dumps(payload), encoding="utf-8")
+
+                harness.calls.clear()
+                loaded = storage.load_storage_state(tab, str(snap_path), clear=False)
+                self.assertEqual(loaded["cookiesRestored"], 2)
+                self.assertEqual(loaded["cookiesSkipped"], 1)
+                self.assertEqual(sorted(c["name"] for c in harness.cookies), ["good1", "good2"])
+                methods = [c[0] for c in harness.calls]
+                self.assertEqual(methods.count("Network.setCookies"), 1)
+                self.assertEqual(methods.count("Network.setCookie"), 3)
+
+    def test_load_storage_state_empty_lists_and_clear_only_local_storage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": tmp}):
+                harness, tab = make_tab(self)
+                snap_path = Path(tmp) / "storage-state" / "empty.json"
+                snap_path.parent.mkdir(parents=True, exist_ok=True)
+                snap_path.write_text(json.dumps({"cookies": [], "origins": []}), encoding="utf-8")
+
+                harness.local_storage = {"existing": "value"}
+                harness.calls.clear()
+                cleared = storage.load_storage_state(tab, str(snap_path), clear=True)
+                self.assertEqual(harness.local_storage, {})
+                self.assertEqual(cleared["localStorageRestored"], 0)
+                clear_methods = [c[0] for c in harness.calls]
+                self.assertEqual(clear_methods, ["Target.getTargetInfo", "Network.getCookies", "Runtime.evaluate"])
+
+                harness.local_storage = {"keep": "value"}
+                harness.calls.clear()
+                noop = storage.load_storage_state(tab, str(snap_path), clear=False)
+                self.assertEqual(noop["localStorageRestored"], 0)
+                self.assertEqual(harness.local_storage, {"keep": "value"})
+                self.assertEqual([c[0] for c in harness.calls], ["Target.getTargetInfo"])
+
+    def test_propagates_storage_quota_and_parallel_delete_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": tmp}):
+                harness, tab = make_tab(self)
+                snap_path = Path(tmp) / "storage-state" / "err.json"
+                snap_path.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "cookies": [],
+                    "origins": [{"origin": "https://app.example.com", "localStorage": [{"name": "a", "value": "1"}]}],
+                }
+                snap_path.write_text(json.dumps(payload), encoding="utf-8")
+
+                harness.storage_eval_error = "QuotaExceededError: storage full"
+                with self.assertRaisesRegex(RuntimeError, "QuotaExceededError"):
+                    storage.load_storage_state(tab, str(snap_path), clear=False)
+                res_quota = tab.run(f"storage_state_load({str(snap_path)!r}, clear=False)")
+                self.assertIn(res_quota["status"], ("error", "outcome_uncertain"))
+                self.assertIn("QuotaExceededError", res_quota["error"])
+
+                harness.storage_eval_error = None
+                harness.cookies = [
+                    {"name": f"c{i}", "value": "1", "domain": "app.example.com", "path": "/"}
+                    for i in range(5)
+                ]
+                harness.fail_delete_cookie_names = {"c3"}
+                with self.assertRaisesRegex(RuntimeError, "Failed to delete cookie c3"):
+                    storage.clear_cookies(tab)
+
+    def test_capped_load_storage_state_parallel_cookie_clears_and_simulated_rtt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": tmp}):
+                harness, tab = make_tab(self)
+                harness.cookies = [
+                    {"name": f"old_{i}", "value": f"v{i}", "domain": "app.example.com", "path": "/"}
+                    for i in range(storage.MAX_COOKIES)
+                ]
+                harness.local_storage = {"stale": "1"}
+                snap_path = Path(tmp) / "storage-state" / "capped.json"
+                snap_path.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "cookies": [
+                        {"name": f"new_{i}", "value": f"v{i}", "domain": "app.example.com", "path": "/"}
+                        for i in range(storage.MAX_COOKIES)
+                    ],
+                    "origins": [
+                        {
+                            "origin": "https://app.example.com",
+                            "localStorage": [{"name": f"k_{i}", "value": f"v_{i}"} for i in range(storage.MAX_STORAGE_ITEMS)],
+                        }
+                    ],
+                }
+                snap_path.write_text(json.dumps(payload), encoding="utf-8")
+
+                rtt_s = 0.002
+                harness.cdp_delay_s = rtt_s
+                harness.calls.clear()
+                started = time.monotonic()
+                loaded = storage.load_storage_state(tab, str(snap_path), clear=True)
+                elapsed = time.monotonic() - started
+
+                self.assertEqual(loaded["cookiesRestored"], storage.MAX_COOKIES)
+                self.assertEqual(loaded["cookiesSkipped"], 0)
+                self.assertEqual(loaded["localStorageRestored"], storage.MAX_STORAGE_ITEMS)
+                self.assertEqual(len(harness.cookies), storage.MAX_COOKIES)
+                self.assertEqual(len(harness.local_storage), storage.MAX_STORAGE_ITEMS)
+
+                methods = [c[0] for c in harness.calls]
+                self.assertEqual(methods.count("Target.getTargetInfo"), 1)
+                self.assertEqual(methods.count("Network.getCookies"), 1)
+                self.assertEqual(methods.count("Network.deleteCookies"), storage.MAX_COOKIES)
+                self.assertEqual(methods.count("Network.setCookies"), 1)
+                self.assertEqual(methods.count("Network.setCookie"), 0)
+                self.assertEqual(methods.count("Runtime.evaluate"), 1)
+                self.assertEqual(len(methods), storage.MAX_COOKIES + 4)
+                self.assertGreater(harness.max_concurrent_deletes, 1)
+                self.assertLessEqual(harness.max_concurrent_deletes, 8)
+                # Sequential 804+ round-trips at 2ms RTT would take >1.6s; batched + 8-way parallel finishes well under 0.5s.
+                self.assertLess(elapsed, 0.5)
 
 
 if __name__ == "__main__":
