@@ -323,6 +323,11 @@ class Serve(unittest.TestCase):
 
 
 class RouterIntegration(unittest.TestCase):
+    def setUp(self):
+        listener = patch.object(bridge, "verify_endpoint", side_effect=OSError("no browser behind ENDPOINT"))
+        listener.start()
+        self.addCleanup(listener.stop)
+
     def test_rest_returns_bool_and_gates_router_only_when_frozen_and_wake_resumes(self):
         calls = []
 
@@ -491,6 +496,11 @@ class OpenEmulation(Serve):
 
 
 class CloseAllTeardown(unittest.TestCase):
+    def setUp(self):
+        listener = patch.object(bridge, "verify_endpoint", side_effect=OSError("no browser behind ENDPOINT"))
+        listener.start()
+        self.addCleanup(listener.stop)
+
     def test_rest_bounds_all_cdp_timeouts_with_deadline_and_fails_fast_when_expired(self):
         import time
 
@@ -683,7 +693,7 @@ class CloseAllTeardown(unittest.TestCase):
         unblock, frozen = threading.Event(), []
 
         def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
-            if session_id != "s8":
+            if session_id not in (None, "s8"):
                 unblock.wait(timeout=5.0)
                 return {}
             if method == "Page.setWebLifecycleState":
