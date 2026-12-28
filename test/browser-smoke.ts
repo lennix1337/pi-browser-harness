@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BridgeSession } from '../src/bridge-worker.ts';
@@ -36,9 +36,32 @@ const app = createServer((req, res) => {
     res.end(JSON.stringify({ ok: true }));
     return;
   }
+  if (req.url === '/popup-api') {
+    setTimeout(() => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ popup: true }));
+    }, 50);
+    return;
+  }
   if (req.method === 'POST' && req.url === '/save') { writes++; res.end('Saved through browser'); return; }
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   if (req.url === '/sentinel') { res.end('<title>Sentinel untouched</title><input id="draft" value="unsaved sentinel draft">'); return; }
+  if (req.url === '/popup-host') {
+    res.end('<title>Popup host</title><button id="open-pop" onclick="window.open(\'/popup-child\', \'oauth\', \'width=500,height=400\')">Open popup</button><a id="blank-link" href="/popup-blank" target="_blank">Open blank</a>');
+    return;
+  }
+  if (req.url === '/popup-child') {
+    res.end('<title>Popup child</title><p id="status">Popup ready</p><button id="nested" onclick="window.open(\'/popup-grandchild\', \'nested\', \'width=400,height=300\')">Open nested</button><button id="self-close" onclick="window.close()">Finish</button><script>fetch("/popup-api").then(r=>r.json()).then(d=>{document.querySelector("#status").textContent="Loaded "+d.popup;});</script>');
+    return;
+  }
+  if (req.url === '/popup-grandchild') {
+    res.end('<title>Popup grandchild</title><p>Nested popup</p><button id="close-grand" onclick="window.close()">Close nested</button>');
+    return;
+  }
+  if (req.url === '/popup-blank') {
+    res.end('<title>Popup blank</title><p>Blank target</p>');
+    return;
+  }
   res.end('<title>Harness real flow</title><label>Name <input id="name" aria-label="Name"></label><button id="save" onclick="fetch(\'/save\',{method:\'POST\'}).then(r=>r.text()).then(text=>document.querySelector(\'#result\').textContent=text+\': \'+document.querySelector(\'#name\').value)">Save</button><p id="result" role="status">Waiting</p>');
 });
 await new Promise<void>(resolve => app.listen(0, '127.0.0.1', resolve));
@@ -254,6 +277,60 @@ try {
   assert.deepEqual(await run('task-owner', isoAReopened, '({cookie:document.cookie,storage:localStorage.getItem("who")})'), { cookie: '', storage: null }, 'reopening isolatedContext after closing its last tab starts clean');
   await call('task-owner', { action: 'close', tab: isoAReopened });
   await call('task-owner', { action: 'close', tab: isoB });
+
+  const popupHost = (await call('task-owner', { action: 'open', endpoint, url: base + '/popup-host', isolatedContext: 'popup-iso' })).details.tab;
+  const hostState = text(await call('task-owner', { action: 'state', tab: popupHost }));
+  const openPopBtn = nodeId(hostState, 'button', 'Open popup');
+  const blankLink = nodeId(hostState, 'link', 'Open blank');
+  assert.ok(openPopBtn && blankLink, hostState);
+
+  const popReply = await call('task-owner', { action: 'exec', tab: popupHost, code: `click(${openPopBtn})` });
+  assert.ok(Array.isArray(popReply.details.adoptedTabs) && popReply.details.adoptedTabs.length === 1, JSON.stringify(popReply.details));
+  const childTab = popReply.details.adoptedTabs[0].tab as string;
+  assert.equal(popReply.details.adoptedTabs[0].opener, popupHost);
+  assert.equal(existsSync(join(home, 'tabs', `${childTab}.json`)), true, 'adopted child tab is recorded in TabRecord');
+
+  const statusWithChild = await call('task-owner', { action: 'status' });
+  assert.ok(statusWithChild.details.tabs.includes(childTab));
+  assert.equal(statusWithChild.details.tabs.includes(sentinel), false, 'sentinel tab stays excluded from status');
+  assert.ok(statusWithChild.details.childTabs.some((c: any) => c.tab === childTab && c.opener === popupHost));
+
+  await cell('task-owner', childTab, 'wait_for("Loaded true")');
+  const childNet = await cell('task-owner', childTab, 'print(len(network(urlContains="/popup-api")))');
+  assert.ok(Number(childNet.output.trim().split('\n').at(-1)) >= 1, 'child tab captured initial network request');
+  const childDialog = await cell('task-owner', childTab, 'print(js("confirm(\'child dialog?\')"))');
+  assert.match(childDialog.output, /\[dialog confirm\] "child dialog\?" \(dismissed\)/);
+  const childShot = await call('task-owner', { action: 'screenshot', tab: childTab });
+  assert.ok(childShot.content.some((block: any) => block.type === 'image'));
+
+  const childState = text(await call('task-owner', { action: 'state', tab: childTab }));
+  const nestedBtn = nodeId(childState, 'button', 'Open nested');
+  const selfCloseBtn = nodeId(childState, 'button', 'Finish');
+  assert.ok(nestedBtn && selfCloseBtn, childState);
+
+  const nestedReply = await call('task-owner', { action: 'exec', tab: childTab, code: `click(${nestedBtn})` });
+  assert.ok(Array.isArray(nestedReply.details.adoptedTabs) && nestedReply.details.adoptedTabs.length === 1, JSON.stringify(nestedReply.details));
+  const grandTab = nestedReply.details.adoptedTabs[0].tab as string;
+  assert.equal(nestedReply.details.adoptedTabs[0].opener, childTab);
+  const grandState = text(await call('task-owner', { action: 'state', tab: grandTab }));
+  const closeGrandBtn = nodeId(grandState, 'button', 'Close nested');
+  assert.ok(closeGrandBtn, grandState);
+  await call('task-owner', { action: 'exec', tab: grandTab, code: `click(${closeGrandBtn})` });
+  assert.equal((await call('task-owner', { action: 'status' })).details.tabs.includes(grandTab), false, 'self-closed nested popup removed from status');
+
+  const blankReply = await call('task-owner', { action: 'exec', tab: popupHost, code: `click(${blankLink})` });
+  assert.ok(Array.isArray(blankReply.details.adoptedTabs) && blankReply.details.adoptedTabs.length === 1, JSON.stringify(blankReply.details));
+  const blankTab = blankReply.details.adoptedTabs[0].tab as string;
+  await cell('task-owner', blankTab, 'wait_for("Blank target")');
+  await call('task-owner', { action: 'close', tab: blankTab });
+
+  await cell('task-owner', popupHost, `js("document.cookie='iso=popup-check; path=/'")`);
+  assert.match((await cell('task-owner', childTab, 'print(js("document.cookie"))')).output, /iso=popup-check/, 'adopted child shares parent isolatedContext');
+  await call('task-owner', { action: 'close', tab: childTab });
+  await call('task-owner', { action: 'close', tab: popupHost });
+  const isoPopupReopened = (await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'popup-iso' })).details.tab;
+  assert.equal((await cell('task-owner', isoPopupReopened, 'print(repr(js("document.cookie")))')).output.trim(), "''", 'isolatedContext disposed cleanly after parent and adopted child closed');
+  await call('task-owner', { action: 'close', tab: isoPopupReopened });
 
   const openSwept = async () => {
     const reply = await crashController.execute({ action: 'open', endpoint, url: base + '/form', isolatedContext: 'swept' });

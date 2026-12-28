@@ -135,6 +135,8 @@ def prepare(endpoint):
 REMOVED = {"navigate", "inspect", "click", "type", "evaluate", "network", "intercept_start", "intercept_status", "intercept_stop"}
 DOMAINS = ("Page", "Network", "DOM", "Runtime")
 ISOLATED_CONTEXT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+MAX_OWNED_TABS = 16
+MISSING_TARGET_RE = re.compile(r"No target with given id|Target closed|Session with given id not found", re.I)
 
 
 def validate_isolated_context(value):
@@ -226,6 +228,61 @@ def _has_page(context_id, closed=None):
                for info in cdp("Target.getTargets")["targetInfos"])
 
 
+class _TargetWatcher:
+    """Browser-level CDP WebSocket listener for Target.* events (upstream daemon swallows sessionless Target.*)."""
+
+    def __init__(self, ws_url, on_event):
+        self.ws_url = ws_url
+        self.on_event = on_event
+        self._stop = False
+        self._ws = None
+        self._thread = None
+        self._ready = threading.Event()
+
+    def start(self):
+        from websockets.sync.client import connect
+        self._ws = connect(self.ws_url, open_timeout=3, close_timeout=2, max_size=8 * 1024 * 1024, proxy=None)
+        self._ws.send(json.dumps({"id": 1, "method": "Target.setDiscoverTargets", "params": {"discover": True}}))
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="pi-target-watcher")
+        self._thread.start()
+        self._ready.wait(timeout=1.0)
+
+    def _loop(self):
+        try:
+            while not self._stop:
+                try:
+                    raw = self._ws.recv(timeout=0.5)
+                except TimeoutError:
+                    continue
+                except Exception:
+                    return
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                if msg.get("id") == 1:
+                    self._ready.set()
+                    continue
+                if msg.get("sessionId"):
+                    continue
+                method = msg.get("method")
+                if method in ("Target.targetCreated", "Target.targetInfoChanged", "Target.targetDestroyed"):
+                    with contextlib.suppress(Exception):
+                        self.on_event(method, msg.get("params") or {})
+        finally:
+            self._ready.set()
+
+    def stop(self):
+        self._stop = True
+        ws, self._ws = self._ws, None
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                ws.close()
+        thread, self._thread = self._thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+
+
 class Worker:
     """The tabs of one endpoint and the cell runtime behind them."""
 
@@ -235,14 +292,200 @@ class Worker:
         self.router = None
         self.daemon = None
         self.contexts = {}
+        self._discovering = False
+        self._watcher = None
+        self._target_lock = threading.Lock()
+        self._target_cond = threading.Condition(self._target_lock)
+        self._attaching = 0
+        self._owned_targets = set()
+        self._known_to_controller = set()
+        self._pending_adopted = {}
+        self._pending_destroyed = []
+        self._pending_warnings = []
+        self._tab_limit = MAX_OWNED_TABS
 
     def _router(self):
         if self.router is None:
             from repl import Router
-            self.router = Router()
+            self.router = Router(on_target_event=self._on_target_event)
             if self.start_router:
                 self.router.start()
         return self.router
+
+    def _ensure_target_discovery(self):
+        if self._discovering:
+            return
+        from browser_harness.helpers import cdp
+        cdp("Target.setDiscoverTargets", discover=True)
+        if self.start_router:
+            self._stop_watcher()
+            router = self._router()
+            with contextlib.suppress(Exception):
+                watcher = _TargetWatcher(verify_endpoint(self.endpoint), router.handle_target_event)
+                watcher.start()
+                self._watcher = watcher
+        self._discovering = True
+
+    def _stop_watcher(self):
+        watcher, self._watcher = self._watcher, None
+        if watcher is not None:
+            watcher.stop()
+
+    def _on_target_event(self, method, params):
+        if method == "Target.targetCreated":
+            self._on_target_created(params.get("targetInfo") or {})
+        elif method == "Target.targetInfoChanged":
+            self._on_target_info_changed(params.get("targetInfo") or {})
+        elif method == "Target.targetDestroyed":
+            self._on_target_destroyed(params.get("targetId"))
+
+    def _on_target_created(self, info):
+        if info.get("type") != "page":
+            return
+        target_id = info.get("targetId")
+        opener_id = info.get("openerId")
+        if not isinstance(target_id, str) or not target_id or not isinstance(opener_id, str) or not opener_id:
+            return
+        with self._target_lock:
+            if target_id in self._owned_targets or opener_id not in self._owned_targets:
+                return
+            parent = self.held(opener_id)
+            if parent is None:
+                return
+            if len(self._owned_targets) >= self._tab_limit:
+                warning = f"Skipped child tab {target_id} opened by {opener_id}: {MAX_OWNED_TABS} owned tabs limit reached; close an unneeded owned tab first."
+                if warning not in self._pending_warnings:
+                    self._pending_warnings.append(warning)
+                return
+            self._owned_targets.add(target_id)
+            self._attaching += 1
+            host = parent.host
+            away = parent.away
+            browser_context_id = parent.browser_context_id
+            captures_downloads = parent.captures_downloads
+        tab_ref = [None]
+        url = info.get("url") if isinstance(info.get("url"), str) else ""
+
+        def register_tab(session):
+            from repl import Tab
+            router = self._router()
+            with self._target_lock:
+                if target_id not in self._owned_targets:
+                    return
+                tab = Tab(
+                    router,
+                    self.endpoint,
+                    target_id,
+                    session,
+                    ws_url=lambda: verify_endpoint(self.endpoint),
+                    away=away,
+                    browser_context_id=browser_context_id,
+                    captures_downloads=captures_downloads,
+                    host=host,
+                    opener_id=opener_id,
+                )
+                if url:
+                    tab.url = url
+                tab_ref[0] = tab
+
+        try:
+            try:
+                session = self.attach(target_id, on_session=register_tab)
+            except Exception as error:
+                with self._target_lock:
+                    self._owned_targets.discard(target_id)
+                if tab_ref[0] is not None:
+                    with contextlib.suppress(Exception):
+                        tab_ref[0].close()
+                if MISSING_TARGET_RE.search(str(error)):
+                    return
+                return
+            with self._target_lock:
+                if target_id not in self._owned_targets:
+                    if tab_ref[0] is not None:
+                        with contextlib.suppress(Exception):
+                            tab_ref[0].close()
+                    return
+                current_url = tab_ref[0].url if tab_ref[0] is not None and tab_ref[0].url else url
+                record = {
+                    "target": target_id,
+                    "session": session,
+                    "opener": opener_id,
+                    "url": current_url,
+                }
+                if host:
+                    record["host"] = host
+                if browser_context_id:
+                    record["browserContextId"] = browser_context_id
+                self._pending_adopted[target_id] = record
+        finally:
+            with self._target_cond:
+                self._attaching = max(0, self._attaching - 1)
+                self._target_cond.notify_all()
+
+    def _on_target_info_changed(self, info):
+        target_id = info.get("targetId")
+        url = info.get("url")
+        if not isinstance(target_id, str) or not target_id or not isinstance(url, str) or not url:
+            return
+        with self._target_lock:
+            if target_id not in self._owned_targets:
+                return
+            tab = self.held(target_id)
+            if tab is not None:
+                tab.url = url
+            if target_id in self._pending_adopted:
+                self._pending_adopted[target_id]["url"] = url
+
+    def _on_target_destroyed(self, target_id):
+        if not isinstance(target_id, str) or not target_id:
+            return
+        with self._target_lock:
+            if target_id not in self._owned_targets:
+                return
+            self._owned_targets.discard(target_id)
+            tab = self.held(target_id)
+            was_pending = self._pending_adopted.pop(target_id, None) is not None
+            was_known = target_id in self._known_to_controller
+            self._known_to_controller.discard(target_id)
+            if was_known and not was_pending and target_id not in self._pending_destroyed:
+                self._pending_destroyed.append(target_id)
+        if tab is not None:
+            ctx_id = tab.browser_context_id
+            with contextlib.suppress(Exception):
+                tab.close()
+            if ctx_id is not None:
+                with contextlib.suppress(Exception):
+                    if not _has_page(ctx_id, closed=target_id):
+                        from browser_harness.helpers import cdp
+                        cdp("Target.disposeBrowserContext", browserContextId=ctx_id)
+                        for name in [key for key, value in self.contexts.items() if value == ctx_id]:
+                            self.contexts.pop(name, None)
+
+    def _collect_target_deltas(self):
+        with self._target_cond:
+            deadline = time.monotonic() + 2.0
+            while self._attaching > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._target_cond.wait(timeout=remaining)
+            adopted = list(self._pending_adopted.values())
+            for record in adopted:
+                self._known_to_controller.add(record["target"])
+            self._pending_adopted.clear()
+            destroyed = list(self._pending_destroyed)
+            self._pending_destroyed.clear()
+            warnings = list(self._pending_warnings)
+            self._pending_warnings.clear()
+        deltas = {}
+        if adopted:
+            deltas["adoptedTabs"] = adopted
+        if destroyed:
+            deltas["destroyedTabs"] = destroyed
+        if warnings:
+            deltas["warnings"] = warnings
+        return deltas
 
     def tab(self, request, fresh=False):
         from repl import Tab
@@ -253,6 +496,7 @@ class Worker:
         tab = self.held(target)
         if tab is not None and tab.ended:
             tab.join(self.attach(target))
+            self._ensure_target_discovery()
             if tab.captures_downloads:
                 self._configure_downloads(browser_context_id=tab.browser_context_id)
         if tab is None:
@@ -267,20 +511,31 @@ class Worker:
                 away=bool(request.get("host")),
                 browser_context_id=request.get("browserContextId"),
                 captures_downloads=self._captures_downloads(request.get("host"), request.get("browserContextId")),
+                host=request.get("host"),
+                opener_id=request.get("opener"),
             )
+            self._ensure_target_discovery()
+        with self._target_lock:
+            self._owned_targets.add(target)
+            self._known_to_controller.add(target)
         return tab
 
     def renew(self):
         """A daemon that ended with its browser connection took every session with it; the tabs stay in the browser."""
         from browser_harness import _ipc
         daemon = _ipc.identify(daemon_name())
-        if self.daemon not in (None, daemon) and self.router is not None:
-            for tab in self.router.snapshot():
-                tab.ended = True
+        if self.daemon not in (None, daemon):
+            self._discovering = False
+            self._stop_watcher()
+            if self.router is not None:
+                for tab in self.router.snapshot():
+                    tab.ended = True
         self.daemon = daemon
 
     def held(self, target):
-        return next((tab for tab in self.router.snapshot() if tab.target == target), None) if self.router is not None else None
+        if self.router is None:
+            return None
+        return self.router.get_target(target)
 
     def live(self, session):
         """A session lives and dies with the daemon connection that attached it: a lost browser connection ends it, not the tab."""
@@ -297,11 +552,13 @@ class Worker:
             raise
         return True
 
-    def attach(self, target):
+    def attach(self, target, on_session=None):
         """A new session on one exact tab of this tool, never on another one."""
         from browser_harness.helpers import cdp
         from repl import WEBMCP_SHIM_JS
         session = cdp("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
+        if on_session is not None:
+            on_session(session)
         for domain in DOMAINS:
             cdp(domain + ".enable", session_id=session)
         # A hidden tab runs chained timers about once a second; telling the page it has focus keeps it a background
@@ -398,19 +655,32 @@ class Worker:
         }
 
     def dispatch(self, request, on_output=None):
+        max_tabs = request.get("maxTabs")
+        if isinstance(max_tabs, int) and not isinstance(max_tabs, bool) and max_tabs >= 0:
+            self._tab_limit = min(MAX_OWNED_TABS, max_tabs)
+        else:
+            self._tab_limit = MAX_OWNED_TABS
         action = request.get("action")
         if action == "open":
-            return self.open(
+            result = self.open(
                 request.get("host"),
                 viewport=request.get("viewport"),
                 color_scheme=request.get("colorScheme"),
                 isolated_context=request.get("isolatedContext"),
                 browser_context_id=request.get("browserContextId"),
             )
+            if self.router is not None:
+                with contextlib.suppress(Exception):
+                    self.router.pump()
+            return {**result, **self._collect_target_deltas()}
         if action not in {"exec", "state", "screenshot", "close", "rest"}:
             raise ValueError("Unknown action")
         if action == "close":
-            return self.close_tab(request)
+            result = self.close_tab(request)
+            if self.router is not None:
+                with contextlib.suppress(Exception):
+                    self.router.pump()
+            return {**result, **self._collect_target_deltas()} if isinstance(result, dict) else result
         kept = self.held(request["target"]) is not None
         tab = self.tab(request)
         if action == "rest":
@@ -430,13 +700,21 @@ class Worker:
                 result = tab.state(max=request.get("max", 3000))
             else:
                 result = tab.screenshot(full=bool(request.get("full")), max_width=request.get("maxWidth", 1280))
+                with contextlib.suppress(Exception):
+                    tab.router.pump()
         # Another session than asked: the tab was attached again. The controller keeps `overrides` to name them after a lost worker.
-        return {**result, "session": tab.session, "kept": kept, "cleared": tab.take_cleared(), "overrides": tab.overrides()}
+        return {**result, "session": tab.session, "kept": kept, "cleared": tab.take_cleared(), "overrides": tab.overrides(), **self._collect_target_deltas()}
 
     def close_tab(self, request):
         """Closing needs the target, not a live session, so a tab whose session ended can still be closed."""
         from browser_harness.helpers import cdp
         target = request["target"]
+        with self._target_lock:
+            self._owned_targets.discard(target)
+            self._known_to_controller.discard(target)
+            self._pending_adopted.pop(target, None)
+            if target in self._pending_destroyed:
+                self._pending_destroyed.remove(target)
         tab = self.held(target)
         if tab is not None:
             tab.close()
@@ -453,6 +731,7 @@ class Worker:
 
     def close_all(self, budget=CLOSE_ALL_BUDGET):
         # Browser contexts with remaining open tabs are intentionally kept on session shutdown so a person can still inspect them.
+        self._stop_watcher()
         if self.router is not None:
             try:
                 tabs = self.router.snapshot()

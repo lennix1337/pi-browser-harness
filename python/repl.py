@@ -807,14 +807,16 @@ FREED = {"busy": "the page still answers: only this call took too long",
 class Router:
     """Drains the daemon's event buffer once and hands each event to the tab that owns its session."""
 
-    def __init__(self, min_interval=0.025, max_interval=1.0):
+    def __init__(self, min_interval=0.025, max_interval=1.0, on_target_event=None):
         from browser_harness import helpers
         helpers.cdp = _guard_helper(helpers.cdp, "browser_harness.helpers.cdp")
         helpers._send = _guard_helper(helpers._send, "browser_harness.helpers._send")
         self.helpers = helpers
         self.tabs = {}
+        self._targets = {}
         self._frames = {}
         self._download_owners = {}
+        self._on_target_event = on_target_event
         self._tabs_lock = threading.Lock()
         self._cond = threading.Condition(self._tabs_lock)
         self._drain_lock = threading.Lock()
@@ -829,6 +831,8 @@ class Router:
     def register(self, tab):
         with self._cond:
             self.tabs[tab.session] = tab
+            if tab.target:
+                self._targets[tab.target] = tab
             for frame_id in tab.frame_ids:
                 self._frames[frame_id] = tab
             self._resting.discard(tab.session)
@@ -840,11 +844,25 @@ class Router:
             removed = self.tabs.pop(session, None)
             self._resting.discard(session)
             if removed is not None:
+                if removed.target and self._targets.get(removed.target) is removed:
+                    self._targets.pop(removed.target, None)
                 for fid in [k for k, v in self._frames.items() if v is removed]:
                     self._frames.pop(fid, None)
                 for guid in [k for k, v in self._download_owners.items() if v is removed]:
                     self._download_owners.pop(guid, None)
             self._cond.notify_all()
+
+    def get_target(self, target_id):
+        with self._tabs_lock:
+            return self._targets.get(target_id)
+
+    def has_target(self, target_id):
+        with self._tabs_lock:
+            return target_id in self._targets
+
+    def handle_target_event(self, method, params):
+        if self._on_target_event is not None:
+            self._on_target_event(method, params)
 
     def track_frame(self, frame_id, tab):
         if not isinstance(frame_id, str) or not frame_id:
@@ -908,12 +926,17 @@ class Router:
         seen_ax = set()
         dialogs = []
         downloads = []
+        target_events = []
         with self._drain_lock:
             events = self.helpers._send({"meta": "drain_events"}).get("events", [])
             for event in events:
                 method = event.get("method", "")
                 params = event.get("params") or {}
                 session = event.get("session_id") or params.get("sessionId")
+                if not session and method in ("Target.targetCreated", "Target.targetInfoChanged", "Target.targetDestroyed"):
+                    if self._on_target_event is not None:
+                        target_events.append((method, params))
+                    continue
                 with self._tabs_lock:
                     tab = self.tabs.get(session) if session else None
                     if tab is None and method in ("Browser.downloadWillBegin", "Browser.downloadProgress"):
@@ -937,6 +960,11 @@ class Router:
                                 ax_pumps.append(action)
         # A download is marked in flight when its event is read, so one failed action must not drop the ones after it.
         failures = []
+        for method, params in target_events:
+            try:
+                self._on_target_event(method, params)
+            except Exception as exc:
+                failures.append(exc)
         for action in (*ax_pumps, *dialogs, *downloads):
             try:
                 action()
@@ -1118,11 +1146,13 @@ class _TabAxHelpers(ax.AxHelpers):
 class Tab:
     """One owned tab: its namespace, its event record and the guarded CDP handle its cells use."""
 
-    def __init__(self, router, endpoint, target, session, ax_factory=None, ws_url=None, away=False, browser_context_id=None, captures_downloads=True):
+    def __init__(self, router, endpoint, target, session, ax_factory=None, ws_url=None, away=False, browser_context_id=None, captures_downloads=True, host=None, opener_id=None):
         self.router, self.endpoint, self.target, self.session = router, endpoint, target, session
-        self.away = away  # in the browser of another PC, where someone may be looking and this disk is not there
+        self.host = host
+        self.opener_id = opener_id
+        self.away = away or bool(host)  # in the browser of another PC, where someone may be looking and this disk is not there
         self.browser_context_id = browser_context_id
-        self.captures_downloads = captures_downloads and not away
+        self.captures_downloads = captures_downloads and not self.away
         self.ended = False
         self.helpers = router.helpers
         self.ws_url = ws_url

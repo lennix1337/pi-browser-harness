@@ -116,7 +116,21 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
       const { tab, endpoint, host, url } = result.value;
       if (params.action === 'open' && tab) opened.opened(tab, { endpoint, host, url, context: controller.contextOf(tab) });
       else if (params.action === 'close' && !result.isError) opened.closed(params.tab!);
-      else if (busy && params.tab) opened.used(params.tab, url);
+      else if (busy && params.tab) {
+        if (controller.recordOf(params.tab)) opened.used(params.tab, url);
+        else opened.closed(params.tab);
+      }
+      if (Array.isArray(result.value.adoptedTabs)) {
+        for (const child of result.value.adoptedTabs) {
+          const info = typeof child?.tab === 'string' ? controller.recordOf(child.tab) : undefined;
+          if (info) opened.opened(child.tab, info);
+        }
+      }
+      if (Array.isArray(result.value.destroyedTabs)) {
+        for (const gone of result.value.destroyedTabs) {
+          if (typeof gone === 'string') opened.closed(gone);
+        }
+      }
       const content: ({ type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string })[] = [{ type: 'text', text: render(result.value) }];
       if (result.image) content.push({ type: 'image', mimeType: result.mimeType ?? 'image/jpeg', data: result.image });
       return { content, details: result.value, isError: result.isError };
