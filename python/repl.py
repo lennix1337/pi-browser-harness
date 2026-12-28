@@ -78,6 +78,14 @@ BLOCKED_METHODS = {"Storage.getCookies", "Network.getAllCookies"}
 READ_METHOD = re.compile(r"^[A-Za-z]+\.(get\w*|query\w*|describe\w*|resolve\w*|search\w*|captureScreenshot|printToPDF|enable|disable)$")
 AX_MUTATING_METHODS = frozenset({"Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Input.insertText", "DOM.focus"})
 AX_MUTATING_SCRIPTS = frozenset({ax.SELECT_JS, ax.DATE_JS})
+IFRAME_TARGET_FILTER = [{"type": "iframe", "exclude": False}, {"exclude": True}]
+CHILD_DOMAINS = ("Page", "Network", "DOM", "Runtime")
+MAX_IFRAME_DEPTH = 8
+CHILD_INIT_TIMEOUT = 3.0
+CHILD_QUERY_TIMEOUT = 3.0
+CHILD_PROBE_TIMEOUT = 1.5
+CHILD_ID_STRIDE = 1_000_000
+_PENDING_ATTACH_LIMIT = 64
 
 
 class Refused(Exception):
@@ -813,6 +821,8 @@ class Router:
         helpers._send = _guard_helper(helpers._send, "browser_harness.helpers._send")
         self.helpers = helpers
         self.tabs = {}
+        self._child_sessions = {}
+        self._pending_attaches = {}
         self._frames = {}
         self._download_owners = {}
         self._tabs_lock = threading.Lock()
@@ -827,24 +837,73 @@ class Router:
         self.thread = None
 
     def register(self, tab):
+        pending_actions = []
         with self._cond:
             self.tabs[tab.session] = tab
             for frame_id in tab.frame_ids:
                 self._frames[frame_id] = tab
             self._resting.discard(tab.session)
             self._wake_seq += 1
+            buffered = self._pending_attaches.pop(tab.session, [])
+            for event in buffered:
+                action = self._attach_child_locked(tab, tab.session, event.get("params") or {})
+                if action is not None:
+                    pending_actions.append(action)
             self._cond.notify_all()
+        for action in pending_actions:
+            with contextlib.suppress(Exception):
+                action()
 
     def unregister(self, session):
         with self._cond:
             removed = self.tabs.pop(session, None)
             self._resting.discard(session)
+            self._pending_attaches.pop(session, None)
             if removed is not None:
+                for sid in [k for k, v in self._child_sessions.items() if v is removed]:
+                    self._child_sessions.pop(sid, None)
+                    self._pending_attaches.pop(sid, None)
                 for fid in [k for k, v in self._frames.items() if v is removed]:
                     self._frames.pop(fid, None)
                 for guid in [k for k, v in self._download_owners.items() if v is removed]:
                     self._download_owners.pop(guid, None)
             self._cond.notify_all()
+
+    def register_child(self, child_session, tab):
+        if not isinstance(child_session, str) or not child_session:
+            return
+        with self._tabs_lock:
+            if self.tabs.get(tab.session) is tab:
+                self._child_sessions[child_session] = tab
+
+    def unregister_child(self, child_session):
+        if not isinstance(child_session, str) or not child_session:
+            return
+        with self._tabs_lock:
+            self._child_sessions.pop(child_session, None)
+            self._pending_attaches.pop(child_session, None)
+
+    def _attach_child_locked(self, tab, parent_session, params):
+        child_session = params.get("sessionId")
+        target_info = params.get("targetInfo") or {}
+        if not isinstance(child_session, str) or not child_session:
+            return None
+        if target_info.get("type") != "iframe":
+            return None
+        depth = tab.child_depth(parent_session) + 1
+        if depth > MAX_IFRAME_DEPTH:
+            return lambda sid=child_session: self._detach_excess_child(sid)
+        self._child_sessions[child_session] = tab
+        target_id = target_info.get("targetId") or ""
+        url = target_info.get("url") or ""
+        tab.on_child_attached(child_session, parent_session, target_id, url, depth)
+        if isinstance(target_id, str) and target_id:
+            self._frames[target_id] = tab
+        return lambda t=tab, sid=child_session, d=depth: t._init_child_session(sid, d)
+
+    def _detach_excess_child(self, child_session):
+        with contextlib.suppress(Exception):
+            self.helpers.cdp("Target.detachFromTarget", sessionId=child_session, _response_timeout=2)
 
     def track_frame(self, frame_id, tab):
         if not isinstance(frame_id, str) or not frame_id:
@@ -882,7 +941,7 @@ class Router:
 
     def get(self, session):
         with self._tabs_lock:
-            return self.tabs.get(session)
+            return self.tabs.get(session) or self._child_sessions.get(session)
 
     def snapshot(self):
         with self._tabs_lock:
@@ -904,6 +963,7 @@ class Router:
         return any(session not in self._resting for session in self.tabs)
 
     def pump(self):
+        attaches = []
         ax_pumps = []
         seen_ax = set()
         dialogs = []
@@ -913,9 +973,68 @@ class Router:
             for event in events:
                 method = event.get("method", "")
                 params = event.get("params") or {}
-                session = event.get("session_id") or params.get("sessionId")
+                event_session = event.get("session_id")
+                param_session = params.get("sessionId")
+                if method == "Target.attachedToTarget":
+                    with self._tabs_lock:
+                        tab = (self.tabs.get(event_session) or self._child_sessions.get(event_session)) if event_session else None
+                        if tab is not None:
+                            action = self._attach_child_locked(tab, event_session, params)
+                            if action is not None:
+                                attaches.append(action)
+                        elif isinstance(event_session, str) and event_session and (params.get("targetInfo") or {}).get("type") == "iframe":
+                            if len(self._pending_attaches) >= _PENDING_ATTACH_LIMIT and event_session not in self._pending_attaches:
+                                self._pending_attaches.pop(next(iter(self._pending_attaches)), None)
+                            self._pending_attaches.setdefault(event_session, []).append(event)
+                    continue
+                if method == "Target.detachedFromTarget":
+                    gone = param_session
+                    with self._tabs_lock:
+                        tab = self._child_sessions.pop(gone, None) if gone else None
+                        if tab is None and event_session:
+                            tab = self.tabs.get(event_session) or self._child_sessions.get(event_session)
+                        if gone:
+                            self._pending_attaches.pop(gone, None)
+                            for pending in self._pending_attaches.values():
+                                pending[:] = [e for e in pending if (e.get("params") or {}).get("sessionId") != gone]
+                        if tab is not None and gone:
+                            removed_ids = tab.on_child_detached(gone)
+                            for sid in removed_ids:
+                                self._child_sessions.pop(sid, None)
+                                self._pending_attaches.pop(sid, None)
+                    if tab is not None:
+                        pending = tab.on_event(event)
+                        if pending is not None and pending[0] == "ax":
+                            key = id(getattr(pending[1], "__self__", pending[1]))
+                            if key not in seen_ax:
+                                seen_ax.add(key)
+                                ax_pumps.append(pending[1])
+                    continue
+                if method == "Page.frameDetached":
+                    reason = params.get("reason")
+                    frame_id = params.get("frameId")
+                    with self._tabs_lock:
+                        tab = (self.tabs.get(event_session) or self._child_sessions.get(event_session)) if event_session else None
+                        if tab is not None and isinstance(frame_id, str) and frame_id:
+                            if reason == "swap":
+                                parent_sid = event_session
+                                attaches.append(lambda t=tab, p=parent_sid, fid=frame_id: t._attach_oopif_frame(p, fid))
+                            elif reason == "remove":
+                                removed_ids = tab.on_frame_removed(frame_id)
+                                for sid in removed_ids:
+                                    self._child_sessions.pop(sid, None)
+                                    self._pending_attaches.pop(sid, None)
+                    if tab is not None:
+                        pending = tab.on_event(event)
+                        if pending is not None and pending[0] == "ax":
+                            key = id(getattr(pending[1], "__self__", pending[1]))
+                            if key not in seen_ax:
+                                seen_ax.add(key)
+                                ax_pumps.append(pending[1])
+                    continue
+                session = event_session or param_session
                 with self._tabs_lock:
-                    tab = self.tabs.get(session) if session else None
+                    tab = (self.tabs.get(session) or self._child_sessions.get(session)) if session else None
                     if tab is None and method in ("Browser.downloadWillBegin", "Browser.downloadProgress"):
                         tab = self._resolve_download_tab(method, params)
                     elif tab is not None and method in ("Browser.downloadWillBegin", "Page.downloadWillBegin"):
@@ -937,7 +1056,7 @@ class Router:
                                 ax_pumps.append(action)
         # A download is marked in flight when its event is read, so one failed action must not drop the ones after it.
         failures = []
-        for action in (*ax_pumps, *dialogs, *downloads):
+        for action in (*attaches, *ax_pumps, *dialogs, *downloads):
             try:
                 action()
             except Exception as exc:
@@ -1074,10 +1193,14 @@ class _VisibleTextMatcher:
 
 
 class _TabAxHelpers(ax.AxHelpers):
-    """Tab-scoped AxHelpers: Router already polls events, so skip the per-tab watch loop and shut down the pool on close."""
+    """Tab-scoped AxHelpers: Router already polls events, so skip the per-tab watch loop, support OOPIF child sessions, and shut down the pool on close."""
 
-    def __init__(self, cdp, log=print, on_event=None):
+    def __init__(self, cdp, log=print, on_event=None, tab=None):
         self._closed = False
+        self._tab = tab
+        self._node_map = {}
+        self._session_slots = {}
+        self._next_slot = 1
         self.waited = 0.0
         self.waited_for = None
         super().__init__(cdp, log, on_event)
@@ -1085,27 +1208,724 @@ class _TabAxHelpers(ax.AxHelpers):
     def _watch(self):
         return
 
-    def _visible_text(self):
-        raw = super()._visible_text()
+    def clear_sessions(self):
+        with self._lock:
+            self._node_map.clear()
+            self._session_slots.clear()
+            self._next_slot = 1
+            self.last.clear()
+
+    def on_child_detached(self, session_ids):
+        with self._lock:
+            for sid in session_ids:
+                self._session_slots.pop(sid, None)
+                self.inflight.pop(sid, None)
+                self.last_net.pop(sid, None)
+                self.nav_errors.pop(sid, None)
+            stale = [pid for pid, (sid, _) in self._node_map.items() if sid in session_ids]
+            for pid in stale:
+                self._node_map.pop(pid, None)
+                self.last.pop(pid, None)
+
+    def _main_session(self):
+        return self._tab.session if self._tab is not None else None
+
+    def _child_sessions(self):
+        return self._tab.child_sessions_snapshot() if self._tab is not None else []
+
+    def _owned_sessions(self):
+        if self._tab is not None:
+            return self._tab.owned_sessions()
+        try:
+            session = self._track_network()
+        except Exception:
+            session = None
+        return [session] if session else []
+
+    def _resolve_target(self, id):
+        with self._lock:
+            mapped = self._node_map.get(id)
+        if mapped is not None:
+            return mapped
+        return (None, id)
+
+    def _slot_for(self, session_id):
+        with self._lock:
+            slot = self._session_slots.get(session_id)
+            if slot is None:
+                slot = self._next_slot
+                self._next_slot += 1
+                self._session_slots[session_id] = slot
+            return slot
+
+    def _alloc_id(self, session_id, backend_id, used_ids):
+        if session_id is None or session_id == self._main_session():
+            used_ids.add(backend_id)
+            return backend_id
+        slot = self._slot_for(session_id)
+        candidate = slot * CHILD_ID_STRIDE + backend_id
+        while candidate in used_ids:
+            candidate += 1
+        used_ids.add(candidate)
+        return candidate
+
+    def _evaluate(self, fn, session_id=None, timeout_s=None):
+        params = {
+            "expression": f"({fn})()",
+            "timeout": ax.CDP_TIMEOUT_MS,
+            "awaitPromise": True,
+            "returnByValue": True,
+            "userGesture": True,
+        }
+        if timeout_s is not None:
+            params["_response_timeout"] = timeout_s
+        r = self.cdp("Runtime.evaluate", session_id=session_id, **params)
+        if r.get("exceptionDetails"):
+            d = r["exceptionDetails"]
+            raise RuntimeError((d.get("exception") or {}).get("description") or d.get("text"))
+        return (r.get("result") or {}).get("value")
+
+    def _visible_text(self, session_id=None, timeout_s=None):
+        if session_id is None and timeout_s is None:
+            raw = super()._visible_text()
+        else:
+            raw = self._evaluate(ax.VISIBLE_JS, session_id=session_id, timeout_s=timeout_s)
         return _VisibleTextMatcher(raw) if isinstance(raw, str) else raw
 
-    def _point(self, id, editable_cover=False):
+    def _probe(self):
+        main_probe = self._evaluate(ax.PROBE_JS)
+        if self._tab is None:
+            return main_probe
+        with contextlib.suppress(Exception):
+            self._tab.router.pump()
+        children = self._child_sessions()
+        if not children:
+            return main_probe
+
+        def probe_child(info):
+            sid = info["session_id"]
+            init_done = info.get("init_done")
+            if init_done is not None and not init_done.is_set():
+                init_done.wait(timeout=min(CHILD_PROBE_TIMEOUT, CHILD_INIT_TIMEOUT))
+            if not self._tab.is_owned_session(sid):
+                return None
+            try:
+                return sid, self._evaluate(ax.PROBE_JS, session_id=sid, timeout_s=CHILD_PROBE_TIMEOUT)
+            except Exception:
+                return None
+
+        child_docs = {}
+        ready = main_probe.get("ready")
+        idle = main_probe.get("idle", 0)
+        total_n = main_probe.get("n", 0)
+        has_files = bool(main_probe.get("files"))
+        for item in self._pool.map(probe_child, children):
+            if not item:
+                continue
+            sid, cprobe = item
+            if not isinstance(cprobe, dict):
+                continue
+            child_docs[sid] = cprobe.get("doc")
+            if cprobe.get("ready") == "loading":
+                ready = "loading"
+            idle = min(idle, cprobe.get("idle", idle))
+            total_n += cprobe.get("n", 0)
+            has_files = has_files or bool(cprobe.get("files"))
+        return {
+            **main_probe,
+            "ready": ready,
+            "idle": idle,
+            "n": total_n,
+            "files": has_files,
+            "_children": child_docs,
+        }
+
+    def _change(self, before, after=None):
+        if after is None:
+            try:
+                after = self._probe()
+            except Exception:
+                after = None
+        result = super()._change(before, after)
+        if result == "no change" and before and after:
+            if before.get("_children") != after.get("_children"):
+                return "page changed"
+        return result
+
+    def _settle_multi(self, cap_ms=800, quiet_ms=80, since=0):
+        cap, quiet, start = cap_ms, quiet_ms, ax.now()
         try:
-            return super()._point(id, editable_cover)
-        except RuntimeError:
-            drawn = self._on_node(id, DRAWN_JS)
-            if not drawn:
-                raise
-            return drawn
+            self._track_network()
+        except Exception:
+            pass
+        limit, pending, probe = cap, 0, None
+
+        def inflight():
+            sessions = self._owned_sessions()
+            if not sessions:
+                return 0
+            now_ms = ax.now()
+            with self._lock:
+                return sum(
+                    now_ms - t < 1500
+                    for sid in sessions
+                    for t in self.inflight.get(sid, {}).values()
+                )
+
+        def net_busy():
+            nonlocal pending
+            if self._tab is not None:
+                with contextlib.suppress(Exception):
+                    self._tab.router.pump()
+            try:
+                self._pump()
+            except Exception:
+                pass
+            sessions = self._owned_sessions()
+            pending = inflight()
+            if pending > 0:
+                return True
+            if not sessions:
+                return False
+            now_ms = ax.now()
+            with self._lock:
+                recent = max((self.last_net.get(sid, 0) for sid in sessions), default=0)
+            return (now_ms - recent) < quiet
+
+        while ax.now() - start < limit:
+            try:
+                probe = self._probe()
+                if probe["ready"] == "loading":
+                    limit = max(cap, 3000)
+                probe["idle"] = min(probe["idle"], ax.now() - (since or start))
+                if probe["ready"] != "loading" and probe["idle"] >= quiet and not net_busy():
+                    return {"why": "quiet", "pending": pending, "ms": ax.now() - start, "probe": probe}
+            except Exception as e:
+                if not ax.is_context_loss(e):
+                    return {"why": "error", "pending": pending, "ms": ax.now() - start}
+                probe = None
+            time.sleep((max(20, quiet - probe["idle"]) if probe and probe["ready"] != "loading" else 40) / 1000)
+            while probe and probe["idle"] >= quiet and net_busy() and ax.now() - start < limit:
+                time.sleep(0.02)
+        return {"why": "cap", "pending": inflight(), "ms": ax.now() - start}
 
     def settle(self, cap_ms=800, quiet_ms=80, since=0):
         """One action has one wait of up to SETTLE_MS, however many reads follow it: on a page that never stops moving, each
         read waited its whole limit again."""
         if self.waited_for != self.acted_at:
             self.waited_for, self.waited = self.acted_at, 0.0
-        settled = super().settle(max(1, min(cap_ms, SETTLE_MS - self.waited)), quiet_ms, since)
+        budget = max(1, min(cap_ms, SETTLE_MS - self.waited))
+        if self._tab is None:
+            settled = super().settle(budget, quiet_ms, since)
+        else:
+            settled = self._settle_multi(budget, quiet_ms, since)
         self.waited = self.waited + settled["ms"] if settled["why"] == "cap" else 0.0
         return settled
+
+    def _capture(self):
+        if self._tab is not None:
+            with contextlib.suppress(Exception):
+                self._tab.router.pump()
+            if self._tab._needs_oopif_scan:
+                self._tab._needs_oopif_scan = False
+                self._tab._discover_child_oopifs(self._tab.session)
+        children = self._child_sessions()
+        for info in children:
+            init_done = info.get("init_done")
+            if init_done is not None and not init_done.is_set():
+                init_done.wait(timeout=CHILD_INIT_TIMEOUT)
+        children = self._child_sessions()
+        oopif_target_ids = {info["target_id"] for info in children if info.get("target_id")}
+
+        main_frames = None
+        for i in range(21):
+            try:
+                nodes = self.cdp("Accessibility.getFullAXTree")["nodes"]
+                same_proc = []
+
+                def walk(tree):
+                    for child in tree.get("childFrames") or []:
+                        fid = child["frame"]["id"]
+                        if fid not in oopif_target_ids:
+                            same_proc.append((child["frame"].get("url", ""), fid))
+                        walk(child)
+
+                walk(self.cdp("Page.getFrameTree")["frameTree"])
+
+                discovered_children = []
+
+                def frame(c):
+                    try:
+                        return {"url": c[0], "nodes": self.cdp("Accessibility.getFullAXTree", frameId=c[1])["nodes"], "session_id": None}
+                    except Exception:
+                        if self._tab is not None and c[1]:
+                            sid = self._tab._attach_oopif_frame(self._tab.session, c[1], url=c[0])
+                            if sid:
+                                discovered_children.append(sid)
+                                return None
+                        return {"url": c[0], "nodes": [], "session_id": None}
+
+                mapped = [f for f in self._pool.map(frame, same_proc) if f is not None]
+                main_frames = [{"url": "", "nodes": nodes, "session_id": None}, *mapped]
+                break
+            except Exception as e:
+                if i >= 20 or not ax.is_context_loss(e):
+                    raise
+                time.sleep(0.05)
+
+        children = self._child_sessions()
+        if not children:
+            return main_frames
+
+        captured_sids = set()
+        child_frames = []
+
+        def capture_child(info):
+            sid = info["session_id"]
+            if not self._tab.is_owned_session(sid):
+                return []
+            init_done = info.get("init_done")
+            if init_done is not None and not init_done.is_set():
+                init_done.wait(timeout=CHILD_INIT_TIMEOUT)
+            try:
+                nodes = self.cdp("Accessibility.getFullAXTree", session_id=sid, _response_timeout=CHILD_QUERY_TIMEOUT)["nodes"]
+            except Exception:
+                return []
+            url = info.get("url") or ""
+            subframes = []
+            known_targets = {c["target_id"] for c in self._child_sessions() if c.get("target_id")}
+            try:
+                ft = self.cdp("Page.getFrameTree", session_id=sid, _response_timeout=CHILD_QUERY_TIMEOUT)["frameTree"]
+                url = (ft.get("frame") or {}).get("url") or url
+
+                def walk_sub(tree):
+                    for child in tree.get("childFrames") or []:
+                        fid = child["frame"]["id"]
+                        if fid not in known_targets:
+                            subframes.append((child["frame"].get("url", ""), fid))
+                        walk_sub(child)
+
+                walk_sub(ft)
+            except Exception:
+                pass
+            try:
+                vis = self._visible_text(session_id=sid, timeout_s=CHILD_QUERY_TIMEOUT)
+            except Exception:
+                vis = None
+            out = [{"url": url, "nodes": nodes, "session_id": sid, "visible": vis}]
+            for sub_url, sub_fid in subframes:
+                try:
+                    sub_nodes = self.cdp(
+                        "Accessibility.getFullAXTree",
+                        session_id=sid,
+                        frameId=sub_fid,
+                        _response_timeout=CHILD_QUERY_TIMEOUT,
+                    )["nodes"]
+                    out.append({"url": sub_url, "nodes": sub_nodes, "session_id": sid, "visible": vis})
+                except Exception:
+                    attached_sid = self._tab._attach_oopif_frame(sid, sub_fid, url=sub_url) if (self._tab is not None and sub_fid) else None
+                    if not attached_sid and self._tab is not None and sub_fid:
+                        for anc_sid, _ in self._tab._ancestor_chain(sid):
+                            try:
+                                anc_nodes = self.cdp(
+                                    "Accessibility.getFullAXTree",
+                                    session_id=anc_sid,
+                                    frameId=sub_fid,
+                                    _response_timeout=CHILD_QUERY_TIMEOUT,
+                                )["nodes"]
+                                anc_session = None if anc_sid == self._main_session() else anc_sid
+                                out.append({"url": sub_url, "nodes": anc_nodes, "session_id": anc_session})
+                                break
+                            except Exception:
+                                continue
+            return out
+
+        while True:
+            pending = [c for c in self._child_sessions() if c["session_id"] not in captured_sids]
+            if not pending:
+                break
+            for c in pending:
+                captured_sids.add(c["session_id"])
+            for group in self._pool.map(capture_child, pending):
+                child_frames.extend(group)
+        return [*main_frames, *child_frames]
+
+    def _file_inputs_for(self, session_id=None, timeout_s=None):
+        extra = {"_response_timeout": timeout_s} if timeout_s is not None else {}
+        root = self.cdp("DOM.getDocument", session_id=session_id, depth=0, **extra)["root"]
+        ids = self.cdp("DOM.querySelectorAll", session_id=session_id, nodeId=root["nodeId"], selector="input[type=file]", **extra)["nodeIds"]
+        return [(session_id, self.cdp("DOM.describeNode", session_id=session_id, nodeId=i, **extra)["node"]) for i in ids]
+
+    def _all_file_inputs(self):
+        results = []
+        try:
+            results.extend(self._file_inputs_for(None))
+        except Exception:
+            pass
+        children = self._child_sessions()
+        if not children:
+            return results
+
+        def child_files(info):
+            sid = info["session_id"]
+            try:
+                return self._file_inputs_for(sid, timeout_s=CHILD_QUERY_TIMEOUT)
+            except Exception:
+                return []
+
+        for group in self._pool.map(child_files, children):
+            results.extend(group)
+        return results
+
+    def state(self, max=3000):
+        """The page as one list in page order, including attached cross-origin iframe sessions."""
+        since = self.acted_at if self.acted else 0
+        self.acted = False
+        settled = self.settle(cap_ms=3000, since=since)
+        probe = settled.get("probe")
+        frames_job = self._pool.submit(self._capture)
+        info_job = None if probe else self._pool.submit(self._info)
+        visible_job = self._pool.submit(self._visible_text)
+        files_job = None if probe and probe.get("files") is False else self._pool.submit(self._all_file_inputs)
+        frames = frames_job.result()
+        info = probe or info_job.result()
+        try:
+            main_visible = visible_job.result()
+        except Exception:
+            main_visible = None
+        try:
+            files = files_job.result() if files_job else []
+        except Exception:
+            files = []
+        previous = self.last
+        self.last = {}
+        new_node_map = {}
+        used_ids = set()
+        seen_raw = set()
+        lines = []
+        text = []
+
+        def flush():
+            if text:
+                lines.append(" ".join(text))
+                text.clear()
+
+        for frame in frames:
+            by_id = {n["nodeId"]: n for n in frame["nodes"]}
+            frame_session = frame.get("session_id")
+            visible = frame.get("visible") if "visible" in frame else main_visible
+            start = len(lines)
+
+            def walk(n, inside):
+                if not n:
+                    return
+                role = ax.val(n.get("role"))
+                role = "" if role is None else str(role)
+                name = ax.norm(ax.val(n.get("name")))
+                kids = n.get("childIds") or []
+                if n.get("ignored"):
+                    for c in kids:
+                        walk(by_id.get(c), inside)
+                    return
+                if role == "StaticText":
+                    t = ax.fold(name)
+                    if t and t not in inside and (visible is None or t in visible):
+                        text.append(name)
+                    return
+                if role == "heading" and name:
+                    flush()
+                    lines.append(f"## {name}")
+                    for c in kids:
+                        walk(by_id.get(c), ax.fold(name))
+                    return
+                raw_id = n.get("backendDOMNodeId")
+                focusable = (
+                    ax.prop(n, "focusable") and role != "RootWebArea" and (name or ax.val(n.get("value")) or ax.prop(n, "editable"))
+                )
+                if not raw_id or not (role in ax.CONTROLS or focusable):
+                    if role not in ax.BLOCKS:
+                        for c in kids:
+                            walk(by_id.get(c), inside)
+                        return
+                    flush()
+                    for c in kids:
+                        walk(by_id.get(c), inside)
+                    return flush()
+                flush()
+                if lines and lines[-1].lower() == name.lower():
+                    lines.pop()
+                value = ax.norm(ax.val(n.get("value")))
+                checked, expanded = ax.prop(n, "checked"), ax.prop(n, "expanded")
+                states = [
+                    s
+                    for s in [
+                        "" if checked is None else "unchecked" if checked == "false" else "checked",
+                        "" if expanded is None else "expanded" if expanded else "collapsed",
+                        "selected" if ax.prop(n, "selected") else "",
+                        "disabled" if ax.prop(n, "disabled") and not ax.prop(n, "focusable") else "",
+                        "focused" if ax.prop(n, "focused") else "",
+                    ]
+                    if s
+                ]
+                popup = next((c for c in map(by_id.get, kids) if c and ax.val(c.get("role")) == "MenuListPopup"), None)
+                options = []
+
+                def collect(c):
+                    if not c:
+                        return
+                    if ax.val(c.get("role")) == "option":
+                        options.append(ax.norm(ax.val(c.get("name"))))
+                    else:
+                        for k in c.get("childIds") or []:
+                            collect(by_id.get(k))
+
+                collect(popup)
+                shown = (
+                    "select"
+                    if popup
+                    else "file"
+                    if role == "button" and value
+                    else "textbox"
+                    if role == "generic" and ax.prop(n, "editable")
+                    else role
+                )
+                pid = self._alloc_id(frame_session, raw_id, used_ids)
+                new_node_map[pid] = (frame_session, raw_id)
+                seen_raw.add((frame_session, raw_id))
+                self.last[pid] = (shown, name)
+                more = f" | … {len(options) - 5} more" if len(options) > 5 else ""
+                lines.append(
+                    ("*" if previous and pid not in previous else "")
+                    + f"[{pid}] {shown}"
+                    + (f' "{ax.clip(name, 150)}"' if name else "")
+                    + (f" = {ax.quote(ax.clip(value, 100))}" if value else "")
+                    + (" " + " ".join(states) if states else "")
+                    + ("  options: " + " | ".join(options[:5]) + more if options else "")
+                )
+                if popup or role in ax.NATIVE_INPUTS:
+                    return
+                inside = ax.fold(f"{inside} {ax.clip(name, 150)} {value}")
+                for c in kids:
+                    walk(by_id.get(c), inside)
+                flush()
+
+            walk(frame["nodes"][0] if frame["nodes"] else None, "")
+            flush()
+            if frame["url"] and len(lines) > start:
+                lines.insert(start, f'--- frame {frame["url"]} ---')
+
+        hidden = []
+        for f_session, f in files:
+            raw_id = f["backendNodeId"]
+            if (f_session, raw_id) in seen_raw:
+                continue
+            attrs = f.get("attributes") or []
+
+            def at(k):
+                return next((attrs[i] for i in range(1, len(attrs), 2) if attrs[i - 1] == k), None)
+
+            name = next((v for v in (at("aria-label"), at("name"), at("id")) if v is not None), "")
+            pid = self._alloc_id(f_session, raw_id, used_ids)
+            new_node_map[pid] = (f_session, raw_id)
+            seen_raw.add((f_session, raw_id))
+            self.last[pid] = ("file", name)
+            hidden.append(f'[{pid}] file "{name}" (hidden)')
+        lines[:0] = hidden
+
+        with self._lock:
+            self._node_map = new_node_map
+
+        pending = settled["pending"]
+        header = (
+            f'[state] {info["title"]} | {info["url"]}' + (f" | loading: {pending}" if pending else "") + self._flush_dialogs()
+        )
+
+        def fit(src, budget):
+            size = 0
+            for i, line in enumerate(src):
+                size += len(line) + 1
+                if size > budget:
+                    return i
+            return len(src)
+
+        failed = self._nav_error(info["url"])
+        body = lines or [
+            f"(the page did not load: {failed})"
+            if failed
+            else "(nothing in the accessibility tree: the page is blank, or a popup, often in a cross-origin iframe, hides it; screenshot() to see it)"
+        ]
+        if fit(lines, max) < len(lines):
+            head = fit(lines, max * 0.8)
+            tail = fit(lines[::-1], max * 0.2)
+            body = [
+                *lines[:head],
+                f"... {len(lines) - head - tail} lines cut here (bu.state(max=30000) or js(...))",
+                *lines[len(lines) - tail :],
+            ]
+        out = ax.well_formed(f"{header}\n" + "\n".join(body) + "\n[/state]")
+        self.log(out)
+        return ax.Printed(out)
+
+    def _on_node(self, id, fn, argument=None):
+        session_id, backend_id = self._resolve_target(id)
+        obj = self.cdp("DOM.resolveNode", session_id=session_id, backendNodeId=backend_id)["object"]
+        if not obj.get("objectId"):
+            raise RuntimeError("Node unavailable.")
+        try:
+            r = self.cdp(
+                "Runtime.callFunctionOn",
+                session_id=session_id,
+                objectId=obj["objectId"],
+                functionDeclaration=fn,
+                arguments=[{} if argument is None else {"value": argument}],
+                returnByValue=True,
+                awaitPromise=True,
+            )
+            if r.get("exceptionDetails"):
+                d = (r["exceptionDetails"].get("exception") or {}).get("description")
+                raise RuntimeError(("Node operation failed." if d is None else d).split("\n    at ")[0])
+            return (r.get("result") or {}).get("value")
+        finally:
+            try:
+                self.cdp("Runtime.releaseObject", session_id=session_id, objectId=obj["objectId"])
+            except Exception:
+                pass
+
+    def _point_local(self, id, session_id, backend_id, editable_cover=False):
+        try:
+            self.cdp("DOM.scrollIntoViewIfNeeded", session_id=session_id, backendNodeId=backend_id)
+        except Exception:
+            pass
+        p = self._on_node(id, ax.POINT_JS, editable_cover)
+        if not p["covered"]:
+            return p
+        try:
+            self._on_node(id, ax.CENTER_JS)
+            p = self._on_node(id, ax.POINT_JS, editable_cover)
+        except Exception:
+            pass
+        if not p["covered"]:
+            return p
+        try:
+            hit = self.cdp("DOM.getNodeForLocation", session_id=session_id, x=math.floor(p["x"] + 0.5), y=math.floor(p["y"] + 0.5))
+        except Exception:
+            hit = None
+        try:
+            tree = self.cdp("Accessibility.getPartialAXTree", session_id=session_id, backendNodeId=hit["backendNodeId"]) if hit else None
+        except Exception:
+            tree = None
+        nodes = (tree or {}).get("nodes") or []
+        by_id = {a["nodeId"]: a for a in nodes}
+        top = next((a for a in nodes if hit and a.get("backendDOMNodeId") == hit.get("backendNodeId")), None)
+        n = top
+        while (
+            n
+            and ax.val(n.get("role")) != "RootWebArea"
+            and (n.get("ignored") or not (ax.norm(ax.val(n.get("name"))) or "dialog" in str(ax.val(n.get("role")))))
+        ):
+            n = by_id.get(n["parentId"]) if n.get("parentId") else None
+
+        def text(x):
+            x = x or {}
+            first = next((c for c in map(by_id.get, x.get("childIds") or []) if c and ax.val(c.get("role")) == "StaticText"), {})
+            return ax.norm(ax.val(x.get("name"))) or ax.norm(ax.val(first.get("name")))
+
+        if not n or ax.val(n.get("role")) == "RootWebArea":
+            n = top
+        who = (
+            f'[{n.get("backendDOMNodeId")}] {ax.val(n.get("role"))} "{ax.clip(text(n), 60)}"'
+            if n
+            else f'[{hit["backendNodeId"]}]'
+            if hit
+            else "another element"
+        )
+        raise RuntimeError(f"Target covered by {who}; nothing was clicked")
+
+    def _point(self, id, editable_cover=False):
+        session_id, backend_id = self._resolve_target(id)
+        is_child = session_id is not None and session_id != self._main_session() and self._tab is not None
+        if is_child:
+            self._tab._scroll_ancestors(session_id)
+        try:
+            p = self._point_local(id, session_id, backend_id, editable_cover)
+        except RuntimeError:
+            drawn = self._on_node(id, DRAWN_JS)
+            if not drawn:
+                raise
+            p = drawn
+        if is_child:
+            tx, ty = self._tab._translate_point(session_id, p["x"], p["y"])
+            return {**p, "x": tx, "y": ty}
+        return p
+
+    def _click_at_target(self, x, y, is_child=False):
+        if is_child:
+            with contextlib.suppress(Exception):
+                self.cdp("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y, _response_timeout=2)
+        self._click_at(x, y)
+
+    def click(self, id):
+        session_id, _ = self._resolve_target(id)
+        is_child = session_id is not None and session_id != self._main_session()
+
+        def body():
+            p = self._point(id)
+            self._click_at_target(p["x"], p["y"], is_child=is_child)
+            return ""
+
+        return self._act("click", id, body)
+
+    def type(self, id, text, enter=False):
+        if not isinstance(text, str):
+            raise TypeError("type needs a string.")
+        session_id, backend_id = self._resolve_target(id)
+        is_child = session_id is not None and session_id != self._main_session()
+
+        def body():
+            kind = self._on_node(id, ax.KIND_JS)
+            if kind["tag"] == "SELECT":
+                return f" = {ax.quote(self._on_node(id, ax.SELECT_JS, text))}"
+            if kind["tag"] == "INPUT" and kind["type"] in ("date", "time", "datetime-local", "month", "week"):
+                self._on_node(id, ax.DATE_JS, text)
+                return f" = {ax.quote(text)}"
+            p = self._point(id, True)
+            self._click_at_target(p["x"], p["y"], is_child=is_child)
+            try:
+                moved = bool(self._on_node(id, ax.MOVED_JS))
+            except Exception:
+                moved = False
+            if not moved:
+                try:
+                    self.cdp("DOM.focus", session_id=session_id, backendNodeId=backend_id)
+                except Exception:
+                    pass
+            a = {"key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2}
+            self.cdp("Input.dispatchKeyEvent", type="rawKeyDown", **a, commands=["selectAll"])
+            self.cdp("Input.dispatchKeyEvent", type="keyUp", **a)
+            if text == "":
+                self._key("Backspace", 8)
+            else:
+                *chars, last = text
+                if chars:
+                    self.cdp("Input.insertText", text="".join(chars))
+                self.cdp("Input.dispatchKeyEvent", type="keyDown", key=last, text=last)
+                self.cdp("Input.dispatchKeyEvent", type="keyUp", key=last)
+            try:
+                actual = self._evaluate(ax.ACTIVE_VALUE_JS, session_id=session_id) if moved else self._on_node(id, ax.VALUE_JS)
+            except Exception:
+                actual = None
+            if enter:
+                self._key("Enter", 13, "\r")
+            secret = kind["tag"] == "INPUT" and kind["type"] == "password"
+            shown = (lambda v: f"<{len(v)} characters, hidden>") if secret else (lambda v: ax.quote(ax.clip(v, 60)))
+            return (
+                f" = {shown(text)}"
+                + (" (into the focused overlay input)" if moved else "")
+                + (f" (field now shows {shown(actual)})" if actual is not None and actual != text else "")
+                + (" +Enter" if enter else "")
+            )
+
+        return self._act("type", id, body)
 
     def close(self):
         with self._lock:
@@ -1127,6 +1947,9 @@ class Tab:
         self.helpers = router.helpers
         self.ws_url = ws_url
         self.frame_ids = {target} if target else set()
+        self._child_sessions = {}
+        self._child_seq = 0
+        self._needs_oopif_scan = False
         self.ax_queue = deque(maxlen=ax.EVENT_BUFFER)
         self.network_entries = {}
         self.download_entries = {}
@@ -1162,8 +1985,248 @@ class Tab:
         self._viewport = None
         self._emulation.clear()
         self.router.unregister(self.session)
+        with self.lock:
+            for info in self._child_sessions.values():
+                info["init_done"].set()
+            self._child_sessions.clear()
+            self.frame_ids = {self.target} if self.target else set()
+            helpers = self._ax
+        if helpers is not None and hasattr(helpers, "clear_sessions"):
+            helpers.clear_sessions()
         self.session, self.ended, self.inflight = session, False, {}
+        self._needs_oopif_scan = True
         self.router.register(self)
+
+    def child_depth(self, session_id):
+        with self.lock:
+            if session_id == self.session:
+                return 0
+            info = self._child_sessions.get(session_id)
+            return info["depth"] if info is not None else 0
+
+    def on_child_attached(self, child_session, parent_session, target_id, url, depth):
+        with self.lock:
+            if child_session in self._child_sessions:
+                return
+            self._child_seq += 1
+            self._child_sessions[child_session] = {
+                "session_id": child_session,
+                "parent_session": parent_session,
+                "target_id": target_id,
+                "url": url,
+                "depth": depth,
+                "order": self._child_seq,
+                "init_done": threading.Event(),
+            }
+            if isinstance(target_id, str) and target_id:
+                self.frame_ids.add(target_id)
+
+    def _attach_oopif_frame(self, parent_session, frame_id, url=""):
+        if not isinstance(frame_id, str) or not frame_id:
+            return None
+        with self.lock:
+            for existing_sid, info in self._child_sessions.items():
+                if info.get("target_id") == frame_id:
+                    return existing_sid
+            depth = self.child_depth(parent_session) + 1
+        if depth > MAX_IFRAME_DEPTH:
+            return None
+        try:
+            attached = self.helpers.cdp(
+                "Target.attachToTarget",
+                targetId=frame_id,
+                flatten=True,
+                _response_timeout=CHILD_INIT_TIMEOUT,
+            )
+        except Exception:
+            return None
+        child_session = attached.get("sessionId") if isinstance(attached, dict) else None
+        if not isinstance(child_session, str) or not child_session:
+            return None
+        self.on_child_attached(child_session, parent_session, frame_id, url, depth)
+        self.router.register_child(child_session, self)
+        self._init_child_session(child_session, depth)
+        return child_session
+
+    def on_frame_removed(self, frame_id):
+        with self.lock:
+            matches = [sid for sid, info in self._child_sessions.items() if info.get("target_id") == frame_id]
+        removed = set()
+        for sid in matches:
+            removed.update(self.on_child_detached(sid))
+        return removed
+
+    def _discover_child_oopifs(self, parent_session):
+        depth = self.child_depth(parent_session) + 1
+        if depth > MAX_IFRAME_DEPTH:
+            return
+        try:
+            targets = self.helpers.cdp("Target.getTargets", _response_timeout=CHILD_INIT_TIMEOUT).get("targetInfos") or []
+        except Exception:
+            return
+        with self.lock:
+            known = {info.get("target_id") for info in self._child_sessions.values() if info.get("target_id")}
+        for info in targets:
+            if info.get("type") != "iframe":
+                continue
+            tid = info.get("targetId")
+            if not isinstance(tid, str) or not tid or tid in known:
+                continue
+            try:
+                owner = self._raw("DOM.getFrameOwner", {"frameId": tid, "_response_timeout": CHILD_INIT_TIMEOUT}, session_id=parent_session)
+            except Exception:
+                continue
+            if not owner.get("backendNodeId"):
+                continue
+            known.add(tid)
+            self._attach_oopif_frame(parent_session, tid, url=info.get("url") or "")
+
+    def _init_child_session(self, child_session, depth):
+        with self.lock:
+            info = self._child_sessions.get(child_session)
+        if info is None:
+            return
+        init_done = info["init_done"]
+        try:
+            # external: browser_harness 0.1.16 strips session_id on Target.* calls, so nested OOPIFs attach via
+            # Page.frameDetached(reason="swap") and DOM.getFrameOwner-verified discovery rather than session-level Target.setAutoAttach.
+            for domain in CHILD_DOMAINS:
+                self.helpers.cdp(domain + ".enable", session_id=child_session, _response_timeout=CHILD_INIT_TIMEOUT)
+            if depth < MAX_IFRAME_DEPTH:
+                self._discover_child_oopifs(child_session)
+        except Exception as error:
+            if SESSION_ENDED in str(error):
+                removed = self.on_child_detached(child_session)
+                for sid in removed:
+                    self.router.unregister_child(sid)
+        finally:
+            init_done.set()
+
+    def on_child_detached(self, child_session):
+        removed = set()
+        with self.lock:
+            queue = [child_session]
+            while queue:
+                sid = queue.pop()
+                if sid in removed:
+                    continue
+                info = self._child_sessions.pop(sid, None)
+                if info is not None:
+                    info["init_done"].set()
+                    removed.add(sid)
+                    for child_sid, child_info in list(self._child_sessions.items()):
+                        if child_info["parent_session"] == sid:
+                            queue.append(child_sid)
+            if removed:
+                for key in [k for k in self.inflight if isinstance(k, tuple) and k[0] in removed]:
+                    self.inflight.pop(key, None)
+            helpers = self._ax
+        if removed and helpers is not None and hasattr(helpers, "on_child_detached"):
+            helpers.on_child_detached(removed)
+        return removed
+
+    def child_sessions_snapshot(self):
+        with self.lock:
+            items = list(self._child_sessions.values())
+        items.sort(key=lambda item: (item["depth"], item["order"]))
+        return items
+
+    def has_child_sessions(self):
+        with self.lock:
+            return bool(self._child_sessions)
+
+    def owned_sessions(self):
+        with self.lock:
+            return [self.session, *self._child_sessions.keys()]
+
+    def is_owned_session(self, session_id):
+        if session_id == self.session:
+            return True
+        with self.lock:
+            return session_id in self._child_sessions
+
+    def _ancestor_chain(self, session_id):
+        """Return [(parent_session, child_frame_id), ...] walking from session_id up to self.session."""
+        chain = []
+        seen = set()
+        current = session_id
+        with self.lock:
+            while current and current != self.session and current not in seen:
+                seen.add(current)
+                info = self._child_sessions.get(current)
+                if info is None:
+                    break
+                parent = info["parent_session"]
+                frame_id = info["target_id"]
+                chain.append((parent, frame_id))
+                current = parent
+        return chain
+
+    def _resolve_node(self, id):
+        helpers = self._ax
+        if helpers is not None and hasattr(helpers, "_resolve_target"):
+            session_id, backend_id = helpers._resolve_target(id)
+            return (session_id or self.session, backend_id)
+        return (self.session, id)
+
+    def _scroll_ancestors(self, session_id):
+        chain = self._ancestor_chain(session_id)
+        for parent_session, frame_id in reversed(chain):
+            if not frame_id:
+                continue
+            with contextlib.suppress(Exception):
+                owner = self._raw("DOM.getFrameOwner", {"frameId": frame_id}, session_id=parent_session)
+                owner_backend_id = owner.get("backendNodeId")
+                if owner_backend_id:
+                    self._raw("DOM.scrollIntoViewIfNeeded", {"backendNodeId": owner_backend_id}, session_id=parent_session)
+                    self._raw(
+                        "Runtime.evaluate",
+                        {
+                            "expression": "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+                            "awaitPromise": True,
+                            "_response_timeout": 1.0,
+                        },
+                        session_id=parent_session,
+                    )
+
+    def _frame_owner_box(self, parent_session, frame_id):
+        owner = self._raw("DOM.getFrameOwner", {"frameId": frame_id}, session_id=parent_session)
+        owner_backend_id = owner.get("backendNodeId")
+        if not owner_backend_id:
+            raise RuntimeError(f"Frame owner unavailable for {frame_id}")
+        content = None
+        with contextlib.suppress(Exception):
+            model = self._raw("DOM.getBoxModel", {"backendNodeId": owner_backend_id}, session_id=parent_session).get("model") or {}
+            content = model.get("content")
+        if content and len(content) >= 8:
+            xs, ys = content[::2], content[1::2]
+            return min(xs), min(ys), max(xs), max(ys)
+        quads = self._raw("DOM.getContentQuads", {"backendNodeId": owner_backend_id}, session_id=parent_session).get("quads")
+        if not quads:
+            raise RuntimeError("Target frame is hidden or has zero size")
+        xs = [x for quad in quads for x in quad[::2]]
+        ys = [y for quad in quads for y in quad[1::2]]
+        return min(xs), min(ys), max(xs), max(ys)
+
+    def _translate_point(self, session_id, x, y):
+        px, py = float(x), float(y)
+        for parent_session, frame_id in self._ancestor_chain(session_id):
+            ox1, oy1, _, _ = self._frame_owner_box(parent_session, frame_id)
+            px += ox1
+            py += oy1
+        return px, py
+
+    def _translate_box(self, session_id, x1, y1, x2, y2):
+        left, top, right, bottom = float(x1), float(y1), float(x2), float(y2)
+        for parent_session, frame_id in self._ancestor_chain(session_id):
+            ox1, oy1, ox2, oy2 = self._frame_owner_box(parent_session, frame_id)
+            left = max(left + ox1, ox1)
+            top = max(top + oy1, oy1)
+            right = min(right + ox1, ox2)
+            bottom = min(bottom + oy1, oy2)
+            if right <= left or bottom <= top:
+                raise RuntimeError("Target is outside the visible page")
+        return left, top, right, bottom
 
     def overrides(self):
         """What this worker holds on the tab and a new session starts without."""
@@ -1183,26 +2246,35 @@ class Tab:
 
     def on_event(self, event):
         method, params = event.get("method", ""), event.get("params") or {}
+        event_session = event.get("session_id") or self.session
         discovered_frame = None
         if method in ("Browser.downloadWillBegin", "Browser.downloadProgress", "Page.downloadWillBegin", "Page.downloadProgress"):
             return self._on_download_event(method, params)
         with self.lock:
             frame_id = params.get("frameId")
             if not frame_id and method == "Page.frameNavigated" and isinstance(params.get("frame"), dict):
-                frame_id = params["frame"].get("id")
+                frame = params["frame"]
+                frame_id = frame.get("id")
+                child = self._child_sessions.get(event_session)
+                if child is not None and not frame.get("parentId"):
+                    if frame.get("url"):
+                        child["url"] = frame["url"]
+                    if isinstance(frame_id, str) and frame_id:
+                        child["target_id"] = frame_id
             if isinstance(frame_id, str) and frame_id and frame_id not in self.frame_ids:
                 self.frame_ids.add(frame_id)
                 discovered_frame = frame_id
             if method == "Page.javascriptDialogOpening":
-                result = self._prepare_dialog(params)
+                result = self._prepare_dialog(params, session_id=event_session)
             else:
                 if method.startswith("Network."):
                     apply_network_event(self.network_entries, event)
                     rid = params.get("requestId")
+                    key = (event_session, rid)
                     if method == "Network.requestWillBeSent" and params.get("type") not in ("WebSocket", "EventSource", "Media", "Ping", "Manifest"):
-                        self.inflight[rid] = time.monotonic()
+                        self.inflight[key] = time.monotonic()
                     elif method in ("Network.loadingFinished", "Network.loadingFailed"):
-                        self.inflight.pop(rid, None)
+                        self.inflight.pop(key, None)
                     self.last_net = time.monotonic()
                 self.ax_queue.append(event)
                 helpers = self._ax
@@ -1293,16 +2365,17 @@ class Tab:
                     shutil.move(str(src), str(dest))
             return str(dest)
 
-    def _prepare_dialog(self, params):
+    def _prepare_dialog(self, params, session_id=None):
         kind = params.get("type")
         accept = kind in ("alert", "beforeunload") or self.dialog_accept
         self.dialog_reports.append(f"[dialog {kind}] {ax.quote(ax.clip(params.get('message', ''), 300))} ({'accepted' if accept else 'dismissed'})")
         prompt_text = params.get("defaultPrompt", "")
-        return ("dialog", lambda: self._handle_dialog(accept, prompt_text))
+        target_session = session_id or self.session
+        return ("dialog", lambda: self._handle_dialog(accept, prompt_text, target_session))
 
-    def _handle_dialog(self, accept, prompt_text):
+    def _handle_dialog(self, accept, prompt_text, session_id=None):
         try:
-            self.helpers.cdp("Page.handleJavaScriptDialog", session_id=self.session, accept=accept,
+            self.helpers.cdp("Page.handleJavaScriptDialog", session_id=session_id or self.session, accept=accept,
                              promptText=prompt_text, _response_timeout=5)
         except Exception:
             pass
@@ -1326,7 +2399,7 @@ class Tab:
             self._original_send = self.helpers._send
             self.helpers._send = self._ipc
             try:
-                return _TabAxHelpers(cdp, log, on_event)
+                return _TabAxHelpers(cdp, log, on_event, tab=self)
             finally:
                 self.helpers._send = self._original_send
 
@@ -1339,7 +2412,7 @@ class Tab:
 
     # --- CDP ---
 
-    def _raw(self, method, params):
+    def _raw(self, method, params, session_id=None):
         chosen = params.pop("_response_timeout", None)
         if method == "Target.getTargetInfo":
             try:
@@ -1349,19 +2422,22 @@ class Tab:
                 if formatted != str(error):
                     raise RuntimeError(formatted) from None
                 raise
+        target_session = session_id or self.session
+        is_main = target_session == self.session
         # The host kills the worker a moment after the cell's time: a call that ends first keeps the variables and says why.
         timeout = min(chosen or PAGE_TIMEOUT, max(1.0, self.deadline - time.monotonic()))
         try:
-            return self.helpers.cdp(method, session_id=self.session, _response_timeout=timeout, **params)
+            return self.helpers.cdp(method, session_id=target_session, _response_timeout=timeout, **params)
         except RuntimeError as error:
             raw_text = str(error)
             formatted = _format_cdp_error(error)
-            self.ended = self.ended or SESSION_ENDED in raw_text or SESSION_ENDED in formatted
+            if is_main:
+                self.ended = self.ended or SESSION_ENDED in raw_text or SESSION_ENDED in formatted
             if formatted != raw_text:
                 raise RuntimeError(formatted) from None
             raise
         except TimeoutError:
-            if timeout == chosen:
+            if timeout == chosen or not is_main:
                 raise
             freed = free_tab(self.helpers.cdp, self.session)
             if freed == "stopped":
@@ -1379,18 +2455,23 @@ class Tab:
 
     def _ax_cdp(self, method, session_id=None, **params):
         self._guard(method)
+        target_session = self.session
+        if session_id is not None:
+            if not self.is_owned_session(session_id):
+                raise RuntimeError(f"Session {session_id} is not attached to this tab")
+            target_session = session_id
         if method in AX_MUTATING_METHODS:
             self.effect = True
         if method == "Runtime.callFunctionOn" and params.get("functionDeclaration") in AX_MUTATING_SCRIPTS:
             try:
-                result = self._raw(method, params)
+                result = self._raw(method, params, session_id=target_session)
             except BaseException:
                 self.effect = True
                 raise
             if not (isinstance(result, dict) and result.get("exceptionDetails")):
                 self.effect = True
             return result
-        return self._raw(method, params)
+        return self._raw(method, params, session_id=target_session)
 
     def cdp(self, method, session_id=None, **params):
         """The cell's CDP handle. The session is always the owned tab's, whatever the cell passes."""
@@ -1557,7 +2638,13 @@ class Tab:
             files = [os.path.abspath(p) for p in paths]
             if not files or not all(os.path.isfile(p) for p in files):
                 raise ValueError("upload(id, path, ...) needs existing files")
-            tab.cdp("DOM.setFileInputFiles", backendNodeId=id, files=files)
+            session_id, backend_id = tab._resolve_node(id)
+            if session_id == tab.session:
+                tab.cdp("DOM.setFileInputFiles", backendNodeId=backend_id, files=files)
+            else:
+                tab.effect = True
+                tab._wait_again()
+                tab._raw("DOM.setFileInputFiles", {"backendNodeId": backend_id, "files": files}, session_id=session_id)
             tab._acted()
             print(f"[ok] upload [{id}] {len(files)} file(s)")
             return ax.Printed("upload")
@@ -1925,8 +3012,8 @@ class Tab:
                 "trace_start": trace_start, "trace_stop": trace_stop, "trace_status": trace_status,
                 "resize": resize, "emulate": emulate, "screenshot": screenshot, "pdf": pdf}
 
-    def _read(self, method, **params):
-        return self._raw(method, params)
+    def _read(self, method, session_id=None, **params):
+        return self._raw(method, params, session_id=session_id)
 
     def _webmcp_list(self, quiet=False):
         try:
@@ -2142,14 +3229,18 @@ class Tab:
     def _element_box(self, id=None, selector=None):
         """The page rectangle the screen shows for the element: its content quads, limited to the visible area."""
         detached_msg = (
-            f"Element [{id}] is detached or could not be resolved; run state() for a fresh ID, or use screenshot(full=True) for cross-site iframes"
+            f"Element [{id}] is detached or could not be resolved; run state() for a fresh ID, or use screenshot(full=True)"
             if id is not None
             else f"Element matching selector: {selector} is detached; retry or run state() to inspect the page"
         )
         hidden_msg = "Target is hidden or has zero size"
+        target_session = self.session
         if id is not None:
+            target_session, backend_id = self._resolve_node(id)
+            if target_session != self.session:
+                self._scroll_ancestors(target_session)
             try:
-                resolved = self._read("DOM.resolveNode", backendNodeId=id)
+                resolved = self._read("DOM.resolveNode", session_id=target_session, backendNodeId=backend_id)
             except RuntimeError as error:
                 if _CDP_DETACHED_NODE.search(str(error)):
                     raise RuntimeError(detached_msg) from None
@@ -2166,11 +3257,11 @@ class Tab:
             if not object_id:
                 raise RuntimeError(
                     f"No element matches selector: {selector} (selector searches only the top document; "
-                    "run state() and use screenshot(id=...) for same-origin iframes, or screenshot(full=True) for cross-site iframes)"
+                    "run state() and use screenshot(id=...) for elements inside iframes, or screenshot(full=True))"
                 )
         try:
-            self._read("DOM.scrollIntoViewIfNeeded", objectId=object_id)
-            quads = self._read("DOM.getContentQuads", objectId=object_id).get("quads")
+            self._read("DOM.scrollIntoViewIfNeeded", session_id=target_session, objectId=object_id)
+            quads = self._read("DOM.getContentQuads", session_id=target_session, objectId=object_id).get("quads")
         except RuntimeError as error:
             message = str(error)
             if _CDP_NO_LAYOUT.search(message):
@@ -2180,16 +3271,19 @@ class Tab:
             raise
         finally:
             with contextlib.suppress(Exception):
-                self._read("Runtime.releaseObject", objectId=object_id)
+                self._read("Runtime.releaseObject", session_id=target_session, objectId=object_id)
         if not quads:
             raise RuntimeError(hidden_msg)
         xs, ys = [x for quad in quads for x in quad[::2]], [y for quad in quads for y in quad[1::2]]
         if not xs or not ys or max(xs) <= min(xs) or max(ys) <= min(ys):
             raise RuntimeError(hidden_msg)
+        box_left, box_top, box_right, box_bottom = min(xs), min(ys), max(xs), max(ys)
+        if target_session != self.session:
+            box_left, box_top, box_right, box_bottom = self._translate_box(target_session, box_left, box_top, box_right, box_bottom)
         view = self._read("Page.getLayoutMetrics")["cssVisualViewport"]
-        left, top = max(min(xs), view["offsetX"]), max(min(ys), view["offsetY"])
-        width = min(max(xs), view["offsetX"] + view["clientWidth"]) - left
-        height = min(max(ys), view["offsetY"] + view["clientHeight"]) - top
+        left, top = max(box_left, view["offsetX"]), max(box_top, view["offsetY"])
+        width = min(box_right, view["offsetX"] + view["clientWidth"]) - left
+        height = min(box_bottom, view["offsetY"] + view["clientHeight"]) - top
         if width <= 0 or height <= 0:
             raise RuntimeError("Target is outside the visible page")
         return left - view["offsetX"] + view["pageX"], top - view["offsetY"] + view["pageY"], width, height
@@ -2531,10 +3625,15 @@ class Tab:
                 finally:
                     self.router.unregister(self.session)
                     with self.lock:
+                        for info in self._child_sessions.values():
+                            info["init_done"].set()
+                        self._child_sessions.clear()
                         helpers, self._ax = self._ax, None
                         self.ax_queue.clear()
                     try:
                         if helpers is not None:
+                            if hasattr(helpers, "clear_sessions"):
+                                helpers.clear_sessions()
                             close = getattr(helpers, "close", None)
                             if callable(close):
                                 close()

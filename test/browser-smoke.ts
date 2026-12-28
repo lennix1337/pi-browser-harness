@@ -277,11 +277,14 @@ try {
   assert.match(await crashCell('look(selector="#plain")'), /^100,50,255\/0,255\/0$/m, 'a plain element');
   assert.match(await crashCell('look(selector="#inpanel")'), /^50,25,255\/0,255\/0$/m, 'an element in a scaled panel');
   const framedState = await crashCell('print(state(max=8000))');
-  assert.equal(framedState.match(/button "Far"/g)?.length, 1, 'a cross-site frame gives no id, so nothing is measured in another page');
-  for (const name of ['Near', 'Far']) {
-    const id = nodeId(framedState, 'button', name);
-    assert.ok(id, framedState);
-    assert.match(await crashCell(`look(id=${id})`), /^100,50,255\/0,255\/0$/m, `an element in the ${name} iframe`);
+  const farIds = [...framedState.matchAll(/\[(\d+)\] button "Far"/g)].map(m => Number(m[1]));
+  assert.equal(farIds.length, 2, 'both same-site and cross-site frames expose their button with distinct ids');
+  assert.notEqual(farIds[0], farIds[1], 'cross-site frame id does not collide with same-site frame id');
+  const nearId = nodeId(framedState, 'button', 'Near');
+  assert.ok(nearId, framedState);
+  assert.match(await crashCell(`look(id=${nearId})`), /^100,50,255\/0,255\/0$/m, 'an element in the Near iframe');
+  for (const [index, id] of farIds.entries()) {
+    assert.match(await crashCell(`look(id=${id})`), /^100,50,255\/0,255\/0$/m, `an element in Far iframe #${index + 1}`);
   }
   framed.closeAllConnections();
   framed.close();

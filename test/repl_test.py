@@ -2562,5 +2562,220 @@ class Tracing(unittest.TestCase):
         self.assertIsNone(router.get(tab.session))
 
 
+class OopifRouting(unittest.TestCase):
+    def _make_real_ax_tab(self):
+        harness = Harness(self)
+        router = repl.Router(min_interval=0)
+        tab = repl.Tab(router, ENDPOINT, "owned-target", "owned-session")
+        self.addCleanup(tab.close)
+        return harness, router, tab
+
+    def test_router_attaches_iframe_only_enables_domains_caps_depth_and_detaches_cascading(self):
+        harness, router, tab = self._make_real_ax_tab()
+        harness.events.extend([
+            {
+                "method": "Target.attachedToTarget",
+                "session_id": "owned-session",
+                "params": {"sessionId": "sw-1", "targetInfo": {"targetId": "sw-t", "type": "service_worker", "url": "https://a.test/sw.js"}},
+            },
+            {
+                "method": "Target.attachedToTarget",
+                "session_id": "owned-session",
+                "params": {"sessionId": "child-1", "targetInfo": {"targetId": "frame-1", "type": "iframe", "url": "https://pay.test/form"}},
+            },
+            {
+                "method": "Target.attachedToTarget",
+                "session_id": "child-1",
+                "params": {"sessionId": "child-2", "targetInfo": {"targetId": "frame-2", "type": "iframe", "url": "https://nested.test/w"}},
+            },
+        ])
+        router.pump()
+        self.assertIsNone(router.get("sw-1"), "service_worker targets are ignored")
+        self.assertIs(router.get("child-1"), tab)
+        self.assertIs(router.get("child-2"), tab)
+        self.assertEqual(router.snapshot(), [tab], "snapshot returns unique top-level tabs only")
+        for sid in ("child-1", "child-2"):
+            enabled = {m for m, s, _ in harness.calls if s == sid}
+            self.assertTrue({"Page.enable", "Network.enable", "DOM.enable", "Runtime.enable"} <= enabled)
+
+        # Depth limit: attaching beyond MAX_IFRAME_DEPTH detaches excess child instead of registering it.
+        parent = "child-2"
+        for d in range(3, repl.MAX_IFRAME_DEPTH + 1):
+            sid = f"child-{d}"
+            harness.events.append({
+                "method": "Target.attachedToTarget",
+                "session_id": parent,
+                "params": {"sessionId": sid, "targetInfo": {"targetId": f"frame-{d}", "type": "iframe", "url": f"https://d{d}.test/"}},
+            })
+            router.pump()
+            self.assertIs(router.get(sid), tab)
+            parent = sid
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": parent,
+            "params": {"sessionId": "too-deep", "targetInfo": {"targetId": "frame-deep", "type": "iframe", "url": "https://deep.test/"}},
+        })
+        router.pump()
+        self.assertIsNone(router.get("too-deep"))
+        self.assertIn(("Target.detachFromTarget", None, {"sessionId": "too-deep"}), harness.calls)
+
+        # Detaching child-1 cascades to child-2 and deeper descendants.
+        harness.events.append({"method": "Target.detachedFromTarget", "session_id": "owned-session", "params": {"sessionId": "child-1"}})
+        router.pump()
+        self.assertIsNone(router.get("child-1"))
+        self.assertIsNone(router.get("child-2"))
+        self.assertEqual(tab.child_sessions_snapshot(), [])
+
+    def test_join_and_close_clean_up_child_sessions_and_stale_id_mappings(self):
+        harness, router, tab = self._make_real_ax_tab()
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": "owned-session",
+            "params": {"sessionId": "child-1", "targetInfo": {"targetId": "frame-1", "type": "iframe", "url": "https://pay.test/"}},
+        })
+        router.pump()
+        self.assertIs(router.get("child-1"), tab)
+        tab.ax._node_map[1_000_005] = ("child-1", 5)
+        tab.ax.last[1_000_005] = ("button", "Pay")
+
+        tab.join("owned-session-2")
+        self.assertIsNone(router.get("owned-session"))
+        self.assertIsNone(router.get("child-1"))
+        self.assertIs(router.get("owned-session-2"), tab)
+        self.assertEqual(tab.child_sessions_snapshot(), [])
+        self.assertEqual(tab.ax._node_map, {})
+        self.assertEqual(tab.ax.last, {})
+
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": "owned-session-2",
+            "params": {"sessionId": "child-9", "targetInfo": {"targetId": "frame-9", "type": "iframe", "url": "https://pay.test/"}},
+        })
+        router.pump()
+        self.assertIs(router.get("child-9"), tab)
+        tab.close()
+        self.assertIsNone(router.get("owned-session-2"))
+        self.assertIsNone(router.get("child-9"))
+        self.assertEqual(tab.child_sessions_snapshot(), [])
+
+    def test_collision_free_ids_action_routing_coordinate_translation_and_guard(self):
+        import tempfile
+        harness, router, tab = self._make_real_ax_tab()
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": "owned-session",
+            "params": {"sessionId": "child-1", "targetInfo": {"targetId": "frame-1", "type": "iframe", "url": "https://pay.test/"}},
+        })
+        router.pump()
+
+        main_nodes = [
+            {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
+            {"nodeId": "2", "role": {"value": "button"}, "name": {"value": "HostBtn"}, "backendDOMNodeId": 5},
+        ]
+        child_nodes = [
+            {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
+            {"nodeId": "2", "role": {"value": "button"}, "name": {"value": "PayBtn"}, "backendDOMNodeId": 5},
+        ]
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            harness.calls.append((method, session_id, params))
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"url": "http://127.0.0.1:8080/checkout"}}
+            if method == "Page.getFrameTree":
+                if session_id == "child-1":
+                    return {"frameTree": {"frame": {"id": "frame-1", "url": "https://pay.test/"}, "childFrames": []}}
+                return {"frameTree": {"frame": {"id": "owned-target", "url": "http://127.0.0.1:8080/checkout"}, "childFrames": []}}
+            if method == "Accessibility.getFullAXTree":
+                return {"nodes": child_nodes if session_id == "child-1" else main_nodes}
+            if method == "Runtime.evaluate":
+                expr = params.get("expression", "")
+                if "w.__buObs" in expr:
+                    return {"result": {"value": {"idle": 500, "ready": "complete", "url": "http://127.0.0.1:8080/checkout", "title": "Checkout", "n": 1, "doc": 0.1 if session_id != "child-1" else 0.2, "files": False}}}
+                if "createTreeWalker" in expr:
+                    return {"result": {"value": "paybtn" if session_id == "child-1" else "hostbtn"}}
+                return {"result": {"value": None}}
+            if method == "DOM.getFrameOwner":
+                return {"backendNodeId": 77}
+            if method == "DOM.getBoxModel":
+                return {"model": {"content": [100, 200, 400, 200, 400, 500, 100, 500]}}
+            if method == "DOM.resolveNode":
+                return {"object": {"objectId": f"obj-{session_id}-{params.get('backendNodeId')}"}}
+            if method == "DOM.getContentQuads":
+                return {"quads": [[10, 20, 60, 20, 60, 50, 10, 50]]}
+            if method == "Page.getLayoutMetrics":
+                return {"cssVisualViewport": {"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 50, "clientWidth": 800, "clientHeight": 600}}
+            if method == "Runtime.callFunctionOn":
+                return {"result": {"value": {"x": 30, "y": 40, "covered": False}}}
+            return {}
+
+        harness.cdp = fake_cdp
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            st = str(tab.ax.state(max=5000))
+            self.assertIn('[5] button "HostBtn"', st)
+            self.assertIn('--- frame https://pay.test/ ---', st)
+            self.assertIn('[1000005] button "PayBtn"', st)
+            self.assertEqual(tab._resolve_node(5), ("owned-session", 5))
+            self.assertEqual(tab._resolve_node(1_000_005), ("child-1", 5))
+
+            point = tab.ax._point(1_000_005)
+            self.assertEqual((point["x"], point["y"]), (130.0, 240.0))
+
+            box = tab._element_box(id=1_000_005)
+            self.assertEqual(box, (110.0, 270.0, 50.0, 30.0))
+
+            with tempfile.NamedTemporaryFile() as tmp:
+                res = tab.run(f"upload(1000005, {tmp.name!r})")
+                self.assertEqual(res["status"], "ok")
+                upload_calls = [c for c in harness.calls if c[0] == "DOM.setFileInputFiles"]
+                self.assertEqual(len(upload_calls), 1)
+                self.assertEqual(upload_calls[0][1], "child-1")
+                self.assertEqual(upload_calls[0][2]["backendNodeId"], 5)
+
+            # Tab._guard still blocks Target.* (except Target.getTargetInfo) and Browser.* from user cells.
+            for blocked in ("Target.setAutoAttach", "Target.attachToTarget", "Browser.getVersion"):
+                refused = tab.run(f"cdp({blocked!r})")
+                self.assertEqual(refused["status"], "error")
+                self.assertIn("refused", refused["error"])
+
+    def test_probe_and_settle_track_child_mutations_and_network(self):
+        harness, router, tab = self._make_real_ax_tab()
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": "owned-session",
+            "params": {"sessionId": "child-1", "targetInfo": {"targetId": "frame-1", "type": "iframe", "url": "https://pay.test/"}},
+        })
+        router.pump()
+        child_n = [0]
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate":
+                if session_id == "child-1":
+                    return {"result": {"value": {"idle": 500, "ready": "complete", "url": "https://pay.test/", "title": "", "n": child_n[0], "doc": 0.2, "files": False}}}
+                return {"result": {"value": {"idle": 500, "ready": "complete", "url": "http://127.0.0.1/", "title": "Host", "n": 0, "doc": 0.1, "files": False}}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            before = tab.ax._probe()
+            child_n[0] = 1
+            after = tab.ax._probe()
+            self.assertEqual(tab.ax._change(before, after), "page changed")
+
+            # In-flight network request on child-1 is observed via Router -> Tab -> AxHelpers.
+            harness.events.append({
+                "method": "Network.requestWillBeSent",
+                "session_id": "child-1",
+                "params": {"requestId": "child-req-1", "type": "XHR", "request": {"url": "https://pay.test/api", "method": "POST"}},
+            })
+            router.pump()
+            self.assertIn("child-req-1", tab.ax.inflight.get("child-1", {}))
+            harness.events.append({
+                "method": "Network.loadingFinished",
+                "session_id": "child-1",
+                "params": {"requestId": "child-req-1"},
+            })
+            router.pump()
+            self.assertNotIn("child-req-1", tab.ax.inflight.get("child-1", {}))
+
+
 if __name__ == "__main__":
     unittest.main()
