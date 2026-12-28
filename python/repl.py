@@ -37,7 +37,7 @@ NETWORK_HEADER_VALUE_LIMIT = 4096
 NETWORK_BODY_DEFAULT_LIMIT = 65536
 SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key"})
 NETWORK_DETAIL_ONLY_KEYS = frozenset({"requestHeaders", "responseHeaders"})
-DOWNLOAD_STATES = frozenset({"inProgress", "completed", "canceled"})
+DOWNLOAD_STATES = frozenset({"inProgress", "completed", "canceled", "failed"})
 _DOWNLOAD_UNSAFE_CHARS = re.compile(r'[<>:"|?*]')
 _DOWNLOAD_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _DOWNLOAD_FS_LOCK = threading.RLock()
@@ -1261,7 +1261,7 @@ class Tab:
                 if "totalBytes" in params and params["totalBytes"] is not None:
                     entry["totalBytes"] = params["totalBytes"]
                 if state == "completed":
-                    if entry["path"] is not None or guid in self._finalizing_downloads:
+                    if entry["state"] in ("completed", "failed") or entry["path"] is not None or guid in self._finalizing_downloads:
                         return None
                     self._finalizing_downloads.add(guid)
                     suggested = entry["suggestedFilename"]
@@ -1277,9 +1277,14 @@ class Tab:
                 claimed = {e["path"] for e in self.download_entries.values() if e.get("path")}
             final_path = self._finalize_download(guid, suggested, file_path, claimed)
             with self.lock:
-                entry["path"] = final_path
-                entry["state"] = "completed"
-                self.download_reports.append(f"[download completed] {entry['suggestedFilename']} -> {final_path}")
+                if final_path is None:
+                    entry["path"] = None
+                    entry["state"] = "failed"
+                    self.download_reports.append(f"[download failed] {entry['suggestedFilename']}")
+                else:
+                    entry["path"] = final_path
+                    entry["state"] = "completed"
+                    self.download_reports.append(f"[download completed] {entry['suggestedFilename']} -> {final_path}")
         finally:
             with self.lock:
                 self._finalizing_downloads.discard(guid)
@@ -1287,7 +1292,6 @@ class Tab:
     def _finalize_download(self, guid, suggested_filename, file_path=None, claimed=None):
         directory = downloads_dir()
         with _DOWNLOAD_FS_LOCK:
-            dest = _unique_download_path(directory, suggested_filename, claimed=claimed)
             src = None
             if isinstance(file_path, str) and file_path:
                 candidate = Path(file_path)
@@ -1297,7 +1301,10 @@ class Tab:
                 guid_path = directory / guid
                 if guid_path.is_file():
                     src = guid_path
-            if src is not None and src.resolve() != dest.resolve():
+            if src is None:
+                return None
+            dest = _unique_download_path(directory, suggested_filename, claimed=claimed)
+            if src.resolve() != dest.resolve():
                 try:
                     os.replace(src, dest)
                 except OSError:
@@ -1573,29 +1580,36 @@ class Tab:
             print(f"[ok] upload [{id}] {len(files)} file(s)")
             return ax.Printed("upload")
 
+        def _require_download_capture():
+            if tab.away:
+                raise ValueError("this tab is in another PC's browser, which writes downloads to its own disk: local download capture requires a local browser (without host)")
+            if not tab.captures_downloads:
+                raise ValueError("downloads of this browser are left alone: capture requires the browser this package starts, or a tab opened with isolatedContext")
+
         def downloads(state=None):
+            _require_download_capture()
             if state is not None and state not in DOWNLOAD_STATES:
-                raise ValueError("downloads(state=...) must be 'inProgress', 'completed', 'canceled', or None")
+                raise ValueError("downloads(state=...) must be 'inProgress', 'completed', 'canceled', 'failed', or None")
             tab.router.pump()
             with tab.lock:
                 entries = [dict(entry) for entry in tab.download_entries.values() if state is None or entry["state"] == state]
             return entries
 
         def wait_for_download(timeout=30.0, filename=None):
-            if tab.away:
-                raise ValueError("this tab is in another PC's browser, which writes downloads to its own disk: local download capture requires a local browser (without host)")
-            if not tab.captures_downloads:
-                raise ValueError("downloads of this browser are left alone: capture requires the browser this package starts, or a tab opened with isolatedContext")
+            _require_download_capture()
             if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
                 raise ValueError("wait_for_download(timeout=...) must be a positive number")
             if filename is not None and (not isinstance(filename, str) or not filename):
                 raise ValueError("wait_for_download(filename=...) must be a non-empty string")
-            deadline = time.monotonic() + float(timeout)
+            start = time.monotonic()
+            requested_deadline = start + float(timeout)
+            deadline = min(requested_deadline, tab.deadline)
             while True:
                 tab.router.pump()
                 with tab.lock:
                     for guid, entry in tab.download_entries.items():
-                        if entry["state"] != "completed" or guid in tab._waited_downloads:
+                        state = entry["state"]
+                        if state not in ("completed", "canceled", "failed") or guid in tab._waited_downloads:
                             continue
                         if filename is not None:
                             suggested = entry.get("suggestedFilename") or ""
@@ -1603,11 +1617,19 @@ class Tab:
                             if filename not in suggested and filename not in saved:
                                 continue
                         tab._waited_downloads.add(guid)
-                        return dict(entry)
-                if time.monotonic() >= deadline:
+                        if state == "completed":
+                            return dict(entry)
+                        name = entry.get("suggestedFilename") or guid
+                        if state == "canceled":
+                            raise RuntimeError(f"download canceled: {name}")
+                        raise RuntimeError(f"download failed: {name}")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     suffix = f" matching {filename!r}" if filename is not None else ""
+                    if tab.deadline < requested_deadline:
+                        raise TimeoutError(f"wait_for_download timed out at cell deadline{suffix}")
                     raise TimeoutError(f"wait_for_download timed out after {timeout}s{suffix}")
-                time.sleep(0.05)
+                time.sleep(min(0.05, remaining))
 
         def js(expression):
             tab._await_action()
