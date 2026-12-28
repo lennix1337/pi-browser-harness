@@ -268,6 +268,7 @@ class MockTraceSocket:
         data_loss=False,
         omit_stream=False,
         stream_compression=None,
+        read_delay_s=0.0,
     ):
         self.incoming = queue.Queue()
         self.sent = []
@@ -278,6 +279,7 @@ class MockTraceSocket:
         self.data_loss = data_loss
         self.omit_stream = omit_stream
         self.stream_compression = stream_compression
+        self.read_delay_s = read_delay_s
         self._chunk_idx = 0
         self.io_closed = []
 
@@ -305,13 +307,17 @@ class MockTraceSocket:
                 'params': params,
             }))
         elif method == 'IO.read':
+            if self.read_delay_s > 0:
+                time.sleep(self.read_delay_s)
             if self._chunk_idx < len(self.chunks):
                 raw_chunk = self.chunks[self._chunk_idx]
                 self._chunk_idx += 1
                 eof = self._chunk_idx >= len(self.chunks)
-                if self.base64_chunks:
-                    raw_bytes = raw_chunk if isinstance(raw_chunk, bytes) else raw_chunk.encode('utf-8')
-                    data = base64.b64encode(raw_bytes).decode('ascii')
+                if isinstance(raw_chunk, bytes):
+                    data = base64.b64encode(raw_chunk).decode('ascii')
+                    self.incoming.put(json.dumps({'id': msg['id'], 'result': {'data': data, 'base64Encoded': True, 'eof': eof}}))
+                elif self.base64_chunks:
+                    data = base64.b64encode(raw_chunk.encode('utf-8')).decode('ascii')
                     self.incoming.put(json.dumps({'id': msg['id'], 'result': {'data': data, 'base64Encoded': True, 'eof': eof}}))
                 else:
                     self.incoming.put(json.dumps({'id': msg['id'], 'result': {'data': raw_chunk, 'eof': eof}}))
@@ -484,6 +490,121 @@ class RecorderLifecycle(unittest.TestCase):
             self.assertEqual(socket.io_closed, ['stream-42'])
             self.assertTrue(socket.closed)
 
+    def test_start_requests_gzip_and_4mib_io_read_chunk_size(self):
+        raw = json.dumps(sample_trace_payload()).encode('utf-8')
+        gz = gzip.compress(raw)
+        socket = MockTraceSocket(chunks=[gz], stream_compression='gzip')
+        with tempfile.TemporaryDirectory() as home:
+            out_path = Path(home) / 'traces' / 'run.json'
+            with patch('websockets.sync.client.connect', return_value=socket):
+                recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1')
+                recorder.stop(out_path)
+        start_msg = next(m for m in socket.sent if m['method'] == 'Tracing.start')
+        self.assertEqual(start_msg['params']['streamCompression'], 'gzip')
+        read_msgs = [m for m in socket.sent if m['method'] == 'IO.read']
+        self.assertEqual(len(read_msgs), 1)
+        self.assertEqual(read_msgs[0]['params']['size'], 4 * 1024 * 1024)
+        self.assertEqual(tracing.IO_READ_CHUNK_SIZE, 4 * 1024 * 1024)
+
+    def test_gzip_stream_passthrough_to_json_gz(self):
+        raw = json.dumps(sample_trace_payload()).encode('utf-8')
+        gz = gzip.compress(raw)
+        mid = len(gz) // 2
+        socket = MockTraceSocket(chunks=[gz[:mid], gz[mid:]], stream_compression='gzip')
+        with tempfile.TemporaryDirectory() as home:
+            out_path = Path(home) / 'traces' / 'run.json.gz'
+            with patch('websockets.sync.client.connect', return_value=socket):
+                recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1')
+                result = recorder.stop(out_path)
+            self.assertEqual(out_path.read_bytes(), gz)
+            self.assertEqual(result['sizeBytes'], len(gz))
+            with gzip.open(out_path, 'rt', encoding='utf-8') as fh:
+                parsed = json.load(fh)
+            self.assertEqual(len(parsed['traceEvents']), result['eventCount'])
+            self.assertEqual(result['webVitals']['lcp_ms'], 350.0)
+
+    def test_gzip_stream_streaming_decompression_to_json(self):
+        raw = json.dumps(sample_trace_payload()).encode('utf-8')
+        gz = gzip.compress(raw)
+        part = max(1, len(gz) // 3)
+        chunks = [gz[:part], gz[part : part * 2], gz[part * 2 :]]
+        socket = MockTraceSocket(chunks=chunks, stream_compression='gzip')
+        with tempfile.TemporaryDirectory() as home:
+            out_path = Path(home) / 'traces' / 'run.json'
+            with patch('websockets.sync.client.connect', return_value=socket):
+                recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1')
+                result = recorder.stop(out_path)
+            self.assertEqual(out_path.read_bytes(), raw)
+            self.assertEqual(result['sizeBytes'], len(raw))
+            self.assertEqual(result['webVitals']['lcp_ms'], 350.0)
+            self.assertEqual(result['longTasks']['count'], 2)
+
+    def test_fallback_when_stream_compression_is_none(self):
+        raw = json.dumps(sample_trace_payload())
+        for ext in ('.json', '.json.gz'):
+            with self.subTest(ext=ext):
+                socket = MockTraceSocket(chunks=[raw], stream_compression='none')
+                with tempfile.TemporaryDirectory() as home:
+                    out_path = Path(home) / 'traces' / f'fallback{ext}'
+                    with patch('websockets.sync.client.connect', return_value=socket):
+                        recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1')
+                        result = recorder.stop(out_path)
+                    self.assertEqual(result['webVitals']['lcp_ms'], 350.0)
+                    if ext == '.json.gz':
+                        with gzip.open(out_path, 'rt', encoding='utf-8') as fh:
+                            self.assertEqual(json.load(fh)['traceEvents'], sample_trace_payload()['traceEvents'])
+                    else:
+                        self.assertEqual(out_path.read_text(encoding='utf-8'), raw)
+
+    def test_max_bytes_enforced_during_gzip_streaming_decompression(self):
+        gz = gzip.compress(b'a' * 8192)
+        self.assertLess(len(gz), 1024)
+        for ext in ('.json', '.json.gz'):
+            socket = MockTraceSocket(chunks=[gz], stream_compression='gzip')
+            with self.subTest(ext=ext), tempfile.TemporaryDirectory() as home:
+                out_path = Path(home) / 'traces' / f'oversize-gz{ext}'
+                with patch('websockets.sync.client.connect', return_value=socket):
+                    recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1', max_bytes=1024)
+                    with self.assertRaisesRegex(RuntimeError, 'max_bytes'):
+                        recorder.stop(out_path)
+                self.assertFalse(out_path.exists())
+                self.assertEqual(socket.io_closed, ['stream-42'])
+                self.assertTrue(socket.closed)
+
+    def test_gzip_4mib_chunk_reduces_reads_and_latency_on_10mib_trace(self):
+        payload = sample_trace_payload()
+        filler = {
+            'name': 'FunctionCall',
+            'cat': 'devtools.timeline',
+            'ph': 'X',
+            'ts': 2_000_000,
+            'dur': 100,
+            'pid': 100,
+            'tid': 1,
+            'args': {'data': {'functionName': 'renderRow', 'scriptId': '42', 'url': 'https://example.com/app.js'}},
+        }
+        filler_len = len(json.dumps(filler)) + 2
+        payload['traceEvents'].extend([filler] * ((10 * 1024 * 1024) // filler_len))
+        raw = json.dumps(payload).encode('utf-8')
+        gz = gzip.compress(raw)
+        self.assertGreaterEqual(len(raw), 10 * 1024 * 1024)
+        self.assertLess(len(gz), tracing.IO_READ_CHUNK_SIZE)
+        gz_chunks = [gz[i : i + tracing.IO_READ_CHUNK_SIZE] for i in range(0, len(gz), tracing.IO_READ_CHUNK_SIZE)]
+        for ext in ('.json', '.json.gz'):
+            with self.subTest(ext=ext):
+                socket = MockTraceSocket(chunks=gz_chunks, stream_compression='gzip', read_delay_s=0.05)
+                with tempfile.TemporaryDirectory() as home:
+                    out_path = Path(home) / 'traces' / f'bench{ext}'
+                    with patch('websockets.sync.client.connect', return_value=socket):
+                        recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1')
+                        started = time.monotonic()
+                        result = recorder.stop(out_path)
+                        elapsed = time.monotonic() - started
+                    read_calls = sum(1 for m in socket.sent if m['method'] == 'IO.read')
+                    self.assertEqual(read_calls, 1)
+                    self.assertLess(elapsed, 2.0)
+                    self.assertEqual(result['eventCount'], len(payload['traceEvents']))
+
     def test_max_duration_timer_stops_recording_automatically(self):
         socket = MockTraceSocket()
         with tempfile.TemporaryDirectory() as home:
@@ -519,30 +640,6 @@ class RecorderLifecycle(unittest.TestCase):
                 self.assertIn('detached', recorder.status()['error'])
                 with self.assertRaisesRegex(RuntimeError, 'detached'):
                     recorder.stop(out_path)
-
-    def test_stop_does_not_reread_written_file_on_uncompressed_stream(self):
-        payload = sample_trace_payload()
-        expected = analyze_trace_events(payload['traceEvents'])
-        raw = json.dumps(payload)
-        mid = len(raw) // 2
-        with tempfile.TemporaryDirectory() as home:
-            for filename in ('no_reread.json', 'no_reread.json.gz'):
-                with self.subTest(filename=filename):
-                    socket = MockTraceSocket(chunks=[raw[:mid], raw[mid:]])
-                    out_path = Path(home) / 'traces' / filename
-                    with (
-                        patch('websockets.sync.client.connect', return_value=socket),
-                        patch.object(
-                            tracing,
-                            'analyze_trace_file',
-                            side_effect=AssertionError('stop() should not re-read uncompressed trace output'),
-                        ),
-                    ):
-                        recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1')
-                        result = recorder.stop(out_path)
-                    self.assertTrue(out_path.is_file())
-                    for key in ('eventCount', 'durationMs', 'webVitals', 'longTasks'):
-                        self.assertEqual(result[key], expected[key])
 
     def test_stop_handles_mid_utf8_split_across_base64_chunks(self):
         payload = sample_trace_payload()
@@ -655,6 +752,16 @@ class StreamingTraceParserTests(unittest.TestCase):
             with self.subTest(doc=doc):
                 chunks = [doc[i:i + 2] for i in range(0, len(doc), 2)]
                 self.assertEqual(self._parse_chunks(chunks), zero_summary)
+
+    def test_parser_accepts_a_number_split_at_the_decimal_point_or_exponent(self):
+        raw = '{"traceEvents": [1.5, -3e+5], "version": 7.25}'
+        for cut in range(len(raw) + 1):
+            events = []
+            parser = tracing._TraceJsonStreamParser(events.append)
+            parser.feed(raw[:cut])
+            parser.feed(raw[cut:])
+            parser.finish()
+            self.assertEqual(events, [1.5, -3e5], cut)
 
     def test_analyze_trace_events_accepts_generator(self):
         events = sample_trace_payload()['traceEvents']
