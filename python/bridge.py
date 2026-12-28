@@ -235,6 +235,7 @@ class Worker:
         self.router = None
         self.daemon = None
         self.contexts = {}
+        self._download_contexts = set()
 
     def _router(self):
         if self.router is None:
@@ -254,19 +255,24 @@ class Worker:
         if tab is not None and tab.ended:
             tab.join(self.attach(target))
             if tab.captures_downloads:
-                self._configure_downloads(browser_context_id=tab.browser_context_id)
+                self._configure_downloads(browser_context_id=tab.browser_context_id, force=True)
         if tab is None:
             if not fresh and not self.live(session):
                 session = self.attach(target)
+            away = bool(request.get("host"))
+            browser_context_id = request.get("browserContextId")
+            captures = self._captures_downloads(request.get("host"), browser_context_id)
+            if not fresh and captures:
+                self._configure_downloads(browser_context_id=browser_context_id)
             tab = Tab(
                 router,
                 self.endpoint,
                 target,
                 session,
                 ws_url=lambda: verify_endpoint(self.endpoint),
-                away=bool(request.get("host")),
-                browser_context_id=request.get("browserContextId"),
-                captures_downloads=self._captures_downloads(request.get("host"), request.get("browserContextId")),
+                away=away,
+                browser_context_id=browser_context_id,
+                captures_downloads=captures,
             )
         return tab
 
@@ -277,6 +283,7 @@ class Worker:
         if self.daemon not in (None, daemon) and self.router is not None:
             for tab in self.router.snapshot():
                 tab.ended = True
+            self._download_contexts.clear()
         self.daemon = daemon
 
     def held(self, target):
@@ -315,7 +322,9 @@ class Worker:
         # started holds their tabs too, and their downloads must keep their folder and names.
         return not host and (browser_context_id is not None or harness_browser(self.endpoint))
 
-    def _configure_downloads(self, browser_context_id=None):
+    def _configure_downloads(self, browser_context_id=None, force=False):
+        if not force and browser_context_id in self._download_contexts:
+            return
         from browser_harness.helpers import cdp
         from repl import downloads_dir
         params = {
@@ -326,6 +335,7 @@ class Worker:
         if browser_context_id is not None:
             params["browserContextId"] = browser_context_id
         cdp("Browser.setDownloadBehavior", **params)
+        self._download_contexts.add(browser_context_id)
 
     def open(self, host=None, viewport=None, color_scheme=None, isolated_context=None, browser_context_id=None):
         from browser_harness.helpers import cdp
@@ -383,6 +393,7 @@ class Worker:
                 with contextlib.suppress(Exception):
                     cdp("Target.closeTarget", targetId=target)
             if created_ctx and ctx_id is not None:
+                self._download_contexts.discard(ctx_id)
                 with contextlib.suppress(Exception):
                     cdp("Target.disposeBrowserContext", browserContextId=ctx_id)
             raise
@@ -447,6 +458,7 @@ class Worker:
             with contextlib.suppress(Exception):
                 if not _has_page(ctx_id, closed=target):
                     cdp("Target.disposeBrowserContext", browserContextId=ctx_id)
+                    self._download_contexts.discard(ctx_id)
                     for name in [key for key, value in self.contexts.items() if value == ctx_id]:
                         self.contexts.pop(name, None)
         return result
