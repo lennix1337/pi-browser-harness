@@ -709,7 +709,7 @@ class StreamingTraceParserTests(unittest.TestCase):
                     with self.assertRaises(json.JSONDecodeError):
                         analyze_trace_file(path)
 
-    @unittest.skipUnless(sys.platform == 'linux', 'Linux ru_maxrss memory bound check')
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux /proc/self/status VmHWM memory bound check')
     def test_analyze_trace_file_peak_rss_stays_bounded_on_large_trace(self):
         base_events = sample_trace_payload()['traceEvents']
         filler = json.dumps({
@@ -742,17 +742,24 @@ class StreamingTraceParserTests(unittest.TestCase):
 
             python_dir = str(Path(__file__).resolve().parents[1] / 'python')
             probe = (
-                'import json, resource, sys; '
-                f'sys.path.insert(0, {python_dir!r}); '
-                'import tracing; '
-                f'res = tracing.analyze_trace_file({str(trace_path)!r}); '
-                'rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0; '
-                'print(json.dumps({"rss_mb": rss_mb, "lcp_ms": res["webVitals"]["lcp_ms"], "eventCount": res["eventCount"]}))'
+                'import json, sys\n'
+                f'sys.path.insert(0, {python_dir!r})\n'
+                'import tracing\n'
+                f'res = tracing.analyze_trace_file({str(trace_path)!r})\n'
+                'vmhwm_kb = None\n'
+                'with open("/proc/self/status", encoding="utf-8") as status_fh:\n'
+                '    for line in status_fh:\n'
+                '        if line.startswith("VmHWM:"):\n'
+                '            vmhwm_kb = int(line.split()[1])\n'
+                '            break\n'
+                'rss_mb = (vmhwm_kb / 1024.0) if vmhwm_kb is not None else None\n'
+                'print(json.dumps({"rss_mb": rss_mb, "lcp_ms": res["webVitals"]["lcp_ms"], "eventCount": res["eventCount"]}))\n'
             )
             out = subprocess.check_output([sys.executable, '-c', probe], text=True)
             stats = json.loads(out.strip())
             self.assertEqual(stats['lcp_ms'], 350.0)
             self.assertGreater(stats['eventCount'], 40_000)
+            self.assertIsNotNone(stats['rss_mb'])
             self.assertLess(stats['rss_mb'], 45.0)
 
 
