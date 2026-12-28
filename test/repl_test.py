@@ -2912,6 +2912,8 @@ class OopifRouting(unittest.TestCase):
                 return {"nodes": child_nodes if session_id == "child-1" else main_nodes}
             if method == "Runtime.evaluate":
                 expr = params.get("expression", "")
+                if expr == "[innerWidth, innerHeight]":
+                    return {"result": {"value": [300, 300]}}
                 if "w.__buObs" in expr:
                     return {"result": {"value": {"idle": 500, "ready": "complete", "url": "http://127.0.0.1:8080/checkout", "title": "Checkout", "n": 1, "doc": 0.1 if session_id != "child-1" else 0.2, "files": False}}}
                 if "createTreeWalker" in expr:

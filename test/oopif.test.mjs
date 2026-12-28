@@ -77,7 +77,7 @@ describe('Transparent OOPIF auto-attach and unified frame routing', () => {
   <label>Receipt <input id="receipt" aria-label="Receipt" type="file" onchange="document.getElementById('file-status').textContent='Uploaded ' + (this.files[0] ? this.files[0].name : 'none')"></label>
   <p id="file-status">No file</p>
   <button id="swatch" style="width:90px;height:40px;background:rgb(16,185,129);border:0;padding:0;margin:0;display:block;color:transparent">Emerald Swatch</button>
-  <iframe id="nested-frame" src="${nestedBase}/nested" style="width:320px;height:180px;border:4px solid #ca8a04;padding:6px"></iframe>
+  <iframe id="nested-frame" src="${nestedBase}/nested" style="width:320px;height:180px;border:4px solid #ca8a04;padding:6px;transform:scale(0.5);transform-origin:top left"></iframe>
 </body>
 </html>`);
     });

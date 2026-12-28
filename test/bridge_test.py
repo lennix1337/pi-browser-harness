@@ -1154,6 +1154,13 @@ class IsolatedContext(Serve):
             self.assertNotIn("adoptedTabs", res2)
             self.assertIsNone(worker.held("grandchild-1"))
 
+            # An intermediate popup that closes before it is reported leaves its own popup under the surviving opener.
+            for target, opener in (("middle-1", "parent-1"), ("last-1", "middle-1")):
+                queued_events.append({"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": target, "type": "page", "openerId": opener}}})
+            queued_events.append({"method": "Target.targetDestroyed", "params": {"targetId": "middle-1"}})
+            res3 = worker.dispatch({"action": "sync", "endpoint": ENDPOINT})
+            self.assertEqual([(tab["target"], tab["opener"]) for tab in res3["adoptedTabs"]], [("last-1", "parent-1")])
+
     def test_child_tab_inherits_remote_host_without_enabling_downloads_and_default_context_ignores_cdp_context_id(self):
         queued_events = []
         attach_seq = [0]

@@ -82,7 +82,7 @@ const { tool, shutdown, cleanup } = await load();
 let endpoint: string, mainTab: string | undefined, sentinel: string | undefined, crashTab: string | undefined;
 const crashBridge = new BridgeSession();
 const crashController = new Controller((request, signal) => crashBridge.send(request, signal));
-const observations: Record<string, unknown> = { upstream: installation().version, externalInference: 0 };
+const observations: Record<string, unknown> = { head: installation().head, upstream: installation().version, externalInference: 0 };
 async function call(who: string, args: any) {
   const result = await tool.execute('smoke-' + who, args, undefined, undefined, owner(who));
   assert.equal(result.isError, false, JSON.stringify(result.details));
@@ -371,7 +371,9 @@ try {
   assert.ok(Array.isArray(blankReply.details.adoptedTabs) && blankReply.details.adoptedTabs.length === 1, JSON.stringify(blankReply.details));
   const blankTab = blankReply.details.adoptedTabs[0].tab as string;
   await cell('task-owner', blankTab, 'wait_for("Blank target")');
-  await call('task-owner', { action: 'close', tab: blankTab });
+  await cell('task-owner', blankTab, `js("setTimeout(() => window.close(), 300)")`);
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  assert.equal((await call('task-owner', { action: 'status' })).details.tabs.includes(blankTab), false, 'a popup that closed between calls leaves status');
 
   await cell('task-owner', popupHost, `js("document.cookie='iso=popup-check; path=/'")`);
   assert.match((await cell('task-owner', childTab, 'print(js("document.cookie"))')).output, /iso=popup-check/, 'adopted child shares parent isolatedContext');

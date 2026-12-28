@@ -461,7 +461,13 @@ class Worker:
                 return
             self._owned_targets.discard(target_id)
             tab = self.held(target_id)
-            was_pending = self._pending_adopted.pop(target_id, None) is not None
+            pending = self._pending_adopted.pop(target_id, None)
+            was_pending = pending is not None
+            if pending is not None:
+                # The host never hears of this popup: its own popups are reported under the tab that opened it.
+                for record in self._pending_adopted.values():
+                    if record["opener"] == target_id:
+                        record["opener"] = pending["opener"]
             was_known = target_id in self._known_to_controller
             self._known_to_controller.discard(target_id)
             if was_known and not was_pending and target_id not in self._pending_destroyed:
@@ -705,6 +711,11 @@ class Worker:
                 with contextlib.suppress(Exception):
                     self.router.pump()
             return {**result, **self._collect_target_deltas()}
+        if action == "sync":
+            if self.router is not None:
+                with contextlib.suppress(Exception):
+                    self.router.pump()
+            return self._collect_target_deltas()
         if action not in {"exec", "state", "screenshot", "close", "rest"}:
             raise ValueError("Unknown action")
         if action == "close":

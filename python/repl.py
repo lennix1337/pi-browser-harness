@@ -78,7 +78,6 @@ BLOCKED_METHODS = {"Storage.getCookies", "Network.getAllCookies"}
 READ_METHOD = re.compile(r"^[A-Za-z]+\.(get\w*|query\w*|describe\w*|resolve\w*|search\w*|captureScreenshot|printToPDF|enable|disable)$")
 AX_MUTATING_METHODS = frozenset({"Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Input.insertText", "DOM.focus"})
 AX_MUTATING_SCRIPTS = frozenset({ax.SELECT_JS, ax.DATE_JS})
-IFRAME_TARGET_FILTER = [{"type": "iframe", "exclude": False}, {"exclude": True}]
 CHILD_DOMAINS = ("Page", "Network", "DOM", "Runtime")
 MAX_IFRAME_DEPTH = 8
 CHILD_INIT_TIMEOUT = 3.0
@@ -2230,7 +2229,8 @@ class Tab:
                         session_id=parent_session,
                     )
 
-    def _frame_owner_box(self, parent_session, frame_id):
+    def _frame_owner_quad(self, parent_session, frame_id):
+        """The corners of a frame's content in its parent, as CSS transforms draw them: top left, clockwise."""
         owner = self._raw("DOM.getFrameOwner", {"frameId": frame_id}, session_id=parent_session)
         owner_backend_id = owner.get("backendNodeId")
         if not owner_backend_id:
@@ -2240,33 +2240,41 @@ class Tab:
             model = self._raw("DOM.getBoxModel", {"backendNodeId": owner_backend_id}, session_id=parent_session).get("model") or {}
             content = model.get("content")
         if content and len(content) >= 8:
-            xs, ys = content[::2], content[1::2]
-            return min(xs), min(ys), max(xs), max(ys)
+            return content
         quads = self._raw("DOM.getContentQuads", {"backendNodeId": owner_backend_id}, session_id=parent_session).get("quads")
         if not quads:
             raise RuntimeError("Target frame is hidden or has zero size")
-        xs = [x for quad in quads for x in quad[::2]]
-        ys = [y for quad in quads for y in quad[1::2]]
-        return min(xs), min(ys), max(xs), max(ys)
+        return quads[0]
+
+    def _into_parent(self, session_id, quad, points):
+        """Maps points of a frame's viewport onto its quad, so a scaled or rotated frame is hit where it is drawn."""
+        size = self._raw("Runtime.evaluate", {"expression": "[innerWidth, innerHeight]", "returnByValue": True}, session_id=session_id)
+        width, height = size["result"]["value"]
+        if not width or not height:
+            raise RuntimeError("Target frame is hidden or has zero size")
+        x0, y0, x1, y1, x3, y3 = quad[0], quad[1], quad[2], quad[3], quad[6], quad[7]
+        return [(x0 + (x1 - x0) * x / width + (x3 - x0) * y / height,
+                 y0 + (y1 - y0) * x / width + (y3 - y0) * y / height) for x, y in points]
 
     def _translate_point(self, session_id, x, y):
-        px, py = float(x), float(y)
+        point = (float(x), float(y))
         for parent_session, frame_id in self._ancestor_chain(session_id):
-            ox1, oy1, _, _ = self._frame_owner_box(parent_session, frame_id)
-            px += ox1
-            py += oy1
-        return px, py
+            point = self._into_parent(session_id, self._frame_owner_quad(parent_session, frame_id), [point])[0]
+            session_id = parent_session
+        return point
 
     def _translate_box(self, session_id, x1, y1, x2, y2):
         left, top, right, bottom = float(x1), float(y1), float(x2), float(y2)
         for parent_session, frame_id in self._ancestor_chain(session_id):
-            ox1, oy1, ox2, oy2 = self._frame_owner_box(parent_session, frame_id)
-            left = max(left + ox1, ox1)
-            top = max(top + oy1, oy1)
-            right = min(right + ox1, ox2)
-            bottom = min(bottom + oy1, oy2)
+            quad = self._frame_owner_quad(parent_session, frame_id)
+            corners = self._into_parent(session_id, quad, [(left, top), (right, top), (right, bottom), (left, bottom)])
+            left = max(min(x for x, _ in corners), min(quad[::2]))
+            top = max(min(y for _, y in corners), min(quad[1::2]))
+            right = min(max(x for x, _ in corners), max(quad[::2]))
+            bottom = min(max(y for _, y in corners), max(quad[1::2]))
             if right <= left or bottom <= top:
                 raise RuntimeError("Target is outside the visible page")
+            session_id = parent_session
         return left, top, right, bottom
 
     def overrides(self):

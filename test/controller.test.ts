@@ -664,3 +664,23 @@ test('controller enforces 16-tab limit across opened and adopted child tabs with
   assert.equal((await controller.execute({ action: 'status' })).value.tabs.length, 16);
   assert.equal((await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444' })).isError, true);
 });
+
+test('child tabs survive a full limit with a closure, a closed opener and an open that adopts twice', async () => {
+  const child = (target: string, opener: string) => ({ target, session: `s-${target}`, opener, url: `https://example.com/${target}` });
+  let seq = 0, reply: Record<string, unknown> = {};
+  const controller = new Controller(async request => request.action === 'open'
+    ? { target: `t-${++seq}`, session: `s-${seq}`, ...reply }
+    : { ...ok(), ...reply });
+  const open = (url?: string) => controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', ...(url ? { url } : {}) });
+
+  for (let i = 0; i < 16; i++) await open();
+  reply = { destroyedTabs: ['t-2'], adoptedTabs: [child('grandchild', 't-2')] };
+  const swapped = await controller.execute({ action: 'exec', tab: 't-1', code: 'spawn()' });
+  assert.deepEqual((swapped.value.adoptedTabs as { tab: string }[]).map(item => item.tab), ['grandchild']);
+  assert.equal(swapped.value.warnings, undefined);
+
+  let replies = 0;
+  const twice = new Controller(async request => ({ ...(request.action === 'open' ? { target: 'p', session: 's' } : ok()), adoptedTabs: [child(`c-${++replies}`, 'p')] }));
+  const opened = await twice.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', url: 'https://example.com/' });
+  assert.deepEqual((opened.value.adoptedTabs as { tab: string }[]).map(item => item.tab), ['c-1', 'c-2']);
+});
