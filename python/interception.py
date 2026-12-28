@@ -282,7 +282,6 @@ class RuleSet:
 
 
 class Interceptor(DedicatedCDPSession):
-    _backlog_limit = 256
     _backlog_error = 'Interception backlog exceeded; disconnect instead of holding requests'
     _detach_error = 'Owned target detached; interception released'
     _transport_error = 'Interception transport lost; connection released, no requests replayed'

@@ -1078,6 +1078,16 @@ class IsolatedContext(Serve):
             discover_calls = [p for m, s, p in calls if m == "Target.setDiscoverTargets" and s is None]
             self.assertEqual(discover_calls, [{"discover": True}, {"discover": True}], "new daemon re-enables discovery")
 
+    def test_target_discovery_retries_after_the_listener_failed(self):
+        worker = bridge.Worker(ENDPOINT, start_router=True)
+        worker.router = types.SimpleNamespace(handle_target_event=None)
+        with patch("browser_harness.helpers.cdp"), patch.object(bridge, "verify_endpoint"), \
+                patch.object(bridge._TargetWatcher, "start", side_effect=[OSError("down"), None]) as start, \
+                patch.object(bridge._TargetWatcher, "alive", return_value=True):
+            for _ in range(3):
+                worker._ensure_target_discovery()
+        self.assertEqual(start.call_count, 2)
+
     def test_adopts_opener_verified_and_transitive_child_tabs_and_ignores_unrelated_targets(self):
         calls = []
         attach_seq = [0]

@@ -238,6 +238,7 @@ class _TargetWatcher:
         self._ws = None
         self._thread = None
         self._ready = threading.Event()
+        self._subscribed = False
 
     def start(self):
         from websockets.sync.client import connect
@@ -245,7 +246,10 @@ class _TargetWatcher:
         self._ws.send(json.dumps({"id": 1, "method": "Target.setDiscoverTargets", "params": {"discover": True}}))
         self._thread = threading.Thread(target=self._loop, daemon=True, name="pi-target-watcher")
         self._thread.start()
-        self._ready.wait(timeout=1.0)
+        self._ready.wait(timeout=3.0)
+        if not self._subscribed:
+            self.stop()
+            raise RuntimeError("browser did not confirm target discovery")
 
     def _loop(self):
         try:
@@ -261,12 +265,16 @@ class _TargetWatcher:
                 except Exception:
                     continue
                 if msg.get("id") == 1:
+                    self._subscribed = self._subscribed or "error" not in msg
                     self._ready.set()
                     continue
                 if msg.get("sessionId"):
                     continue
                 method = msg.get("method")
                 if method in ("Target.targetCreated", "Target.targetInfoChanged", "Target.targetDestroyed"):
+                    # Chromium replays existing targets before the reply: an event already proves the subscription.
+                    self._subscribed = True
+                    self._ready.set()
                     with contextlib.suppress(Exception):
                         self.on_event(method, msg.get("params") or {})
         finally:
@@ -319,18 +327,19 @@ class Worker:
         return self.router
 
     def _ensure_target_discovery(self):
-        if self._discovering and (self._watcher is None or self._watcher.alive()):
+        if not self._discovering:
+            from browser_harness.helpers import cdp
+            cdp("Target.setDiscoverTargets", discover=True)
+            self._discovering = True
+        if not self.start_router or (self._watcher is not None and self._watcher.alive()):
             return
-        from browser_harness.helpers import cdp
-        cdp("Target.setDiscoverTargets", discover=True)
-        if self.start_router:
-            self._stop_watcher()
-            router = self._router()
-            with contextlib.suppress(Exception):
-                watcher = _TargetWatcher(verify_endpoint(self.endpoint), router.handle_target_event)
-                watcher.start()
-                self._watcher = watcher
-        self._discovering = True
+        # Kept only once the browser confirmed it: a failed start is tried again on the next request.
+        self._stop_watcher()
+        router = self._router()
+        with contextlib.suppress(Exception):
+            watcher = _TargetWatcher(verify_endpoint(self.endpoint), router.handle_target_event)
+            watcher.start()
+            self._watcher = watcher
 
     def _stop_watcher(self):
         watcher, self._watcher = self._watcher, None
@@ -510,7 +519,6 @@ class Worker:
         tab = self.held(target)
         if tab is not None and tab.ended:
             tab.join(self.attach(target))
-            self._ensure_target_discovery()
             if tab.captures_downloads:
                 self._configure_downloads(browser_context_id=tab.browser_context_id, force=True)
         if tab is None:
@@ -533,7 +541,7 @@ class Worker:
                 host=request.get("host"),
                 opener_id=request.get("opener"),
             )
-            self._ensure_target_discovery()
+        self._ensure_target_discovery()
         with self._target_lock:
             self._owned_targets.add(target)
             self._known_to_controller.add(target)
