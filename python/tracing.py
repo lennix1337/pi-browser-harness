@@ -1,11 +1,13 @@
 """Dedicated WebSocket Chromium trace recorder with IO.read streaming and trace-parsed Core Web Vitals."""
 import base64
+import codecs
 from concurrent.futures import Future
 import gzip
 import json
 import math
 import os
 from pathlib import Path
+import re
 import tempfile
 import threading
 import time
@@ -379,6 +381,12 @@ class TraceRecorder:
             else:
                 writer_cm = open(output, 'wb')
 
+            stream_inline = stream_compression != 'gzip'
+            if stream_inline:
+                utf8_decoder = codecs.getincrementaldecoder('utf-8')()
+                analyzer = _TraceAnalyzer()
+                parser = _TraceJsonStreamParser(analyzer.feed_event)
+
             with writer_cm as fh:
                 while True:
                     read_timeout = STOP_TIMEOUT if deadline is None else max(1.0, min(STOP_TIMEOUT, deadline - time.monotonic()))
@@ -393,6 +401,10 @@ class TraceRecorder:
                         if total_bytes > self.max_bytes:
                             raise RuntimeError(f'Trace exceeded max_bytes limit ({self.max_bytes} bytes); partial file removed')
                         fh.write(chunk)
+                        if stream_inline:
+                            text_chunk = utf8_decoder.decode(chunk, final=False)
+                            if text_chunk:
+                                parser.feed(text_chunk)
                     if not isinstance(chunk_res, dict) or chunk_res.get('eof'):
                         break
 
@@ -414,7 +426,14 @@ class TraceRecorder:
                     pass
             self._disconnect(deadline=deadline)
 
-        summary = analyze_trace_file(output)
+        if stream_inline:
+            tail = utf8_decoder.decode(b'', final=True)
+            if tail:
+                parser.feed(tail)
+            parser.finish()
+            summary = analyzer.finalize()
+        else:
+            summary = analyze_trace_file(output)
         summary['path'] = str(output)
         summary['sizeBytes'] = size_bytes
         summary['dataLossOccurred'] = data_loss
@@ -455,21 +474,263 @@ class TraceRecorder:
 
 # --- Trace Parsing & Core Web Vitals Extraction ---
 
+_WHITESPACE_RE = re.compile(r'[ \t\n\r]*')
 
-def _load_trace_events(path):
-    file_path = Path(path)
-    if str(file_path).lower().endswith('.gz'):
-        with gzip.open(file_path, 'rt', encoding='utf-8') as fh:
-            payload = json.load(fh)
-    else:
-        with open(file_path, 'r', encoding='utf-8') as fh:
-            payload = json.load(fh)
-    if isinstance(payload, dict):
-        events = payload.get('traceEvents', [])
-        return events if isinstance(events, list) else []
-    if isinstance(payload, list):
-        return payload
-    return []
+_RELEVANT_EVENT_NAMES = frozenset({
+    'thread_name',
+    'TracingStartedInBrowser',
+    'CommitLoad',
+    'navigationStart',
+    'firstContentfulPaint',
+    'MarkFCP',
+    'largestContentfulPaint::Candidate',
+    'MarkLCPCandidate',
+    'LayoutShift',
+    'EventTiming',
+    'ResourceSendRequest',
+    'ResourceReceiveResponse',
+    'RunTask',
+})
+
+
+class _TraceJsonStreamParser:
+    """Chunked stdlib JSON stream parser for Chromium trace arrays and {"traceEvents": [...]} objects."""
+
+    _STATE_ROOT = 0
+    _STATE_OBJ_FIRST = 1
+    _STATE_OBJ_KEY = 2
+    _STATE_OBJ_COLON = 3
+    _STATE_OBJ_VALUE = 4
+    _STATE_OBJ_AFTER_VALUE = 5
+    _STATE_ARRAY_FIRST = 6
+    _STATE_ARRAY_ELEM = 7
+    _STATE_ARRAY_AFTER_ELEM = 8
+    _STATE_DONE = 9
+
+    def __init__(self, on_event):
+        self._on_event = on_event
+        self._decoder = json.JSONDecoder()
+        self._buf = ''
+        self._pos = 0
+        self._state = self._STATE_ROOT
+        self._root_is_object = False
+        self._current_key = None
+
+    def feed(self, text):
+        if not text:
+            return
+        self._buf = text if not self._buf else self._buf + text
+        self._drain(final=False)
+
+    def finish(self):
+        self._drain(final=True)
+        if self._state != self._STATE_DONE:
+            raise json.JSONDecodeError('Unexpected end of JSON trace', self._buf, self._pos)
+
+    def _drain(self, final):
+        buf = self._buf
+        pos = self._pos
+        buf_len = len(buf)
+        state = self._state
+        raw_decode = self._decoder.raw_decode
+        on_event = self._on_event
+        ws_match = _WHITESPACE_RE.match
+
+        while True:
+            if pos < buf_len and buf[pos] in ' \t\n\r':
+                pos = ws_match(buf, pos).end()
+
+            if state == self._STATE_ARRAY_ELEM:
+                if pos >= buf_len:
+                    if final:
+                        raise json.JSONDecodeError('Expecting value', buf, pos)
+                    break
+                ch = buf[pos]
+                try:
+                    val, end = raw_decode(buf, pos)
+                except json.JSONDecodeError:
+                    if final:
+                        raise
+                    break
+                if not final and end == buf_len and ch not in '{"[':
+                    break
+                pos = end
+                on_event(val)
+                if pos < buf_len and buf[pos] in ' \t\n\r':
+                    pos = ws_match(buf, pos).end()
+                if pos < buf_len:
+                    sep = buf[pos]
+                    if sep == ',':
+                        pos += 1
+                        continue
+                    if sep == ']':
+                        pos += 1
+                        state = self._STATE_OBJ_AFTER_VALUE if self._root_is_object else self._STATE_DONE
+                        continue
+                    raise json.JSONDecodeError("Expecting ',' delimiter", buf, pos)
+                state = self._STATE_ARRAY_AFTER_ELEM
+                if final:
+                    raise json.JSONDecodeError("Expecting ',' delimiter", buf, pos)
+                break
+
+            if state == self._STATE_ARRAY_AFTER_ELEM:
+                if pos >= buf_len:
+                    if final:
+                        raise json.JSONDecodeError("Expecting ',' delimiter", buf, pos)
+                    break
+                ch = buf[pos]
+                if ch == ',':
+                    pos += 1
+                    state = self._STATE_ARRAY_ELEM
+                    continue
+                if ch == ']':
+                    pos += 1
+                    state = self._STATE_OBJ_AFTER_VALUE if self._root_is_object else self._STATE_DONE
+                    continue
+                raise json.JSONDecodeError("Expecting ',' delimiter", buf, pos)
+
+            if state == self._STATE_ARRAY_FIRST:
+                if pos >= buf_len:
+                    if final:
+                        raise json.JSONDecodeError('Expecting value', buf, pos)
+                    break
+                if buf[pos] == ']':
+                    pos += 1
+                    state = self._STATE_OBJ_AFTER_VALUE if self._root_is_object else self._STATE_DONE
+                    continue
+                state = self._STATE_ARRAY_ELEM
+                continue
+
+            if state == self._STATE_ROOT:
+                if pos >= buf_len:
+                    if final:
+                        raise json.JSONDecodeError('Expecting value', buf, pos)
+                    break
+                ch = buf[pos]
+                if ch == '[':
+                    pos += 1
+                    self._root_is_object = False
+                    state = self._STATE_ARRAY_FIRST
+                    continue
+                if ch == '{':
+                    pos += 1
+                    self._root_is_object = True
+                    state = self._STATE_OBJ_FIRST
+                    continue
+                try:
+                    _, end = raw_decode(buf, pos)
+                except json.JSONDecodeError:
+                    if final:
+                        raise
+                    break
+                if not final and end == buf_len and ch not in '{"[':
+                    break
+                pos = end
+                state = self._STATE_DONE
+                continue
+
+            if state == self._STATE_OBJ_FIRST:
+                if pos >= buf_len:
+                    if final:
+                        raise json.JSONDecodeError('Expecting property name enclosed in double quotes', buf, pos)
+                    break
+                ch = buf[pos]
+                if ch == '}':
+                    pos += 1
+                    state = self._STATE_DONE
+                    continue
+                if ch != '"':
+                    raise json.JSONDecodeError('Expecting property name enclosed in double quotes', buf, pos)
+                try:
+                    key, end = raw_decode(buf, pos)
+                except json.JSONDecodeError:
+                    if final:
+                        raise
+                    break
+                pos = end
+                self._current_key = key
+                state = self._STATE_OBJ_COLON
+                continue
+
+            if state == self._STATE_OBJ_KEY:
+                if pos >= buf_len:
+                    if final:
+                        raise json.JSONDecodeError('Expecting property name enclosed in double quotes', buf, pos)
+                    break
+                if buf[pos] != '"':
+                    raise json.JSONDecodeError('Expecting property name enclosed in double quotes', buf, pos)
+                try:
+                    key, end = raw_decode(buf, pos)
+                except json.JSONDecodeError:
+                    if final:
+                        raise
+                    break
+                pos = end
+                self._current_key = key
+                state = self._STATE_OBJ_COLON
+                continue
+
+            if state == self._STATE_OBJ_COLON:
+                if pos >= buf_len:
+                    if final:
+                        raise json.JSONDecodeError("Expecting ':' delimiter", buf, pos)
+                    break
+                if buf[pos] != ':':
+                    raise json.JSONDecodeError("Expecting ':' delimiter", buf, pos)
+                pos += 1
+                state = self._STATE_OBJ_VALUE
+                continue
+
+            if state == self._STATE_OBJ_VALUE:
+                if pos >= buf_len:
+                    if final:
+                        raise json.JSONDecodeError('Expecting value', buf, pos)
+                    break
+                ch = buf[pos]
+                if self._current_key == 'traceEvents' and ch == '[':
+                    pos += 1
+                    state = self._STATE_ARRAY_FIRST
+                    continue
+                try:
+                    _, end = raw_decode(buf, pos)
+                except json.JSONDecodeError:
+                    if final:
+                        raise
+                    break
+                if not final and end == buf_len and ch not in '{"[':
+                    break
+                pos = end
+                state = self._STATE_OBJ_AFTER_VALUE
+                continue
+
+            if state == self._STATE_OBJ_AFTER_VALUE:
+                if pos >= buf_len:
+                    if final:
+                        raise json.JSONDecodeError("Expecting ',' delimiter", buf, pos)
+                    break
+                ch = buf[pos]
+                if ch == ',':
+                    pos += 1
+                    state = self._STATE_OBJ_KEY
+                    continue
+                if ch == '}':
+                    pos += 1
+                    state = self._STATE_DONE
+                    continue
+                raise json.JSONDecodeError("Expecting ',' delimiter", buf, pos)
+
+            if state == self._STATE_DONE:
+                if pos < buf_len:
+                    raise json.JSONDecodeError('Extra data', buf, pos)
+                break
+
+        self._state = state
+        if pos >= buf_len:
+            self._buf = ''
+            self._pos = 0
+        elif pos > 0:
+            self._buf = buf[pos:]
+            self._pos = 0
 
 
 def _round_ms(value):
@@ -511,102 +772,122 @@ def _compute_inp(interaction_durations):
     return _round_ms(durations[idx])
 
 
-def analyze_trace_events(events):
-    """Extract Core Web Vitals, long tasks (>50ms), and metadata from Chromium trace events."""
-    event_count = len(events)
-    min_ts = None
-    max_ts = None
+class _TraceAnalyzer:
+    """Incremental accumulator for Core Web Vitals, long tasks (>50ms), and trace metadata."""
 
-    main_frames = set()
-    main_threads = set()  # (pid, tid) of CrRendererMain
-    nav_starts_by_id = {}  # navigationId -> ts
-    nav_starts = []  # list of (ts, frame_id, nav_id, is_main)
+    def __init__(self):
+        self.event_count = 0
+        self.min_ts = None
+        self.max_ts = None
 
-    fcp_candidates = []  # (ts, frame_id, nav_id, is_main)
-    lcp_candidates = []  # (ts, frame_id, nav_id, candidate_index, is_main)
-    layout_shifts = []  # (ts, score)
-    interaction_durations = {}  # interactionId -> max duration_ms
-    doc_requests = {}  # requestId -> (ts, frame_id, url)
-    ttfb_candidates = []  # (ts, frame_id, ttfb_ms)
-    run_tasks = []  # (pid, tid, ts, dur)
+        self.main_frames = set()
+        self.main_threads = set()  # (pid, tid) of CrRendererMain
+        self.nav_starts_by_id = {}  # navigationId -> ts
+        self.nav_starts = []  # list of (ts, frame_id, nav_id, is_main)
 
-    for ev in events:
+        self.fcp_candidates = []  # (ts, frame_id, nav_id, is_main)
+        self.lcp_candidates = []  # (ts, frame_id, nav_id, candidate_index, is_main)
+        self.layout_shifts = []  # (ts, score)
+        self.interaction_durations = {}  # interactionId -> max duration_ms
+        self.doc_requests = {}  # requestId -> (ts, frame_id, url)
+        self.ttfb_candidates = []  # (ts, frame_id, ttfb_ms)
+        self.run_tasks = []  # (pid, tid, ts, dur)
+
+    def feed_event(self, ev):
+        self.event_count += 1
         if not isinstance(ev, dict):
-            continue
+            return
+
         ts = ev.get('ts')
-        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
-            if min_ts is None or ts < min_ts:
-                min_ts = ts
-            end_ts = ts + (ev.get('dur') or 0) if isinstance(ev.get('dur'), (int, float)) else ts
-            if max_ts is None or end_ts > max_ts:
-                max_ts = end_ts
+        ts_valid = isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0
+        if ts_valid:
+            if self.min_ts is None or ts < self.min_ts:
+                self.min_ts = ts
+            dur = ev.get('dur')
+            end_ts = ts + (dur or 0) if isinstance(dur, (int, float)) else ts
+            if self.max_ts is None or end_ts > self.max_ts:
+                self.max_ts = end_ts
 
         name = ev.get('name')
+        if name not in _RELEVANT_EVENT_NAMES:
+            return
+
         ph = ev.get('ph')
-        args = ev.get('args') if isinstance(ev.get('args'), dict) else {}
-        data = args.get('data') if isinstance(args.get('data'), dict) else {}
+        if name == 'RunTask':
+            if ph == 'X':
+                dur = ev.get('dur')
+                if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > LONG_TASK_THRESHOLD_US:
+                    if ts_valid:
+                        self.run_tasks.append((ev.get('pid'), ev.get('tid'), float(ts), float(dur)))
+            return
+
+        raw_args = ev.get('args')
+        args = raw_args if isinstance(raw_args, dict) else {}
 
         if ph == 'M' and name == 'thread_name':
             if args.get('name') == 'CrRendererMain':
-                main_threads.add((ev.get('pid'), ev.get('tid')))
-            continue
+                self.main_threads.add((ev.get('pid'), ev.get('tid')))
+            return
+
+        raw_data = args.get('data')
+        data = raw_data if isinstance(raw_data, dict) else {}
 
         if name == 'TracingStartedInBrowser':
             frames = data.get('frames')
             if isinstance(frames, list):
                 for frame in frames:
                     if isinstance(frame, dict) and frame.get('frame') and not frame.get('parent'):
-                        main_frames.add(frame['frame'])
-            continue
+                        self.main_frames.add(frame['frame'])
+            return
 
         if name == 'CommitLoad':
             if data.get('isMainFrame') or data.get('isOutermostMainFrame'):
                 frame_id = data.get('frame') or args.get('frame')
                 if frame_id:
-                    main_frames.add(frame_id)
-            continue
+                    self.main_frames.add(frame_id)
+            return
 
         if name == 'navigationStart':
-            if isinstance(ts, (int, float)) and ts > 0:
+            if ts_valid:
                 frame_id = args.get('frame') or data.get('frame')
                 nav_id = data.get('navigationId')
                 is_main = data.get('isLoadingMainFrame')
                 if is_main is None:
                     is_main = data.get('isOutermostMainFrame')
                 if is_main is True and frame_id:
-                    main_frames.add(frame_id)
-                nav_starts.append((ts, frame_id, nav_id, is_main))
+                    self.main_frames.add(frame_id)
+                self.nav_starts.append((ts, frame_id, nav_id, is_main))
                 if nav_id and (is_main is not False):
-                    nav_starts_by_id[nav_id] = ts
-            continue
+                    self.nav_starts_by_id[nav_id] = ts
+            return
 
         if name in ('firstContentfulPaint', 'MarkFCP'):
-            if isinstance(ts, (int, float)) and ts > 0:
+            if ts_valid:
                 frame_id = args.get('frame') or data.get('frame')
                 nav_id = data.get('navigationId')
                 is_main = data.get('isOutermostMainFrame', data.get('isMainFrame'))
-                fcp_candidates.append((ts, frame_id, nav_id, is_main))
-            continue
+                self.fcp_candidates.append((ts, frame_id, nav_id, is_main))
+            return
 
         if name in ('largestContentfulPaint::Candidate', 'MarkLCPCandidate'):
-            if isinstance(ts, (int, float)) and ts > 0:
+            if ts_valid:
                 frame_id = args.get('frame') or data.get('frame')
                 nav_id = data.get('navigationId')
                 is_main = data.get('isOutermostMainFrame', data.get('isMainFrame'))
                 cand_idx = data.get('candidateIndex', 0)
-                lcp_candidates.append((ts, frame_id, nav_id, cand_idx, is_main))
-            continue
+                self.lcp_candidates.append((ts, frame_id, nav_id, cand_idx, is_main))
+            return
 
         if name == 'LayoutShift':
-            if isinstance(ts, (int, float)) and ts > 0:
+            if ts_valid:
                 if data.get('had_recent_input'):
-                    continue
+                    return
                 if data.get('is_main_frame') is False:
-                    continue
+                    return
                 score = data.get('score')
                 if isinstance(score, (int, float)) and not isinstance(score, bool) and score > 0:
-                    layout_shifts.append((ts, float(score)))
-            continue
+                    self.layout_shifts.append((ts, float(score)))
+            return
 
         if name == 'EventTiming':
             interaction_id = data.get('interactionId')
@@ -616,23 +897,23 @@ def analyze_trace_events(events):
                     dur = ev.get('dur')
                     duration_ms = (dur / 1000.0) if isinstance(dur, (int, float)) and not isinstance(dur, bool) else None
                 if duration_ms is not None and duration_ms >= 0:
-                    prev = interaction_durations.get(interaction_id, 0.0)
+                    prev = self.interaction_durations.get(interaction_id, 0.0)
                     if duration_ms > prev:
-                        interaction_durations[interaction_id] = float(duration_ms)
-            continue
+                        self.interaction_durations[interaction_id] = float(duration_ms)
+            return
 
         if name == 'ResourceSendRequest':
             req_id = data.get('requestId')
-            if req_id and isinstance(ts, (int, float)) and ts > 0:
-                doc_requests[req_id] = (ts, data.get('frame'), data.get('url', ''))
-            continue
+            if req_id and ts_valid:
+                self.doc_requests[req_id] = (ts, data.get('frame'), data.get('url', ''))
+            return
 
         if name == 'ResourceReceiveResponse':
-            if isinstance(ts, (int, float)) and ts > 0:
+            if ts_valid:
                 req_id = data.get('requestId')
                 mime = (data.get('mimeType') or '').lower()
-                frame_id = data.get('frame') or (doc_requests.get(req_id)[1] if req_id in doc_requests else None)
-                if mime == 'text/html' or (frame_id and frame_id in main_frames and not mime):
+                frame_id = data.get('frame') or (self.doc_requests.get(req_id)[1] if req_id in self.doc_requests else None)
+                if mime == 'text/html' or (frame_id and frame_id in self.main_frames and not mime):
                     timing = data.get('timing') if isinstance(data.get('timing'), dict) else None
                     ttfb_ms = None
                     if timing is not None:
@@ -641,126 +922,152 @@ def analyze_trace_events(events):
                             hdr = timing.get('receiveHeadersEnd')
                         if isinstance(hdr, (int, float)) and hdr >= 0:
                             ttfb_ms = float(hdr)
-                    ttfb_candidates.append((ts, frame_id, ttfb_ms))
-            continue
+                    self.ttfb_candidates.append((ts, frame_id, ttfb_ms))
 
-        if name == 'RunTask' and ph == 'X':
-            dur = ev.get('dur')
-            if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > LONG_TASK_THRESHOLD_US:
-                if isinstance(ts, (int, float)) and ts > 0:
-                    run_tasks.append((ev.get('pid'), ev.get('tid'), float(ts), float(dur)))
+    def finalize(self):
+        main_frames = self.main_frames
+        nav_starts = self.nav_starts
+        nav_starts_by_id = self.nav_starts_by_id
 
-    # Helper to find the navigationStart timestamp for a paint/response event
-    def _is_main_frame_event(frame_id, is_main):
-        if is_main is False:
-            return False
-        if is_main is True:
+        # Helper to find the navigationStart timestamp for a paint/response event
+        def _is_main_frame_event(frame_id, is_main):
+            if is_main is False:
+                return False
+            if is_main is True:
+                return True
+            if main_frames and frame_id:
+                return frame_id in main_frames
             return True
-        if main_frames and frame_id:
-            return frame_id in main_frames
-        return True
 
-    main_nav_starts = [
-        (ts, frame_id, nav_id)
-        for ts, frame_id, nav_id, is_main in nav_starts
-        if _is_main_frame_event(frame_id, is_main)
-    ]
-    if not main_nav_starts and nav_starts:
-        main_nav_starts = [(ts, frame_id, nav_id) for ts, frame_id, nav_id, _ in nav_starts]
-    main_nav_starts.sort(key=lambda item: item[0])
+        main_nav_starts = [
+            (ts, frame_id, nav_id)
+            for ts, frame_id, nav_id, is_main in nav_starts
+            if _is_main_frame_event(frame_id, is_main)
+        ]
+        if not main_nav_starts and nav_starts:
+            main_nav_starts = [(ts, frame_id, nav_id) for ts, frame_id, nav_id, _ in nav_starts]
+        main_nav_starts.sort(key=lambda item: item[0])
 
-    def _find_nav_start(event_ts, frame_id, nav_id):
-        if nav_id and nav_id in nav_starts_by_id:
-            return nav_starts_by_id[nav_id]
-        matching = [ts for ts, fid, _ in main_nav_starts if ts <= event_ts and (not frame_id or not fid or fid == frame_id)]
-        if matching:
-            return matching[-1]
-        earlier = [ts for ts, _, _ in main_nav_starts if ts <= event_ts]
-        return earlier[-1] if earlier else None
+        def _find_nav_start(event_ts, frame_id, nav_id):
+            if nav_id and nav_id in nav_starts_by_id:
+                return nav_starts_by_id[nav_id]
+            matching = [ts for ts, fid, _ in main_nav_starts if ts <= event_ts and (not frame_id or not fid or fid == frame_id)]
+            if matching:
+                return matching[-1]
+            earlier = [ts for ts, _, _ in main_nav_starts if ts <= event_ts]
+            return earlier[-1] if earlier else None
 
-    # FCP: prefer the latest main-frame navigation's FCP
-    fcp_ms = None
-    main_fcp = [c for c in fcp_candidates if _is_main_frame_event(c[1], c[3])]
-    if main_fcp:
-        ts, frame_id, nav_id, _ = main_fcp[-1]
-        nav_ts = _find_nav_start(ts, frame_id, nav_id)
-        if nav_ts is not None and ts >= nav_ts:
-            fcp_ms = _round_ms((ts - nav_ts) / 1000.0)
+        # FCP: prefer the latest main-frame navigation's FCP
+        fcp_ms = None
+        main_fcp = [c for c in self.fcp_candidates if _is_main_frame_event(c[1], c[3])]
+        if main_fcp:
+            ts, frame_id, nav_id, _ = main_fcp[-1]
+            nav_ts = _find_nav_start(ts, frame_id, nav_id)
+            if nav_ts is not None and ts >= nav_ts:
+                fcp_ms = _round_ms((ts - nav_ts) / 1000.0)
 
-    # LCP: latest candidate for the latest main-frame navigation
-    lcp_ms = None
-    main_lcp = [c for c in lcp_candidates if _is_main_frame_event(c[1], c[4])]
-    if main_lcp:
-        ts, frame_id, nav_id, _, _ = sorted(main_lcp, key=lambda item: (item[0], item[3]))[-1]
-        nav_ts = _find_nav_start(ts, frame_id, nav_id)
-        if nav_ts is not None and ts >= nav_ts:
-            lcp_ms = _round_ms((ts - nav_ts) / 1000.0)
+        # LCP: latest candidate for the latest main-frame navigation
+        lcp_ms = None
+        main_lcp = [c for c in self.lcp_candidates if _is_main_frame_event(c[1], c[4])]
+        if main_lcp:
+            ts, frame_id, nav_id, _, _ = sorted(main_lcp, key=lambda item: (item[0], item[3]))[-1]
+            nav_ts = _find_nav_start(ts, frame_id, nav_id)
+            if nav_ts is not None and ts >= nav_ts:
+                lcp_ms = _round_ms((ts - nav_ts) / 1000.0)
 
-    # TTFB: main-frame HTML document response timing
-    ttfb_ms = None
-    main_ttfb = [c for c in ttfb_candidates if _is_main_frame_event(c[1], None)]
-    if main_ttfb:
-        # Pick the first response after the latest main navigationStart, or fallback to latest candidate
-        latest_nav_ts = main_nav_starts[-1][0] if main_nav_starts else None
-        chosen = None
-        if latest_nav_ts is not None:
-            after_nav = [c for c in main_ttfb if c[0] >= latest_nav_ts]
-            if after_nav:
-                chosen = after_nav[0]
-        if chosen is None:
-            chosen = main_ttfb[0]
-        resp_ts, frame_id, explicit_ms = chosen
-        if explicit_ms is not None:
-            ttfb_ms = _round_ms(explicit_ms)
+        # TTFB: main-frame HTML document response timing
+        ttfb_ms = None
+        main_ttfb = [c for c in self.ttfb_candidates if _is_main_frame_event(c[1], None)]
+        if main_ttfb:
+            # Pick the first response after the latest main navigationStart, or fallback to latest candidate
+            latest_nav_ts = main_nav_starts[-1][0] if main_nav_starts else None
+            chosen = None
+            if latest_nav_ts is not None:
+                after_nav = [c for c in main_ttfb if c[0] >= latest_nav_ts]
+                if after_nav:
+                    chosen = after_nav[0]
+            if chosen is None:
+                chosen = main_ttfb[0]
+            resp_ts, frame_id, explicit_ms = chosen
+            if explicit_ms is not None:
+                ttfb_ms = _round_ms(explicit_ms)
+            else:
+                nav_ts = _find_nav_start(resp_ts, frame_id, None)
+                if nav_ts is not None and resp_ts >= nav_ts:
+                    ttfb_ms = _round_ms((resp_ts - nav_ts) / 1000.0)
+
+        cls_score = _compute_cls(self.layout_shifts)
+        inp_ms = _compute_inp(self.interaction_durations)
+
+        # Long tasks (> 50ms) on renderer main thread (or all RunTask if no thread_name metadata)
+        if self.main_threads:
+            filtered_tasks = [(ts, dur) for pid, tid, ts, dur in self.run_tasks if (pid, tid) in self.main_threads]
         else:
-            nav_ts = _find_nav_start(resp_ts, frame_id, None)
-            if nav_ts is not None and resp_ts >= nav_ts:
-                ttfb_ms = _round_ms((resp_ts - nav_ts) / 1000.0)
+            filtered_tasks = [(ts, dur) for _, _, ts, dur in self.run_tasks]
 
-    cls_score = _compute_cls(layout_shifts)
-    inp_ms = _compute_inp(interaction_durations)
+        base_ts = self.min_ts if self.min_ts is not None else 0.0
+        total_dur_ms = sum(dur / 1000.0 for _, dur in filtered_tasks)
+        tbt_ms = sum((dur - LONG_TASK_THRESHOLD_US) / 1000.0 for _, dur in filtered_tasks)
+        max_task_ms = max((dur / 1000.0 for _, dur in filtered_tasks), default=0.0)
+        top_tasks = [
+            {
+                'startMs': _round_ms((ts - base_ts) / 1000.0),
+                'durationMs': _round_ms(dur / 1000.0),
+            }
+            for ts, dur in sorted(filtered_tasks, key=lambda item: item[1], reverse=True)[:TOP_LONG_TASKS_LIMIT]
+        ]
 
-    # Long tasks (> 50ms) on renderer main thread (or all RunTask if no thread_name metadata)
-    if main_threads:
-        filtered_tasks = [(ts, dur) for pid, tid, ts, dur in run_tasks if (pid, tid) in main_threads]
-    else:
-        filtered_tasks = [(ts, dur) for _, _, ts, dur in run_tasks]
+        duration_ms = (
+            _round_ms((self.max_ts - self.min_ts) / 1000.0)
+            if (self.min_ts is not None and self.max_ts is not None and self.max_ts >= self.min_ts)
+            else 0.0
+        )
 
-    base_ts = min_ts if min_ts is not None else 0.0
-    total_dur_ms = sum(dur / 1000.0 for _, dur in filtered_tasks)
-    tbt_ms = sum((dur - LONG_TASK_THRESHOLD_US) / 1000.0 for _, dur in filtered_tasks)
-    max_task_ms = max((dur / 1000.0 for _, dur in filtered_tasks), default=0.0)
-    top_tasks = [
-        {
-            'startMs': _round_ms((ts - base_ts) / 1000.0),
-            'durationMs': _round_ms(dur / 1000.0),
+        return {
+            'eventCount': self.event_count,
+            'durationMs': duration_ms,
+            'webVitals': {
+                'lcp_ms': lcp_ms,
+                'cls': cls_score,
+                'inp_ms': inp_ms,
+                'fcp_ms': fcp_ms,
+                'ttfb_ms': ttfb_ms,
+            },
+            'longTasks': {
+                'count': len(filtered_tasks),
+                'totalDurationMs': _round_ms(total_dur_ms),
+                'totalBlockingTimeMs': _round_ms(tbt_ms),
+                'maxDurationMs': _round_ms(max_task_ms),
+                'top': top_tasks,
+            },
         }
-        for ts, dur in sorted(filtered_tasks, key=lambda item: item[1], reverse=True)[:TOP_LONG_TASKS_LIMIT]
-    ]
 
-    duration_ms = _round_ms((max_ts - min_ts) / 1000.0) if (min_ts is not None and max_ts is not None and max_ts >= min_ts) else 0.0
 
-    return {
-        'eventCount': event_count,
-        'durationMs': duration_ms,
-        'webVitals': {
-            'lcp_ms': lcp_ms,
-            'cls': cls_score,
-            'inp_ms': inp_ms,
-            'fcp_ms': fcp_ms,
-            'ttfb_ms': ttfb_ms,
-        },
-        'longTasks': {
-            'count': len(filtered_tasks),
-            'totalDurationMs': _round_ms(total_dur_ms),
-            'totalBlockingTimeMs': _round_ms(tbt_ms),
-            'maxDurationMs': _round_ms(max_task_ms),
-            'top': top_tasks,
-        },
-    }
+def analyze_trace_events(events):
+    """Extract Core Web Vitals, long tasks (>50ms), and metadata from Chromium trace events."""
+    analyzer = _TraceAnalyzer()
+    for ev in events:
+        analyzer.feed_event(ev)
+    return analyzer.finalize()
 
 
 def analyze_trace_file(path):
-    """Load a saved Chromium trace (.json or .json.gz) and return its parsed summary."""
-    events = _load_trace_events(path)
-    return analyze_trace_events(events)
+    """Stream-parse a saved Chromium trace (.json or .json.gz) and return its parsed summary."""
+    file_path = Path(path)
+    analyzer = _TraceAnalyzer()
+    parser = _TraceJsonStreamParser(analyzer.feed_event)
+    utf8_decoder = codecs.getincrementaldecoder('utf-8')()
+    opener = gzip.open if str(file_path).lower().endswith('.gz') else open
+    with opener(file_path, 'rb') as fh:
+        while True:
+            chunk = fh.read(IO_READ_CHUNK_SIZE)
+            if not chunk:
+                break
+            text = utf8_decoder.decode(chunk, final=False)
+            if text:
+                parser.feed(text)
+    tail = utf8_decoder.decode(b'', final=True)
+    if tail:
+        parser.feed(tail)
+    parser.finish()
+    return analyzer.finalize()

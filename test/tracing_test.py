@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import subprocess
 import sys
 import tempfile
 import time
@@ -266,6 +267,7 @@ class MockTraceSocket:
         refuse_start=None,
         data_loss=False,
         omit_stream=False,
+        stream_compression=None,
     ):
         self.incoming = queue.Queue()
         self.sent = []
@@ -275,6 +277,7 @@ class MockTraceSocket:
         self.refuse_start = refuse_start
         self.data_loss = data_loss
         self.omit_stream = omit_stream
+        self.stream_compression = stream_compression
         self._chunk_idx = 0
         self.io_closed = []
 
@@ -294,6 +297,8 @@ class MockTraceSocket:
             params = {'dataLossOccurred': self.data_loss}
             if not self.omit_stream:
                 params['stream'] = 'stream-42'
+            if self.stream_compression is not None:
+                params['streamCompression'] = self.stream_compression
             self.incoming.put(json.dumps({
                 'method': 'Tracing.tracingComplete',
                 'sessionId': 'trace-session',
@@ -305,7 +310,8 @@ class MockTraceSocket:
                 self._chunk_idx += 1
                 eof = self._chunk_idx >= len(self.chunks)
                 if self.base64_chunks:
-                    data = base64.b64encode(raw_chunk.encode('utf-8')).decode('ascii')
+                    raw_bytes = raw_chunk if isinstance(raw_chunk, bytes) else raw_chunk.encode('utf-8')
+                    data = base64.b64encode(raw_bytes).decode('ascii')
                     self.incoming.put(json.dumps({'id': msg['id'], 'result': {'data': data, 'base64Encoded': True, 'eof': eof}}))
                 else:
                     self.incoming.put(json.dumps({'id': msg['id'], 'result': {'data': raw_chunk, 'eof': eof}}))
@@ -513,6 +519,241 @@ class RecorderLifecycle(unittest.TestCase):
                 self.assertIn('detached', recorder.status()['error'])
                 with self.assertRaisesRegex(RuntimeError, 'detached'):
                     recorder.stop(out_path)
+
+    def test_stop_does_not_reread_written_file_on_uncompressed_stream(self):
+        payload = sample_trace_payload()
+        expected = analyze_trace_events(payload['traceEvents'])
+        raw = json.dumps(payload)
+        mid = len(raw) // 2
+        with tempfile.TemporaryDirectory() as home:
+            for filename in ('no_reread.json', 'no_reread.json.gz'):
+                with self.subTest(filename=filename):
+                    socket = MockTraceSocket(chunks=[raw[:mid], raw[mid:]])
+                    out_path = Path(home) / 'traces' / filename
+                    with (
+                        patch('websockets.sync.client.connect', return_value=socket),
+                        patch.object(
+                            tracing,
+                            'analyze_trace_file',
+                            side_effect=AssertionError('stop() should not re-read uncompressed trace output'),
+                        ),
+                    ):
+                        recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1')
+                        result = recorder.stop(out_path)
+                    self.assertTrue(out_path.is_file())
+                    for key in ('eventCount', 'durationMs', 'webVitals', 'longTasks'):
+                        self.assertEqual(result[key], expected[key])
+
+    def test_stop_handles_mid_utf8_split_across_base64_chunks(self):
+        payload = sample_trace_payload()
+        payload['traceEvents'].append({
+            'name': 'ConsoleMessage',
+            'cat': 'blink.console',
+            'ph': 'I',
+            'ts': 1_500_000,
+            'pid': 100,
+            'tid': 1,
+            'args': {'message': 'café 日本語 🚀 trace'},
+        })
+        expected = analyze_trace_events(payload['traceEvents'])
+        raw_bytes = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        emoji_idx = raw_bytes.index('🚀'.encode('utf-8'))
+        cjk_idx = raw_bytes.index('日'.encode('utf-8'))
+        chunks = [
+            raw_bytes[:cjk_idx + 1],
+            raw_bytes[cjk_idx + 1:emoji_idx + 2],
+            raw_bytes[emoji_idx + 2:],
+        ]
+        socket = MockTraceSocket(chunks=chunks, base64_chunks=True)
+        with tempfile.TemporaryDirectory() as home:
+            out_path = Path(home) / 'traces' / 'utf8_split.json'
+            with patch('websockets.sync.client.connect', return_value=socket):
+                recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1')
+                result = recorder.stop(out_path)
+            for key in ('eventCount', 'durationMs', 'webVitals', 'longTasks'):
+                self.assertEqual(result[key], expected[key])
+            self.assertEqual(out_path.read_bytes(), raw_bytes)
+
+    def test_stop_falls_back_to_analyze_trace_file_when_stream_is_gzip_compressed(self):
+        payload = sample_trace_payload()
+        expected = analyze_trace_events(payload['traceEvents'])
+        gz_bytes = gzip.compress(json.dumps(payload).encode('utf-8'))
+        mid = len(gz_bytes) // 2
+        socket = MockTraceSocket(
+            chunks=[gz_bytes[:mid], gz_bytes[mid:]],
+            base64_chunks=True,
+            stream_compression='gzip',
+        )
+        with tempfile.TemporaryDirectory() as home:
+            out_path = Path(home) / 'traces' / 'stream_gz.json.gz'
+            with patch('websockets.sync.client.connect', return_value=socket):
+                recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1')
+                result = recorder.stop(out_path)
+            for key in ('eventCount', 'durationMs', 'webVitals', 'longTasks'):
+                self.assertEqual(result[key], expected[key])
+
+
+class StreamingTraceParserTests(unittest.TestCase):
+    def _parse_chunks(self, chunks):
+        analyzer = tracing._TraceAnalyzer()
+        parser = tracing._TraceJsonStreamParser(analyzer.feed_event)
+        for chunk in chunks:
+            parser.feed(chunk)
+        parser.finish()
+        return analyzer.finalize()
+
+    def test_chunk_splits_mid_header_mid_object_and_metadata_before_trace_events(self):
+        events = sample_trace_payload()['traceEvents']
+        expected = analyze_trace_events(events)
+        payload = {
+            'metadata': {
+                'clock-domain': 'LINUX_CLOCK_MONOTONIC',
+                'traceEvents': [{'name': 'RunTask', 'ph': 'X', 'ts': 1000, 'dur': 999_999}],
+            },
+            'displayTimeUnit': 'ms',
+            'traceEvents': events,
+            'otherData': {'version': 1, 'flags': [True, False, None, 123456]},
+        }
+        raw = json.dumps(payload, indent=2)
+
+        # Split specifically inside the "traceEvents" header, colon, and array body
+        te_pos = raw.index('"traceEvents"', raw.index('displayTimeUnit'))
+        targeted_splits = [
+            raw[:te_pos + 6],
+            raw[te_pos + 6:te_pos + 13],
+            raw[te_pos + 13:te_pos + 15],
+            raw[te_pos + 15:te_pos + 50],
+            raw[te_pos + 50:],
+        ]
+        self.assertEqual(self._parse_chunks(targeted_splits), expected)
+
+        for step in (1, 3, 7, 19, 128):
+            with self.subTest(step=step):
+                chunks = [raw[i:i + step] for i in range(0, len(raw), step)]
+                self.assertEqual(self._parse_chunks(chunks), expected)
+
+    def test_top_level_array_and_empty_or_non_list_trace_events(self):
+        events = sample_trace_payload()['traceEvents']
+        expected = analyze_trace_events(events)
+        raw_array = json.dumps(events)
+        for step in (5, 37, len(raw_array)):
+            with self.subTest(step=step):
+                chunks = [raw_array[i:i + step] for i in range(0, len(raw_array), step)]
+                self.assertEqual(self._parse_chunks(chunks), expected)
+
+        zero_summary = analyze_trace_events([])
+        for doc in (
+            '[]',
+            '{}',
+            '{"traceEvents": []}',
+            '{"traceEvents": null}',
+            '{"traceEvents": {"nested": 1}}',
+            '{"metadata": {"k": "v"}}',
+            '12345',
+            '"scalar"',
+        ):
+            with self.subTest(doc=doc):
+                chunks = [doc[i:i + 2] for i in range(0, len(doc), 2)]
+                self.assertEqual(self._parse_chunks(chunks), zero_summary)
+
+    def test_analyze_trace_events_accepts_generator(self):
+        events = sample_trace_payload()['traceEvents']
+        self.assertEqual(analyze_trace_events(ev for ev in events), analyze_trace_events(events))
+
+    def test_analyze_trace_file_mid_utf8_chunk_boundary_oversized_event_and_gzip_roundtrip(self):
+        events = list(sample_trace_payload()['traceEvents'])
+        # Place a multi-byte UTF-8 sequence across the 256 KiB IO_READ_CHUNK_SIZE boundary
+        # and include a single event larger than 256 KiB.
+        padding_len = tracing.IO_READ_CHUNK_SIZE - 50
+        events.append({
+            'name': 'BigEvent',
+            'cat': 'devtools.timeline',
+            'ph': 'I',
+            'ts': 1_500_000,
+            'pid': 100,
+            'tid': 1,
+            'args': {'blob': ('a' * padding_len) + ('🚀日本語é' * 20) + ('b' * 30_000)},
+        })
+        expected = analyze_trace_events(events)
+        raw_bytes = json.dumps({'metadata': {'m': 1}, 'traceEvents': events}, ensure_ascii=False).encode('utf-8')
+        self.assertGreater(len(raw_bytes), tracing.IO_READ_CHUNK_SIZE)
+
+        with tempfile.TemporaryDirectory() as home:
+            json_path = Path(home) / 'utf8_big.json'
+            gz_path = Path(home) / 'utf8_big.json.gz'
+            json_path.write_bytes(raw_bytes)
+            with gzip.open(gz_path, 'wb') as fh:
+                fh.write(raw_bytes)
+
+            self.assertEqual(analyze_trace_file(json_path), expected)
+            self.assertEqual(analyze_trace_file(gz_path), expected)
+
+    def test_analyze_trace_file_raises_on_truncated_or_malformed_json(self):
+        bad_docs = [
+            '',
+            '   ',
+            '{',
+            '{"traceEvents": [',
+            '{"traceEvents": [{"name": "RunTask"',
+            '{"traceEvents" []}',
+            '{"traceEvents": [1,]}',
+            '[] trailing',
+            '{"traceEvents": []} extra',
+            'not-json',
+        ]
+        with tempfile.TemporaryDirectory() as home:
+            for idx, doc in enumerate(bad_docs):
+                with self.subTest(doc=doc):
+                    path = Path(home) / f'bad_{idx}.json'
+                    path.write_text(doc, encoding='utf-8')
+                    with self.assertRaises(json.JSONDecodeError):
+                        analyze_trace_file(path)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux ru_maxrss memory bound check')
+    def test_analyze_trace_file_peak_rss_stays_bounded_on_large_trace(self):
+        base_events = sample_trace_payload()['traceEvents']
+        filler = json.dumps({
+            'name': 'FunctionCall',
+            'cat': 'devtools.timeline,disabled-by-default-devtools.timeline.stack',
+            'ph': 'X',
+            'ts': 1_500_000,
+            'dur': 120,
+            'pid': 100,
+            'tid': 1,
+            'args': {'data': {'functionName': 'render', 'url': 'https://example.com/app.js', 'lineNumber': 42}},
+        })
+        target_bytes = 15 * 1024 * 1024
+        with tempfile.TemporaryDirectory() as home:
+            trace_path = Path(home) / 'large_15m.json'
+            written = 0
+            with open(trace_path, 'w', encoding='utf-8') as fh:
+                fh.write('{"traceEvents":[')
+                for idx, ev in enumerate(base_events):
+                    if idx > 0:
+                        fh.write(',')
+                    s = json.dumps(ev)
+                    fh.write(s)
+                    written += len(s) + 1
+                while written < target_bytes:
+                    fh.write(',')
+                    fh.write(filler)
+                    written += len(filler) + 1
+                fh.write(']}')
+
+            python_dir = str(Path(__file__).resolve().parents[1] / 'python')
+            probe = (
+                'import json, resource, sys; '
+                f'sys.path.insert(0, {python_dir!r}); '
+                'import tracing; '
+                f'res = tracing.analyze_trace_file({str(trace_path)!r}); '
+                'rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0; '
+                'print(json.dumps({"rss_mb": rss_mb, "lcp_ms": res["webVitals"]["lcp_ms"], "eventCount": res["eventCount"]}))'
+            )
+            out = subprocess.check_output([sys.executable, '-c', probe], text=True)
+            stats = json.loads(out.strip())
+            self.assertEqual(stats['lcp_ms'], 350.0)
+            self.assertGreater(stats['eventCount'], 40_000)
+            self.assertLess(stats['rss_mb'], 45.0)
 
 
 if __name__ == '__main__':
