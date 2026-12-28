@@ -1165,13 +1165,24 @@ class Tab:
         self.session, self.ended, self.inflight = session, False, {}
         self.router.register(self)
 
+    def _tracer_active(self):
+        recorder = self.tracer
+        if recorder is None:
+            return False
+        status = getattr(recorder, "status", None)
+        if callable(status):
+            snapshot = status()
+            if isinstance(snapshot, dict):
+                return bool(snapshot.get("active", True))
+        return True
+
     def overrides(self):
         """What this worker holds on the tab and a new session starts without."""
         active = {
             "viewport": self._viewport is not None,
             "emulation": bool(self._emulation),
             "interception": self.interceptor is not None,
-            "tracing": self.tracer is not None,
+            "tracing": self._tracer_active(),
         }
         return [name for name, on in active.items() if on]
 
@@ -1751,10 +1762,14 @@ class Tab:
             validate_categories(categories)
             validate_max_duration(max_duration_s)
             validated_path = resolve_trace_path(file_path, target=tab.target) if file_path is not None else None
-            if tab.tracer is not None:
+            if tab._tracer_active():
                 raise ValueError("a trace is already active on this tab; call trace_stop() before starting another")
             if tab.ws_url is None:
                 raise RuntimeError("tracing needs the browser WebSocket; reopen through the bridge")
+            if tab.tracer is not None:
+                deadline = None if math.isinf(tab.deadline) else tab.deadline
+                with contextlib.suppress(Exception):
+                    tab.stop_tracer(deadline=deadline)
             tab.tracer = TraceRecorder(
                 tab.ws_url(),
                 tab.target,
