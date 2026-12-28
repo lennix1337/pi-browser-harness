@@ -37,7 +37,7 @@ NETWORK_HEADER_VALUE_LIMIT = 4096
 NETWORK_BODY_DEFAULT_LIMIT = 65536
 SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key"})
 NETWORK_DETAIL_ONLY_KEYS = frozenset({"requestHeaders", "responseHeaders"})
-DOWNLOAD_STATES = frozenset({"inProgress", "completed", "canceled"})
+DOWNLOAD_STATES = frozenset({"inProgress", "completed", "canceled", "failed"})
 _DOWNLOAD_UNSAFE_CHARS = re.compile(r'[<>:"|?*]')
 _DOWNLOAD_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _DOWNLOAD_FS_LOCK = threading.RLock()
@@ -2228,13 +2228,24 @@ class Tab:
                 raise RuntimeError("Target is outside the visible page")
         return left, top, right, bottom
 
+    def _tracer_active(self):
+        recorder = self.tracer
+        if recorder is None:
+            return False
+        status = getattr(recorder, "status", None)
+        if callable(status):
+            snapshot = status()
+            if isinstance(snapshot, dict):
+                return bool(snapshot.get("active", True))
+        return True
+
     def overrides(self):
         """What this worker holds on the tab and a new session starts without."""
         active = {
             "viewport": self._viewport is not None,
             "emulation": bool(self._emulation),
             "interception": self.interceptor is not None,
-            "tracing": self.tracer is not None,
+            "tracing": self._tracer_active(),
         }
         return [name for name, on in active.items() if on]
 
@@ -2322,7 +2333,7 @@ class Tab:
                 if "totalBytes" in params and params["totalBytes"] is not None:
                     entry["totalBytes"] = params["totalBytes"]
                 if state == "completed":
-                    if entry["path"] is not None or guid in self._finalizing_downloads:
+                    if entry["state"] in ("completed", "failed") or entry["path"] is not None or guid in self._finalizing_downloads:
                         return None
                     self._finalizing_downloads.add(guid)
                     suggested = entry["suggestedFilename"]
@@ -2338,9 +2349,14 @@ class Tab:
                 claimed = {e["path"] for e in self.download_entries.values() if e.get("path")}
             final_path = self._finalize_download(guid, suggested, file_path, claimed)
             with self.lock:
-                entry["path"] = final_path
-                entry["state"] = "completed"
-                self.download_reports.append(f"[download completed] {entry['suggestedFilename']} -> {final_path}")
+                if final_path is None:
+                    entry["path"] = None
+                    entry["state"] = "failed"
+                    self.download_reports.append(f"[download failed] {entry['suggestedFilename']}")
+                else:
+                    entry["path"] = final_path
+                    entry["state"] = "completed"
+                    self.download_reports.append(f"[download completed] {entry['suggestedFilename']} -> {final_path}")
         finally:
             with self.lock:
                 self._finalizing_downloads.discard(guid)
@@ -2348,7 +2364,6 @@ class Tab:
     def _finalize_download(self, guid, suggested_filename, file_path=None, claimed=None):
         directory = downloads_dir()
         with _DOWNLOAD_FS_LOCK:
-            dest = _unique_download_path(directory, suggested_filename, claimed=claimed)
             src = None
             if isinstance(file_path, str) and file_path:
                 candidate = Path(file_path)
@@ -2358,7 +2373,10 @@ class Tab:
                 guid_path = directory / guid
                 if guid_path.is_file():
                     src = guid_path
-            if src is not None and src.resolve() != dest.resolve():
+            if src is None:
+                return None
+            dest = _unique_download_path(directory, suggested_filename, claimed=claimed)
+            if src.resolve() != dest.resolve():
                 try:
                     os.replace(src, dest)
                 except OSError:
@@ -2649,29 +2667,36 @@ class Tab:
             print(f"[ok] upload [{id}] {len(files)} file(s)")
             return ax.Printed("upload")
 
+        def _require_download_capture():
+            if tab.away:
+                raise ValueError("this tab is in another PC's browser, which writes downloads to its own disk: local download capture requires a local browser (without host)")
+            if not tab.captures_downloads:
+                raise ValueError("downloads of this browser are left alone: capture requires the browser this package starts, or a tab opened with isolatedContext")
+
         def downloads(state=None):
+            _require_download_capture()
             if state is not None and state not in DOWNLOAD_STATES:
-                raise ValueError("downloads(state=...) must be 'inProgress', 'completed', 'canceled', or None")
+                raise ValueError("downloads(state=...) must be 'inProgress', 'completed', 'canceled', 'failed', or None")
             tab.router.pump()
             with tab.lock:
                 entries = [dict(entry) for entry in tab.download_entries.values() if state is None or entry["state"] == state]
             return entries
 
         def wait_for_download(timeout=30.0, filename=None):
-            if tab.away:
-                raise ValueError("this tab is in another PC's browser, which writes downloads to its own disk: local download capture requires a local browser (without host)")
-            if not tab.captures_downloads:
-                raise ValueError("downloads of this browser are left alone: capture requires the browser this package starts, or a tab opened with isolatedContext")
+            _require_download_capture()
             if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
                 raise ValueError("wait_for_download(timeout=...) must be a positive number")
             if filename is not None and (not isinstance(filename, str) or not filename):
                 raise ValueError("wait_for_download(filename=...) must be a non-empty string")
-            deadline = time.monotonic() + float(timeout)
+            start = time.monotonic()
+            requested_deadline = start + float(timeout)
+            deadline = min(requested_deadline, tab.deadline)
             while True:
                 tab.router.pump()
                 with tab.lock:
                     for guid, entry in tab.download_entries.items():
-                        if entry["state"] != "completed" or guid in tab._waited_downloads:
+                        state = entry["state"]
+                        if state not in ("completed", "canceled", "failed") or guid in tab._waited_downloads:
                             continue
                         if filename is not None:
                             suggested = entry.get("suggestedFilename") or ""
@@ -2679,11 +2704,19 @@ class Tab:
                             if filename not in suggested and filename not in saved:
                                 continue
                         tab._waited_downloads.add(guid)
-                        return dict(entry)
-                if time.monotonic() >= deadline:
+                        if state == "completed":
+                            return dict(entry)
+                        name = entry.get("suggestedFilename") or guid
+                        if state == "canceled":
+                            raise RuntimeError(f"download canceled: {name}")
+                        raise RuntimeError(f"download failed: {name}")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     suffix = f" matching {filename!r}" if filename is not None else ""
+                    if tab.deadline < requested_deadline:
+                        raise TimeoutError(f"wait_for_download timed out at cell deadline{suffix}")
                     raise TimeoutError(f"wait_for_download timed out after {timeout}s{suffix}")
-                time.sleep(0.05)
+                time.sleep(min(0.05, remaining))
 
         def js(expression):
             tab._await_action()
@@ -2838,10 +2871,14 @@ class Tab:
             validate_categories(categories)
             validate_max_duration(max_duration_s)
             validated_path = resolve_trace_path(file_path, target=tab.target) if file_path is not None else None
-            if tab.tracer is not None:
+            if tab._tracer_active():
                 raise ValueError("a trace is already active on this tab; call trace_stop() before starting another")
             if tab.ws_url is None:
                 raise RuntimeError("tracing needs the browser WebSocket; reopen through the bridge")
+            if tab.tracer is not None:
+                deadline = None if math.isinf(tab.deadline) else tab.deadline
+                with contextlib.suppress(Exception):
+                    tab.stop_tracer(deadline=deadline)
             tab.tracer = TraceRecorder(
                 tab.ws_url(),
                 tab.target,
@@ -2998,6 +3035,72 @@ class Tab:
             print(f"[pdf] {path}")
             return ax.Printed(str(path))
 
+        def cookies(name=None, redact=None):
+            import storage
+            return storage.list_cookies(tab, name=name, redact=redact)
+
+        def cookie_set(name, value, path=None, domain=None, secure=None, http_only=None, same_site=None, expires=None):
+            import storage
+            return storage.set_cookie(
+                tab,
+                name,
+                value,
+                path=path,
+                domain=domain,
+                secure=secure,
+                http_only=http_only,
+                same_site=same_site,
+                expires=expires,
+            )
+
+        def cookie_delete(name, path=None, domain=None):
+            import storage
+            return storage.delete_cookie(tab, name, path=path, domain=domain)
+
+        def cookie_clear():
+            import storage
+            return storage.clear_cookies(tab)
+
+        def local_storage(key=None, redact=None):
+            import storage
+            return storage.read_storage(tab, "localStorage", key=key, redact=redact)
+
+        def local_storage_set(key, value):
+            import storage
+            return storage.set_storage_item(tab, "localStorage", key, value)
+
+        def local_storage_delete(key):
+            import storage
+            return storage.delete_storage_item(tab, "localStorage", key)
+
+        def local_storage_clear():
+            import storage
+            return storage.clear_storage(tab, "localStorage")
+
+        def session_storage(key=None, redact=None):
+            import storage
+            return storage.read_storage(tab, "sessionStorage", key=key, redact=redact)
+
+        def session_storage_set(key, value):
+            import storage
+            return storage.set_storage_item(tab, "sessionStorage", key, value)
+
+        def session_storage_delete(key):
+            import storage
+            return storage.delete_storage_item(tab, "sessionStorage", key)
+
+        def session_storage_clear():
+            import storage
+            return storage.clear_storage(tab, "sessionStorage")
+
+        def storage_state_save(file_path=None):
+            import storage
+            return storage.save_storage_state(tab, file_path=file_path, refused_cls=Refused)
+
+        def storage_state_load(file_path, clear=True):
+            import storage
+            return storage.load_storage_state(tab, file_path, clear=clear, refused_cls=Refused)
+
         def cdp(method, session_id=None, **params):
             return tab.cdp(method, session_id=session_id, **params)
 
@@ -3010,6 +3113,12 @@ class Tab:
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
                 "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop,
                 "trace_start": trace_start, "trace_stop": trace_stop, "trace_status": trace_status,
+                "cookies": cookies, "cookie_set": cookie_set, "cookie_delete": cookie_delete, "cookie_clear": cookie_clear,
+                "local_storage": local_storage, "local_storage_set": local_storage_set,
+                "local_storage_delete": local_storage_delete, "local_storage_clear": local_storage_clear,
+                "session_storage": session_storage, "session_storage_set": session_storage_set,
+                "session_storage_delete": session_storage_delete, "session_storage_clear": session_storage_clear,
+                "storage_state_save": storage_state_save, "storage_state_load": storage_state_load,
                 "resize": resize, "emulate": emulate, "screenshot": screenshot, "pdf": pdf}
 
     def _read(self, method, session_id=None, **params):

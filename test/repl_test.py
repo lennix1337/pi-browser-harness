@@ -2276,7 +2276,13 @@ class Downloads(unittest.TestCase):
             self.assertEqual([c["guid"] for c in canceled], ["g-b"])
             self.assertEqual(tab.namespace["downloads"](state="inProgress"), [])
 
-            # Already-returned download is not returned again; waiting times out cleanly.
+            # Unconsumed canceled download raises RuntimeError immediately and is then consumed.
+            canceled_wait = tab.run("wait_for_download(timeout=0.5)")
+            self.assertEqual(canceled_wait["status"], "error")
+            self.assertIn("RuntimeError", canceled_wait["error"])
+            self.assertIn("b.txt", canceled_wait["error"])
+
+            # Already-returned and already-handled downloads are not returned again; waiting times out cleanly.
             timed_out = tab.run("wait_for_download(timeout=0.05)")
             self.assertEqual(timed_out["status"], "error")
             self.assertIn("TimeoutError", timed_out["error"])
@@ -2434,6 +2440,112 @@ class Downloads(unittest.TestCase):
             self.assertEqual(scandir_calls, 1)
             self.assertLessEqual(lexists_calls, 200 * 3, "probing must stay O(1) amortized per call")
 
+    def test_wait_for_download_fails_immediately_on_cancel_and_does_not_poison_later_waits(self):
+        import os
+        import tempfile
+        import time
+
+        harness, router, tab = make_tab(self)
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}):
+            dl_dir = Path(root) / "downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            (dl_dir / "g-next").write_text("ok", encoding="utf-8")
+
+            harness.events = [
+                self.begin("owned-target", "g-cancel", filename="broken.csv"),
+                self.progress("g-cancel", state="inProgress", received=10, total=100),
+            ]
+            orig_pump = router.pump
+            pumps = 0
+
+            def pump_with_cancel():
+                nonlocal pumps
+                pumps += 1
+                if pumps == 2:
+                    harness.events = [self.progress("g-cancel", state="canceled", received=10, total=100)]
+                return orig_pump()
+
+            started = time.monotonic()
+            with patch.object(router, "pump", side_effect=pump_with_cancel):
+                res = tab.run("kept_var = 42\nwait_for_download(timeout=5.0)")
+            elapsed = time.monotonic() - started
+            self.assertEqual(res["status"], "error")
+            self.assertIn("RuntimeError", res["error"])
+            self.assertIn("broken.csv", res["error"])
+            self.assertLess(elapsed, 0.5, "canceled download must fail within one poll cycle, not wait for timeout")
+            self.assertEqual(tab.namespace["kept_var"], 42)
+
+            # A later unrelated download succeeds without tripping on the prior cancellation.
+            harness.events = [
+                self.begin("owned-target", "g-next", filename="good.csv"),
+                self.progress("g-next", state="completed", received=2, total=2),
+            ]
+            ok = tab.run("res = wait_for_download(timeout=1.0)\nres")
+            self.assertEqual(ok["status"], "ok")
+            self.assertEqual(tab.namespace["res"]["guid"], "g-next")
+            self.assertEqual(tab.namespace["res"]["state"], "completed")
+
+    def test_wait_for_download_clamps_to_tab_deadline_and_preserves_repl_state(self):
+        import time
+
+        _, _, tab = make_tab(self)
+        tab.run("saved = 'still here'")
+        started = time.monotonic()
+        tab.deadline = started + 0.08
+        res = tab.run("wait_for_download(timeout=30.0)")
+        elapsed = time.monotonic() - started
+        self.assertEqual(res["status"], "error")
+        self.assertIn("TimeoutError", res["error"])
+        self.assertLess(elapsed, 0.5, "wait_for_download must stop at tab.deadline instead of waiting 30s")
+        self.assertEqual(tab.run("saved")["output"], "'still here'\n")
+
+    def test_downloads_refuses_away_and_non_capturing_tabs_with_same_guidance(self):
+        _, _, away_tab = make_tab(self, away=True)
+        away_dl = away_tab.run("downloads()")
+        away_wait = away_tab.run("wait_for_download(timeout=0.1)")
+        self.assertEqual(away_dl["status"], "error")
+        self.assertIn("ValueError", away_dl["error"])
+        self.assertEqual(away_dl["error"], away_wait["error"])
+
+        _, _, non_cap_tab = make_tab(self, captures_downloads=False)
+        non_cap_dl = non_cap_tab.run("downloads()")
+        non_cap_wait = non_cap_tab.run("wait_for_download(timeout=0.1)")
+        self.assertEqual(non_cap_dl["status"], "error")
+        self.assertIn("ValueError", non_cap_dl["error"])
+        self.assertEqual(non_cap_dl["error"], non_cap_wait["error"])
+
+    def test_missing_source_file_marks_download_failed_with_no_path(self):
+        import os
+        import tempfile
+
+        harness, router, tab = make_tab(self)
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}):
+            self.assertIsNone(tab._finalize_download("g-missing", "ghost.csv", file_path=str(Path(root) / "nope.csv")))
+
+            harness.events = [
+                self.begin("owned-target", "g-missing", filename="ghost.csv"),
+                self.progress("g-missing", state="completed", received=12, total=12, file_path=str(Path(root) / "nope.csv")),
+            ]
+            router.pump()
+
+            failed = tab.namespace["downloads"](state="failed")
+            self.assertEqual(len(failed), 1)
+            self.assertEqual(failed[0]["guid"], "g-missing")
+            self.assertEqual(failed[0]["state"], "failed")
+            self.assertIsNone(failed[0]["path"])
+
+            wait_res = tab.run("wait_for_download(timeout=1.0)")
+            self.assertEqual(wait_res["status"], "error")
+            self.assertIn("RuntimeError", wait_res["error"])
+            self.assertIn("ghost.csv", wait_res["error"])
+            self.assertIn("[download failed] ghost.csv", wait_res["output"])
+            self.assertNotIn("[download completed]", wait_res["output"])
+
+            # Handled failed download is consumed and does not break later waits.
+            later = tab.run("wait_for_download(timeout=0.05)")
+            self.assertEqual(later["status"], "error")
+            self.assertIn("TimeoutError", later["error"])
+
 
 class Tracing(unittest.TestCase):
     def _mock_trace_socket(self, events=None, refuse_start=None):
@@ -2556,10 +2668,121 @@ class Tracing(unittest.TestCase):
                 raise RuntimeError("tracer teardown failed")
 
         tab.tracer = BrokenTracer()
+        self.assertIn("tracing", tab.overrides())
+        dup = tab.run("trace_start()")
+        self.assertEqual(dup["status"], "error")
+        self.assertIn("already active", dup["error"])
         with self.assertRaisesRegex(RuntimeError, "tracer teardown failed"):
             tab.close()
         self.assertIsNone(tab.tracer)
         self.assertIsNone(router.get(tab.session))
+
+    def test_trace_timeout_marks_override_inactive_and_allows_restart(self):
+        import json
+        import os
+        import tempfile
+        import time
+
+        _, _, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+        self.addCleanup(tab.close)
+        socket1 = self._mock_trace_socket()
+        with patch("websockets.sync.client.connect", return_value=socket1):
+            started = tab.run("trace_start(max_duration_s=0.5)")
+            self.assertEqual(started["status"], "ok", started)
+        self.assertIn("tracing", tab.overrides())
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not tab.tracer.status()["timedOut"]:
+            time.sleep(0.02)
+
+        status_res = tab.run("import json\nprint(json.dumps(trace_status()))")
+        self.assertEqual(status_res["status"], "ok", status_res)
+        status = json.loads(status_res["output"].strip())
+        self.assertFalse(status["active"])
+        self.assertTrue(status["timedOut"])
+        self.assertIn("max_duration_s", status["error"])
+        self.assertNotIn("tracing", tab.overrides())
+
+        socket2 = self._mock_trace_socket()
+        with tempfile.TemporaryDirectory() as home:
+            with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": home}), patch("websockets.sync.client.connect", return_value=socket2):
+                restarted = tab.run("import json\nprint(json.dumps(trace_start()))")
+                self.assertEqual(restarted["status"], "ok", restarted)
+                self.assertTrue(socket1.closed)
+                self.assertIn("tracing", tab.overrides())
+                stopped = tab.run("trace_stop()")
+                self.assertEqual(stopped["status"], "ok", stopped)
+        self.assertNotIn("tracing", tab.overrides())
+
+        socket3 = self._mock_trace_socket()
+        with patch("websockets.sync.client.connect", return_value=socket3):
+            started3 = tab.run("trace_start(max_duration_s=0.5)")
+            self.assertEqual(started3["status"], "ok", started3)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not tab.tracer.status()["timedOut"]:
+            time.sleep(0.02)
+        self.assertNotIn("tracing", tab.overrides())
+        tab.join("session-2")
+        self.assertIsNone(tab.tracer)
+        self.assertNotIn("tracing", tab.take_cleared())
+
+        socket4 = self._mock_trace_socket()
+        with patch("websockets.sync.client.connect", return_value=socket4):
+            started4 = tab.run("trace_start(max_duration_s=0.5)")
+            self.assertEqual(started4["status"], "ok", started4)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not tab.tracer.status()["timedOut"]:
+            time.sleep(0.02)
+        stop_err = tab.run("trace_stop()")
+        self.assertEqual(stop_err["status"], "error")
+        self.assertIn("RuntimeError", stop_err["error"])
+        self.assertIsNone(tab.tracer)
+
+    def test_trace_detach_marks_override_inactive_and_allows_restart(self):
+        import json
+        import time
+
+        _, _, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+        self.addCleanup(tab.close)
+        socket1 = self._mock_trace_socket()
+        with patch("websockets.sync.client.connect", return_value=socket1):
+            self.assertEqual(tab.run("trace_start()")["status"], "ok")
+        self.assertIn("tracing", tab.overrides())
+
+        socket1.incoming.put(json.dumps({
+            "method": "Target.detachedFromTarget",
+            "params": {"sessionId": "trace-sess"},
+        }))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and tab.tracer.status()["active"]:
+            time.sleep(0.01)
+
+        status_res = tab.run("import json\nprint(json.dumps(trace_status()))")
+        self.assertEqual(status_res["status"], "ok", status_res)
+        status = json.loads(status_res["output"].strip())
+        self.assertFalse(status["active"])
+        self.assertFalse(status["timedOut"])
+        self.assertIn("detached", status["error"].lower())
+        self.assertNotIn("tracing", tab.overrides())
+
+        socket2 = self._mock_trace_socket()
+        with patch("websockets.sync.client.connect", return_value=socket2):
+            restarted = tab.run("import json\nprint(json.dumps(trace_start()))")
+        self.assertEqual(restarted["status"], "ok", restarted)
+        self.assertTrue(socket1.closed)
+        self.assertIn("tracing", tab.overrides())
+
+        socket2.incoming.put(json.dumps({
+            "method": "Target.detachedFromTarget",
+            "params": {"sessionId": "trace-sess"},
+        }))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and tab.tracer.status()["active"]:
+            time.sleep(0.01)
+        self.assertNotIn("tracing", tab.overrides())
+        tab.join("session-2")
+        self.assertIsNone(tab.tracer)
+        self.assertNotIn("tracing", tab.take_cleared())
 
 
 class OopifRouting(unittest.TestCase):

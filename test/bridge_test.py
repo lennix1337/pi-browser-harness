@@ -987,6 +987,60 @@ class IsolatedContext(Serve):
             self.assertTrue(outbox[1]["ok"])
             self.assertEqual([c for c in calls if c[0] == "Browser.setDownloadBehavior"], [])
 
+    def test_worker_restart_reapplies_download_behavior_idempotently_for_capturing_tabs_only(self):
+        # After a worker restart, Worker.tab adopts existing tabs (tab is None, fresh=False).
+        answers = {**self.page, "Target.attachToTarget": {"sessionId": "s-new"}}
+
+        # 1. Harness browser default context: configures once across multiple tabs in the same context.
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "browser.json").write_text(json.dumps({"endpoint": ENDPOINT}))
+            _, outbox, calls, _ = self.run_worker(
+                [
+                    self.hello,
+                    self.cell(1, "1", target="t1", session="s1"),
+                    self.cell(2, "2", target="t1", session="s1"),
+                    self.cell(3, "3", target="t2", session="s2"),
+                ],
+                root,
+                answers,
+            )
+            self.assertTrue(all(m["ok"] for m in outbox[1:]))
+            dl_calls = [params for method, _, params in calls if method == "Browser.setDownloadBehavior"]
+            self.assertEqual(len(dl_calls), 1)
+            self.assertEqual(dl_calls[0]["behavior"], "allowAndName")
+            self.assertIs(dl_calls[0]["eventsEnabled"], True)
+            self.assertNotIn("browserContextId", dl_calls[0])
+
+        # 2. Isolated context on external browser: configures once per browserContextId.
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(
+                [
+                    self.hello,
+                    self.cell(1, "1", target="t1", session="s1", browserContextId="ctx-1"),
+                    self.cell(2, "2", target="t2", session="s2", browserContextId="ctx-1"),
+                    self.cell(3, "3", target="t3", session="s3", browserContextId="ctx-2"),
+                ],
+                root,
+                answers,
+            )
+            self.assertTrue(all(m["ok"] for m in outbox[1:]))
+            dl_calls = [params for method, _, params in calls if method == "Browser.setDownloadBehavior"]
+            self.assertEqual([p.get("browserContextId") for p in dl_calls], ["ctx-1", "ctx-2"])
+
+        # 3. Non-capturing tabs (external default context and remote host) never call Browser.setDownloadBehavior.
+        with tempfile.TemporaryDirectory() as root:
+            _, outbox, calls, _ = self.run_worker(
+                [
+                    self.hello,
+                    self.cell(1, "1", target="t-ext", session="s-ext"),
+                    self.cell(2, "2", target="t-remote", session="s-remote", host="desk", browserContextId="ctx-remote"),
+                ],
+                root,
+                answers,
+            )
+            self.assertTrue(all(m["ok"] for m in outbox[1:]))
+            self.assertEqual([c for c in calls if c[0] == "Browser.setDownloadBehavior"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
