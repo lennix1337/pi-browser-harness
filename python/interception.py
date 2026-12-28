@@ -1,13 +1,13 @@
 """Bounded request editing, response fulfillment, and request aborting on a dedicated, tab-scoped CDP session. No request or response values in journals."""
 import base64
 from collections import deque
-from concurrent.futures import Future
 from fnmatch import fnmatchcase
 import json
 import re
-import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
+
+from cdp_session import DedicatedCDPSession, _cdp_error, cdp_error_info, is_valid_text as text
 
 TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 FORBIDDEN_HEADERS = frozenset({'host', 'content-length', 'connection', 'transfer-encoding'})
@@ -27,10 +27,6 @@ CDP_RESOURCE_TYPES_BY_LOWER = {name.lower(): name for name in CDP_RESOURCE_TYPES
 SETUP_TIMEOUT = 5
 
 
-def text(value, maximum=2048, empty=False):
-    return isinstance(value, str) and (empty or bool(value)) and len(value) <= maximum and not any(c in value for c in '\r\n\0')
-
-
 def http_url(value):
     if not text(value, 8192):
         return False
@@ -39,20 +35,6 @@ def http_url(value):
         return u.scheme in {'http', 'https'} and bool(u.hostname) and not u.username and not u.password and (u.port is None or u.port > 0)
     except ValueError:
         return False
-
-
-def _cdp_error_code(error):
-    if isinstance(error, dict):
-        code = error.get('code')
-        if type(code) is int:
-            return code
-    return None
-
-
-def _cdp_error(message, reason):
-    err = RuntimeError(message)
-    err._safe_reason = reason
-    return err
 
 
 def _check_unknown_keys(mapping, allowed, path):
@@ -299,25 +281,21 @@ class RuleSet:
         return 'Fetch.continueRequest', patch, None
 
 
-class Interceptor:
+class Interceptor(DedicatedCDPSession):
+    _backlog_error = 'Interception backlog exceeded; disconnect instead of holding requests'
+    _detach_error = 'Owned target detached; interception released'
+    _transport_error = 'Interception transport lost; connection released, no requests replayed'
+
     def __init__(self, ws_url, target, rules):
-        from websockets.sync.client import connect
         self.rules = RuleSet(rules)
-        self.lock = threading.RLock()
-        self.pending = {}
+        super().__init__()
         self.journal = deque(maxlen=100)
-        self.sequence = 0
-        self.session = None
         self.fetch_enabled = False
-        self.error = None
         self.observed = 0
         self.last_type = None
-        self.ws = connect(ws_url, open_timeout=3, close_timeout=2, max_size=8 * 1024 * 1024, proxy=None)
-        self.thread = threading.Thread(target=self.receive, daemon=True)
-        self.thread.start()
         step = 'Target.attachToTarget'
         try:
-            self.session = self.send(step, {'targetId': target, 'flatten': True}).result(timeout=SETUP_TIMEOUT)['sessionId']
+            self._connect(ws_url, target, max_size=8 * 1024 * 1024, setup_timeout=SETUP_TIMEOUT)
             step = 'Fetch.enable'
             with self.lock:
                 self.fetch_enabled = True
@@ -334,56 +312,22 @@ class Interceptor:
                 reason = getattr(exc, '_safe_reason', 'transport error')
             raise RuntimeError(f'Could not enable tab interception during {step} ({reason}); connection released') from None
 
-    def send(self, method, params):
-        future = Future()
-        with self.lock:
-            if len(self.pending) >= 256:
-                raise RuntimeError('Interception backlog exceeded; disconnect instead of holding requests')
-            self.sequence += 1
-            message = {'id': self.sequence, 'method': method, 'params': params}
-            if self.session:
-                message['sessionId'] = self.session
-            self.pending[self.sequence] = (method, future)
-            try:
-                self.ws.send(json.dumps(message))
-            except Exception:
-                self.pending.pop(self.sequence, None)
-                raise
-        return future
+    def _format_cdp_error(self, method, error):
+        code, _ = cdp_error_info(error)
+        reason = f'CDP error code {code}' if code is not None else 'CDP error'
+        detail = f' (code {code})' if code is not None else ''
+        return _cdp_error(f'CDP {method} refused{detail}; inspect server state before retrying', reason)
 
-    def receive(self):
-        try:
-            for raw in self.ws:
-                message = json.loads(raw)
-                if 'id' in message:
-                    with self.lock:
-                        entry = self.pending.pop(message['id'], None)
-                    if entry is not None:
-                        method, future = entry
-                        if 'error' in message:
-                            code = _cdp_error_code(message['error'])
-                            reason = f'CDP error code {code}' if code is not None else 'CDP error'
-                            detail = f' (code {code})' if code is not None else ''
-                            future.set_exception(_cdp_error(f'CDP {method} refused{detail}; inspect server state before retrying', reason))
-                        else:
-                            future.set_result(message.get('result', {}))
-                elif message.get('method') == 'Fetch.requestPaused' and message.get('sessionId') == self.session:
-                    self.paused(message['params'])
-                elif ((message.get('method') == 'Target.detachedFromTarget' and message.get('params', {}).get('sessionId') == self.session)
-                      or (message.get('method') == 'Inspector.detached' and message.get('sessionId') == self.session)):
-                    self.error = 'Owned target detached; interception released'
-                    break
-        except Exception:
-            self.error = 'Interception transport lost; connection released, no requests replayed'
-        finally:
-            # Disconnecting this dedicated session also releases Fetch pauses after crash/EOF.
-            self.ws.close()
-            with self.lock:
-                self.fetch_enabled = False
-                waiting = list(self.pending.values())
-                self.pending.clear()
-            for method, future in waiting:
-                future.set_exception(_cdp_error(f'CDP {method} failed: interception connection closed; outcome uncertain', 'connection closed'))
+    def _on_event(self, message):
+        if message.get('method') == 'Fetch.requestPaused' and message.get('sessionId') == self.session:
+            self.paused(message['params'])
+
+    def _on_receive_closed_locked(self):
+        # Disconnecting this dedicated session also releases Fetch pauses after crash/EOF.
+        self.fetch_enabled = False
+
+    def _close_error_detail(self):
+        return 'interception connection closed; outcome uncertain'
 
     def _disable_fetch(self):
         with self.lock:
@@ -441,13 +385,11 @@ class Interceptor:
             future = None
             fetch_timeout = 3 if deadline is None else min(3, deadline - time.monotonic())
             with self.lock:
-                if self.thread.is_alive() and self.session and self.fetch_enabled:
+                if self.thread is not None and self.thread.is_alive() and self.session and self.fetch_enabled:
                     self.fetch_enabled = False
                     if fetch_timeout > 0:
                         future = self.send('Fetch.disable', {})
             if future is not None:
                 future.result(timeout=fetch_timeout)
         finally:
-            self.ws.close()
-            join_timeout = 3 if deadline is None else max(0.0, min(3, deadline - time.monotonic()))
-            self.thread.join(timeout=join_timeout)
+            self._disconnect(deadline=deadline)

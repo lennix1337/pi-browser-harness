@@ -570,3 +570,117 @@ test('host open with isolatedContext marks profile isolated and does not claim e
   assert.match(res.value.note, /isolated context "signup-test" on desk/);
   assert.doesNotMatch(res.value.note, /logins of that profile/);
 });
+
+test('adopted child tabs inherit parent context/host, appear in status and action results, and are removed when destroyed', async () => {
+  const calls: Request[] = [];
+  const controller = new Controller(
+    async request => {
+      calls.push(request);
+      if (request.action === 'open') return { target: 'parent-1', session: 's-1', isolatedContext: 'oauth', browserContextId: 'ctx-1' };
+      if (request.action === 'exec' && request.code === 'open-popup') {
+        return {
+          ...ok('clicked', 'https://app.example/login'),
+          adoptedTabs: [
+            { target: 'child-1', session: 's-2', opener: 'parent-1', url: 'https://idp.example/auth', browserContextId: 'ctx-1' },
+            { target: 'unowned-1', session: 's-9', opener: 'stranger', url: 'https://personal.example/' },
+          ],
+        };
+      }
+      if (request.action === 'exec' && request.target === 'child-1' && request.code === 'finish-auth') {
+        return {
+          ...ok('done', 'https://idp.example/done'),
+          destroyedTabs: ['child-1'],
+        };
+      }
+      if (request.action === 'state' && request.target === 'child-1') {
+        return ok('[1] button "Allow"', 'https://idp.example/consent');
+      }
+      if (request.action === 'close') return { success: true };
+      return ok('ok');
+    },
+    async () => true,
+    undefined,
+    async () => 'http://127.0.0.1:19222',
+  );
+
+  await controller.execute({ action: 'open', host: 'desk', isolatedContext: 'oauth' });
+  const trigger = await controller.execute({ action: 'exec', tab: 'parent-1', code: 'open-popup' });
+  assert.equal(trigger.isError, false);
+  assert.deepEqual(trigger.value.adoptedTabs, [{ tab: 'child-1', opener: 'parent-1', url: 'https://idp.example/auth' }]);
+  assert.equal(controller.contextOf('child-1'), 'ctx-1');
+  assert.deepEqual(controller.recordOf('child-1'), {
+    endpoint: 'http://127.0.0.1:19222',
+    host: 'desk',
+    url: 'https://idp.example/auth',
+    context: 'ctx-1',
+  });
+
+  const st = await controller.execute({ action: 'status' });
+  assert.deepEqual(st.value.tabs, ['parent-1', 'child-1']);
+  assert.deepEqual(st.value.childTabs, [{ tab: 'child-1', opener: 'parent-1', url: 'https://idp.example/auth' }]);
+
+  const denied = await controller.execute({ action: 'state', tab: 'unowned-1' });
+  assert.equal(denied.isError, true);
+  assert.equal(denied.value.status, 'invalid_input');
+
+  const childState = await controller.execute({ action: 'state', tab: 'child-1' });
+  assert.equal(childState.isError, false);
+  assert.equal(calls.at(-1)?.host, 'desk');
+  assert.equal(calls.at(-1)?.browserContextId, 'ctx-1');
+  assert.deepEqual((await controller.execute({ action: 'status' })).value.childTabs, [
+    { tab: 'child-1', opener: 'parent-1', url: 'https://idp.example/consent' },
+  ]);
+
+  const finished = await controller.execute({ action: 'exec', tab: 'child-1', code: 'finish-auth' });
+  assert.equal(finished.isError, false);
+  assert.deepEqual(finished.value.destroyedTabs, ['child-1']);
+  assert.deepEqual((await controller.execute({ action: 'status' })).value.tabs, ['parent-1']);
+  assert.equal((await controller.execute({ action: 'status' })).value.childTabs, undefined);
+  assert.equal((await controller.execute({ action: 'state', tab: 'child-1' })).isError, true);
+});
+
+test('controller enforces 16-tab limit across opened and adopted child tabs with a warning', async () => {
+  let seq = 0;
+  const controller = new Controller(async request => {
+    if (request.action === 'open') {
+      seq++;
+      return { target: `t-${seq}`, session: `s-${seq}` };
+    }
+    return {
+      ...ok('spawned'),
+      adoptedTabs: [
+        { target: 'child-ok', session: 'sc-1', opener: 't-1', url: 'https://example.com/1' },
+        { target: 'child-over', session: 'sc-2', opener: 't-1', url: 'https://example.com/2' },
+      ],
+    };
+  });
+
+  for (let i = 0; i < 15; i++) await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444' });
+  const res = await controller.execute({ action: 'exec', tab: 't-1', code: 'spawn()' });
+  assert.equal(res.isError, false);
+  assert.deepEqual(res.value.adoptedTabs, [{ tab: 'child-ok', opener: 't-1', url: 'https://example.com/1' }]);
+  assert.equal(res.value.warnings?.length, 1);
+  assert.match(res.value.warnings[0], /child-over.*16 owned tabs limit reached/);
+  assert.equal((await controller.execute({ action: 'status' })).value.tabs.length, 16);
+  assert.equal((await controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444' })).isError, true);
+});
+
+test('child tabs survive a full limit with a closure, a closed opener and an open that adopts twice', async () => {
+  const child = (target: string, opener: string) => ({ target, session: `s-${target}`, opener, url: `https://example.com/${target}` });
+  let seq = 0, reply: Record<string, unknown> = {};
+  const controller = new Controller(async request => request.action === 'open'
+    ? { target: `t-${++seq}`, session: `s-${seq}`, ...reply }
+    : { ...ok(), ...reply });
+  const open = (url?: string) => controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', ...(url ? { url } : {}) });
+
+  for (let i = 0; i < 16; i++) await open();
+  reply = { destroyedTabs: ['t-2'], adoptedTabs: [child('grandchild', 't-2')] };
+  const swapped = await controller.execute({ action: 'exec', tab: 't-1', code: 'spawn()' });
+  assert.deepEqual((swapped.value.adoptedTabs as { tab: string }[]).map(item => item.tab), ['grandchild']);
+  assert.equal(swapped.value.warnings, undefined);
+
+  let replies = 0;
+  const twice = new Controller(async request => ({ ...(request.action === 'open' ? { target: 'p', session: 's' } : ok()), adoptedTabs: [child(`c-${++replies}`, 'p')] }));
+  const opened = await twice.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', url: 'https://example.com/' });
+  assert.deepEqual((opened.value.adoptedTabs as { tab: string }[]).map(item => item.tab), ['c-1', 'c-2']);
+});

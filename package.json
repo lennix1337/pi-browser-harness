@@ -24,7 +24,7 @@
     "lint:comments": "node scripts/lint-comments.mjs",
     "hooks:install": "git config core.hooksPath .githooks",
     "verify": "npm run check && npm test",
-    "test": "node --import tsx --test test/*.test.ts test/*.test.mjs",
+    "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts test/*.test.mjs",
     "mutations": "node test/mutations.mjs",
     "setup": "uv sync --frozen --python 3.12",
     "browser": "node scripts/browser.mjs",

@@ -101,12 +101,16 @@ const BROWSER_GONE = /Connection refused|WinError 10061/i;
 // external: A lost worker destroys its tab cell namespaces.
 const WORKER_LOST = /Deadline exceeded|Aborted|worker|Bridge|exited/i;
 export class Controller {
-  private tabs = new Map<string, { endpoint: string; target: string; session: string; host?: string; browserContextId?: string; overrides?: string[] }>();
+  private tabs = new Map<string, { endpoint: string; target: string; session: string; host?: string; browserContextId?: string; opener?: string; url?: string; overrides?: string[] }>();
   private contexts = new Map<string, string>();
   private receipts = new Map<string, string>();
   /** When each running tab last had an action. A resting tab has no entry. */
   private awake = new Map<string, number>();
   private tail: Promise<void> = Promise.resolve();
+  /** Owned once: a popup can outlive the tab that opened it. */
+  private released = new Set<string>();
+  /** Turns held or waited for. */
+  private queued = 0;
   /** `start` launches the isolated browser when an `open` without endpoint finds none; without it, that open fails. */
   constructor(private send: Transport, private alive: Probe = cdpAlive, private start?: Start, private link: Link = tunnel) {}
 
@@ -116,9 +120,99 @@ export class Controller {
     return this.tabs.get(tabId)?.browserContextId;
   }
 
+  /** Persisted TabRecord metadata for an owned tab, including adopted child tabs. */
+  recordOf(tabId: string): { endpoint: string; host?: string; url?: string; context?: string } | undefined {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return undefined;
+    return {
+      endpoint: tab.endpoint,
+      ...(tab.host ? { host: tab.host } : {}),
+      ...(tab.url ? { url: tab.url } : {}),
+      ...(tab.browserContextId ? { context: tab.browserContextId } : {}),
+    };
+  }
+
   private releaseTab(tabId: string) {
     this.tabs.delete(tabId);
+    this.released.add(tabId);
     this.awake.delete(tabId);
+  }
+
+  private maxTabsFor(origin: string): number | undefined {
+    let other = 0;
+    for (const entry of this.tabs.values()) if (entry.endpoint !== origin) other++;
+    return other > 0 ? Math.max(0, 16 - other) : undefined;
+  }
+
+  /** Applies what each worker saw between replies. */
+  private syncChildTabs(...batches: [from: { endpoint: string; host?: string }, result: any][]): Record<string, unknown> {
+    const adopted: { tab: string; opener: string; url: string }[] = [];
+    const destroyed: string[] = [];
+    const warnings: string[] = [];
+    const text = (value: unknown) => typeof value === 'string' ? value : '';
+    for (const [from, result] of batches) {
+      if (Array.isArray(result?.destroyedTabs)) {
+        for (const target of result.destroyedTabs) {
+          if (typeof target === 'string' && this.tabs.has(target)) {
+            this.releaseTab(target);
+            destroyed.push(target);
+          }
+        }
+      }
+      if (Array.isArray(result?.adoptedTabs)) {
+        for (const item of result.adoptedTabs) {
+          const target = text(item?.target), session = text(item?.session), opener = text(item?.opener), url = text(item?.url);
+          const context = text(item?.browserContextId);
+          if (!target || !session || !(this.tabs.has(opener) || this.released.has(opener))) continue;
+          const existing = this.tabs.get(target);
+          if (existing) {
+            existing.session = session;
+            if (url) existing.url = url;
+            continue;
+          }
+          if (this.tabs.size >= 16) {
+            warnings.push(`Skipped child tab ${target} opened by ${opener}: 16 owned tabs limit reached; close an unneeded owned tab first.`);
+            continue;
+          }
+          this.tabs.set(target, {
+            endpoint: from.endpoint,
+            target,
+            session,
+            ...(from.host ? { host: from.host } : {}),
+            ...(context ? { browserContextId: context } : {}),
+            opener,
+            ...(url ? { url } : {}),
+          });
+          this.awake.set(target, Date.now());
+          adopted.push({ tab: target, opener, url });
+        }
+      }
+      if (Array.isArray(result?.warnings)) {
+        for (const warning of result.warnings) {
+          if (typeof warning === 'string' && warning && !warnings.includes(warning)) warnings.push(warning);
+        }
+      }
+    }
+    return {
+      ...(adopted.length ? { adoptedTabs: adopted } : {}),
+      ...(destroyed.length ? { destroyedTabs: destroyed } : {}),
+      ...(warnings.length ? { warnings } : {}),
+    };
+  }
+
+  /** Popups open and close between calls and only the worker sees it. A running cell reports them in its own reply. */
+  private async collectChildTabs(browsers: Record<string, string> | undefined): Promise<Record<string, unknown>> {
+    if (this.queued) return {};
+    const release = await this.turn();
+    try {
+      const up = new Map([...this.tabs.values()].filter(tab => browsers?.[tab.endpoint] === 'up').map(tab => [tab.endpoint, tab]));
+      const batches = await Promise.all([...up.values()].map(async ({ endpoint, host }) => {
+        const from = { endpoint, ...(host ? { host } : {}) };
+        // external: A worker that cannot answer keeps its changes for the next action.
+        return [from, await this.send({ action: 'sync', ...from }).catch(() => undefined)] as [typeof from, any];
+      }));
+      return this.syncChildTabs(...batches);
+    } finally { release(); }
   }
 
   private async browsers() {
@@ -175,13 +269,15 @@ export class Controller {
     const before = this.tail;
     let release!: () => void;
     this.tail = before.then(() => new Promise<void>(resolve => { release = resolve; }));
-    if (!signal) { await before; return release; }
+    this.queued++;
+    const done = () => { this.queued--; release(); };
+    if (!signal) { await before; return done; }
     let onAbort!: () => void;
     const aborted = new Promise<never>((_, reject) => { onAbort = () => reject(new Error('Aborted before dispatch')); signal.addEventListener('abort', onAbort, { once: true }); });
     try { await Promise.race([before, aborted]); }
-    catch (error) { before.then(() => release?.()); throw error; }
+    catch (error) { this.queued--; before.then(() => release?.()); throw error; }
     finally { signal.removeEventListener('abort', onAbort); }
-    return release;
+    return done;
   }
 
 
@@ -197,7 +293,12 @@ export class Controller {
       const stray = Object.keys(args).find(key => !accepted.includes(key));
       if (stray !== undefined) throw new Error(`Unknown field "${stray}" for ${action}; accepts: ${accepted.join(', ')}.`);
       if (action === 'status') {
-        return { value: { status: 'ok', ...installation(), tabs: [...this.tabs.keys()], browsers: await this.browsers() }, isError: false };
+        const browsers = await this.browsers();
+        const deltas = await this.collectChildTabs(browsers);
+        const childTabs = [...this.tabs.values()]
+          .filter(entry => entry.opener !== undefined)
+          .map(entry => ({ tab: entry.target, opener: entry.opener!, url: entry.url ?? '' }));
+        return { value: { status: 'ok', ...installation(), tabs: [...this.tabs.keys()], ...(childTabs.length ? { childTabs } : {}), browsers, ...deltas }, isError: false };
       }
       if (action === 'read') return { value: { status: 'ok', ...this.read(args) }, isError: false };
       if (signal?.aborted) throw new Error('Aborted before dispatch');
@@ -209,6 +310,8 @@ export class Controller {
       validatePageArgs(action, args);
       if (tab.host) await this.link(tab.host);
       const request: Request = { action, ...tab };
+      const maxTabs = this.maxTabsFor(tab.endpoint);
+      if (maxTabs !== undefined) request.maxTabs = maxTabs;
       if (action === 'exec') Object.assign(request, { code: args.code, timeout: args.timeout ?? DEFAULT_TIMEOUT });
       if (action === 'state') request.max = args.max ?? 3000;
       if (action === 'screenshot') Object.assign(request, { full: args.full ?? false, maxWidth: args.maxWidth ?? 1280 });
@@ -223,18 +326,22 @@ export class Controller {
       if (action === 'close') {
         if (result?.success !== true) throw new Error('Browser did not confirm tab closure. Inspect before retry.');
         this.releaseTab(args.tab!);
-        return { value: { status: 'ok', tab: args.tab }, isError: false };
+        const deltas = this.syncChildTabs([tab, result]);
+        return { value: { status: 'ok', tab: args.tab, ...deltas }, isError: false };
       }
+      if (typeof result?.url === 'string' && result.url) tab.url = result.url;
+      const deltas = this.syncChildTabs([tab, result]);
       if (action === 'screenshot') {
         if (typeof result?.data !== 'string' || result.data.length > 6 * 1024 * 1024) throw new Error('Screenshot missing or exceeds 6 MiB.');
         const note = this.rejoined(args.tab!, result);
         return { value: { status: 'ok', tab: args.tab, ...(result.url ? { url: result.url } : {}), format: 'jpeg', width: result.width, height: result.height,
-          ...(note ? { note } : {}) },
+          ...(note ? { note } : {}), ...deltas },
           image: result.data, mimeType: 'image/jpeg', isError: false };
       }
       const outcome = this.cell(args.tab!, result);
       const note = this.rejoined(args.tab!, result);
       if (note) outcome.value.note = note;
+      Object.assign(outcome.value, deltas);
       return outcome;
     } catch (error) {
       // external: A tab already closed in Chromium must be released locally to avoid a stale ownership slot.
@@ -317,9 +424,12 @@ export class Controller {
     const away = host !== undefined ? { host } : {};
     const existingContextId = isolatedContext ? this.contexts.get(contextKey(origin, isolatedContext)) : undefined;
     const { outdated } = runtime();
+    const maxTabs = this.maxTabsFor(origin);
+    const limit = maxTabs !== undefined ? { maxTabs } : {};
     const result = await this.send({
       action: 'open',
       endpoint: origin,
+      ...limit,
       ...away,
       ...(viewport ? { viewport } : {}),
       ...(colorScheme ? { colorScheme } : {}),
@@ -358,9 +468,16 @@ export class Controller {
       note: 'exec runs Python cells on this owned tab only (goto, state, click, type, js, network, ...); it never reaches other tabs.' + hostNote,
       next: { tool: 'browser_harness', arguments: { action: 'state', tab } },
     };
-    if (url === 'about:blank') return { value: { status: 'ok', tab, ...opened }, isError: false };
-    const loaded = await this.send({ action: 'exec', ...this.tabs.get(tab)!, code: `goto(${JSON.stringify(url)})`, timeout: DEFAULT_TIMEOUT }, signal)
-      .then(reply => this.cell(tab, reply), (error: Error): Outcome => ({ value: { status: 'outcome_uncertain', tab, message: `The tab is open, its page did not load: ${error.message.slice(0, 500)}` }, isError: true }));
-    return { value: { ...loaded.value, ...opened, status: loaded.value.status }, isError: loaded.isError };
+    const from = { endpoint: origin, ...away };
+    if (url === 'about:blank') return { value: { status: 'ok', tab, ...opened, ...this.syncChildTabs([from, result]) }, isError: false };
+    let reply: any;
+    const loaded = await this.send({ action: 'exec', ...this.tabs.get(tab)!, ...limit, code: `goto(${JSON.stringify(url)})`, timeout: DEFAULT_TIMEOUT }, signal)
+      .then(answer => {
+        reply = answer;
+        const current = this.tabs.get(tab);
+        if (current && typeof reply?.url === 'string' && reply.url) current.url = reply.url;
+        return this.cell(tab, reply);
+      }, (error: Error): Outcome => ({ value: { status: 'outcome_uncertain', tab, message: `The tab is open, its page did not load: ${error.message.slice(0, 500)}` }, isError: true }));
+    return { value: { ...this.syncChildTabs([from, result], [from, reply]), ...loaded.value, ...opened, status: loaded.value.status }, isError: loaded.isError };
   }
 }

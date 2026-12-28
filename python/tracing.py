@@ -13,6 +13,8 @@ import threading
 import time
 import zlib
 
+from cdp_session import DedicatedCDPSession, _cdp_error, cdp_error_info, is_valid_text as _is_valid_text
+
 DEFAULT_CATEGORIES = (
     '-*',
     'blink.console',
@@ -37,24 +39,6 @@ SETUP_TIMEOUT = 5.0
 STOP_TIMEOUT = 20.0
 LONG_TASK_THRESHOLD_US = 50_000.0
 TOP_LONG_TASKS_LIMIT = 10
-
-
-def _cdp_error_info(error):
-    if isinstance(error, dict):
-        code = error.get('code')
-        message = error.get('message')
-        return code if type(code) is int else None, message if isinstance(message, str) else ''
-    return None, ''
-
-
-def _cdp_error(message, reason):
-    err = RuntimeError(message)
-    err._safe_reason = reason
-    return err
-
-
-def _is_valid_text(value, maximum=2048):
-    return isinstance(value, str) and 0 < len(value) <= maximum and not any(c in value for c in '\r\n\0')
 
 
 def validate_categories(categories=None):
@@ -156,8 +140,13 @@ def resolve_trace_path(file_path=None, target='trace', home_dir=None):
     return resolved
 
 
-class TraceRecorder:
+class TraceRecorder(DedicatedCDPSession):
     """Tab-scoped Chromium performance trace recorder on a dedicated WebSocket connection."""
+
+    _backlog_limit = 64
+    _backlog_error = 'Trace recorder backlog exceeded'
+    _detach_error = 'Owned target detached; trace recording aborted'
+    _transport_error = 'Trace recorder transport lost; connection released'
 
     def __init__(
         self,
@@ -168,8 +157,6 @@ class TraceRecorder:
         max_bytes=DEFAULT_MAX_TRACE_BYTES,
         default_file_path=None,
     ):
-        from websockets.sync.client import connect
-
         self.categories, self.trace_config = validate_categories(categories)
         self.max_duration_s = validate_max_duration(max_duration_s)
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1024:
@@ -177,26 +164,17 @@ class TraceRecorder:
         self.max_bytes = max_bytes
         self.default_file_path = default_file_path
 
-        self.lock = threading.RLock()
-        self.pending = {}
-        self.sequence = 0
-        self.session = None
+        super().__init__()
         self.recording = False
         self.stopped = False
         self.timed_out = False
-        self.error = None
         self.started_at = None
         self.complete_future = Future()
         self._timer = None
 
-        self.ws = connect(ws_url, open_timeout=3, close_timeout=2, max_size=16 * 1024 * 1024, proxy=None)
-        self.thread = threading.Thread(target=self.receive, daemon=True)
-        self.thread.start()
-
         step = 'Target.attachToTarget'
         try:
-            attached = self.send(step, {'targetId': target, 'flatten': True}).result(timeout=SETUP_TIMEOUT)
-            self.session = attached['sessionId']
+            self._connect(ws_url, target, max_size=16 * 1024 * 1024, setup_timeout=SETUP_TIMEOUT)
             step = 'Tracing.start'
             params = {
                 'transferMode': 'ReturnAsStream',
@@ -221,80 +199,49 @@ class TraceRecorder:
                 reason = getattr(exc, '_safe_reason', str(exc) or 'transport error')
             raise RuntimeError(f'Could not start trace during {step} ({reason}); connection released') from None
 
-    def send(self, method, params):
-        future = Future()
-        with self.lock:
-            if len(self.pending) >= 64:
-                raise RuntimeError('Trace recorder backlog exceeded')
-            self.sequence += 1
-            message = {'id': self.sequence, 'method': method, 'params': params}
-            if self.session:
-                message['sessionId'] = self.session
-            self.pending[self.sequence] = (method, future)
-            try:
-                self.ws.send(json.dumps(message))
-            except Exception:
-                self.pending.pop(self.sequence, None)
-                raise
-        return future
+    def _format_cdp_error(self, method, error):
+        code, cdp_msg = cdp_error_info(error)
+        if 'tracing' in cdp_msg.lower() and ('already' in cdp_msg.lower() or 'started' in cdp_msg.lower()):
+            reason = f'another browser-wide trace is already running: {cdp_msg}'
+        elif code is not None and cdp_msg:
+            reason = f'CDP error {code}: {cdp_msg}'
+        elif code is not None:
+            reason = f'CDP error code {code}'
+        else:
+            reason = cdp_msg or 'CDP error'
+        return _cdp_error(f'CDP {method} failed ({reason})', reason)
 
-    def receive(self):
-        try:
-            for raw in self.ws:
-                message = json.loads(raw)
-                if 'id' in message:
-                    with self.lock:
-                        entry = self.pending.pop(message['id'], None)
-                    if entry is not None:
-                        method, future = entry
-                        if 'error' in message:
-                            code, cdp_msg = _cdp_error_info(message['error'])
-                            if 'tracing' in cdp_msg.lower() and ('already' in cdp_msg.lower() or 'started' in cdp_msg.lower()):
-                                reason = f'another browser-wide trace is already running: {cdp_msg}'
-                            elif code is not None and cdp_msg:
-                                reason = f'CDP error {code}: {cdp_msg}'
-                            elif code is not None:
-                                reason = f'CDP error code {code}'
-                            else:
-                                reason = cdp_msg or 'CDP error'
-                            future.set_exception(_cdp_error(f'CDP {method} failed ({reason})', reason))
-                        else:
-                            future.set_result(message.get('result', {}))
-                elif message.get('method') == 'Tracing.tracingComplete' and (
-                    message.get('sessionId') in (None, self.session)
-                ):
-                    params = message.get('params') or {}
-                    if not self.complete_future.done():
-                        self.complete_future.set_result(params)
-                elif (
-                    (message.get('method') == 'Target.detachedFromTarget' and message.get('params', {}).get('sessionId') == self.session)
-                    or (message.get('method') == 'Inspector.detached' and message.get('sessionId') == self.session)
-                ):
-                    with self.lock:
-                        self.error = 'Owned target detached; trace recording aborted'
-                        self.recording = False
-                    break
-        except Exception:
-            with self.lock:
-                if not self.stopped and self.error is None:
-                    self.error = 'Trace recorder transport lost; connection released'
-                self.recording = False
-        finally:
-            self._cancel_timer()
-            try:
-                self.ws.close()
-            except Exception:
-                pass
-            with self.lock:
-                self.recording = False
-                waiting = list(self.pending.values())
-                self.pending.clear()
-                err_msg = self.error or 'trace connection closed'
-            for method, future in waiting:
-                if not future.done():
-                    future.set_exception(_cdp_error(f'CDP {method} failed: {err_msg}', 'connection closed'))
+    def _on_event(self, message):
+        if message.get('method') == 'Tracing.tracingComplete' and (
+            message.get('sessionId') in (None, self.session)
+        ):
+            params = message.get('params') or {}
             if not self.complete_future.done():
-                self.complete_future.set_exception(RuntimeError(err_msg))
+                self.complete_future.set_result(params)
+
+    def _on_detached(self):
+        with self.lock:
+            self.error = self._detach_error
+            self.recording = False
+
+    def _on_transport_error(self, _exc):
+        with self.lock:
+            if not self.stopped and self.error is None:
+                self.error = self._transport_error
+            self.recording = False
+
+    def _before_receive_close(self):
+        self._cancel_timer()
+
+    def _on_receive_closed_locked(self):
+        self.recording = False
+
+    def _close_error_detail(self):
+        return self.error or 'trace connection closed'
+
+    def _after_receive_closed(self, close_detail):
+        if not self.complete_future.done():
+            self.complete_future.set_exception(RuntimeError(close_detail))
 
     def _cancel_timer(self):
         with self.lock:
@@ -459,13 +406,7 @@ class TraceRecorder:
 
     def _disconnect(self, deadline=None):
         self._cancel_timer()
-        try:
-            self.ws.close()
-        except Exception:
-            pass
-        join_timeout = 3.0 if deadline is None else max(0.0, min(3.0, deadline - time.monotonic()))
-        if self.thread.is_alive() and threading.current_thread() is not self.thread:
-            self.thread.join(timeout=join_timeout)
+        super()._disconnect(deadline=deadline)
 
     def close(self, deadline=None):
         self._cancel_timer()
@@ -473,7 +414,13 @@ class TraceRecorder:
             future = None
             end_timeout = 3.0 if deadline is None else min(3.0, deadline - time.monotonic())
             with self.lock:
-                should_end = self.thread.is_alive() and self.session is not None and self.recording and not self.stopped
+                should_end = (
+                    self.thread is not None
+                    and self.thread.is_alive()
+                    and self.session is not None
+                    and self.recording
+                    and not self.stopped
+                )
                 self.recording = False
                 self.stopped = True
                 if should_end and end_timeout > 0:
