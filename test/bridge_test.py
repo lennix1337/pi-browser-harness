@@ -1041,6 +1041,203 @@ class IsolatedContext(Serve):
             self.assertTrue(all(m["ok"] for m in outbox[1:]))
             self.assertEqual([c for c in calls if c[0] == "Browser.setDownloadBehavior"], [])
 
+    def test_target_discovery_enables_once_per_daemon_and_re_enables_after_renew(self):
+        answers = {
+            **self.page,
+            "Target.createTarget": {"targetId": "owned"},
+            "Target.attachToTarget": {"sessionId": "s"},
+        }
+        calls = []
+
+        def cdp(method, session_id=None, _response_timeout=5.0, **params):
+            calls.append((method, session_id, params))
+            ans = answers.get(method, {})
+            return ans(params) if callable(ans) else ans
+
+        def send(request, response_timeout=5.0):
+            return {"events": []}
+
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}), \
+                patch("browser_harness.helpers.cdp", cdp), patch("browser_harness.helpers._send", send), \
+                patch("browser_harness._ipc.identify", side_effect=[101, 101, 202]):
+            worker = bridge.Worker(ENDPOINT)
+            worker.renew()
+            worker.dispatch({"action": "open", "endpoint": ENDPOINT})
+            worker.dispatch({"action": "exec", "endpoint": ENDPOINT, "target": "owned", "session": "s", "code": "1"})
+            discover_calls = [p for m, s, p in calls if m == "Target.setDiscoverTargets" and s is None]
+            self.assertEqual(discover_calls, [{"discover": True}])
+
+            worker.renew()
+            worker.dispatch({"action": "exec", "endpoint": ENDPOINT, "target": "owned", "session": "s", "code": "2"})
+            discover_calls = [p for m, s, p in calls if m == "Target.setDiscoverTargets" and s is None]
+            self.assertEqual(discover_calls, [{"discover": True}], "same daemon does not re-enable discovery")
+
+            worker.renew()
+            answers["Target.attachToTarget"] = {"sessionId": "s2"}
+            worker.dispatch({"action": "exec", "endpoint": ENDPOINT, "target": "owned", "session": "s", "code": "3"})
+            discover_calls = [p for m, s, p in calls if m == "Target.setDiscoverTargets" and s is None]
+            self.assertEqual(discover_calls, [{"discover": True}, {"discover": True}], "new daemon re-enables discovery")
+
+    def test_adopts_opener_verified_and_transitive_child_tabs_and_ignores_unrelated_targets(self):
+        calls = []
+        attach_seq = [0]
+        queued_events = []
+
+        def cdp(method, session_id=None, _response_timeout=5.0, **params):
+            calls.append((method, session_id, params))
+            if method == "Target.createBrowserContext":
+                return {"browserContextId": "ctx-iso"}
+            if method == "Target.createTarget":
+                return {"targetId": "parent-1"}
+            if method == "Target.attachToTarget":
+                attach_seq[0] += 1
+                return {"sessionId": f"s-{attach_seq[0]}"}
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"url": "http://127.0.0.1:8080/p"}}
+            if method == "Target.getTargets":
+                return {"targetInfos": [{"type": "page", "targetId": "parent-1", "browserContextId": "ctx-iso"}]}
+            return {}
+
+        def send(request, response_timeout=5.0):
+            if request == {"meta": "drain_events"}:
+                batch = list(queued_events)
+                queued_events.clear()
+                return {"events": batch}
+            return {}
+
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}), \
+                patch("browser_harness.helpers.cdp", cdp), patch("browser_harness.helpers._send", send):
+            worker = bridge.Worker(ENDPOINT)
+            opened = worker.dispatch({"action": "open", "endpoint": ENDPOINT, "isolatedContext": "oauth"})
+            self.assertEqual(opened["target"], "parent-1")
+            self.assertNotIn("adoptedTabs", opened)
+
+            queued_events.extend([
+                {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "personal-1", "type": "page", "url": "https://mail.example/"}}},
+                {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "personal-2", "type": "page", "openerId": "personal-1", "url": "https://bank.example/"}}},
+                {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "sw-1", "type": "service_worker", "openerId": "parent-1", "url": "http://127.0.0.1:8080/sw.js"}}},
+                {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "child-1", "type": "page", "openerId": "parent-1", "url": "about:blank", "browserContextId": "ctx-iso"}}},
+                {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "child-1", "type": "page", "url": "http://127.0.0.1:8080/oauth"}}},
+                {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "grandchild-1", "type": "page", "openerId": "child-1", "url": "http://127.0.0.1:8080/mfa"}}},
+            ])
+            res = worker.dispatch({"action": "exec", "endpoint": ENDPOINT, "target": "parent-1", "session": "s-1", "code": "1"})
+            self.assertEqual(res["adoptedTabs"], [
+                {"target": "child-1", "session": "s-2", "opener": "parent-1", "url": "http://127.0.0.1:8080/oauth", "browserContextId": "ctx-iso"},
+                {"target": "grandchild-1", "session": "s-3", "opener": "child-1", "url": "http://127.0.0.1:8080/mfa", "browserContextId": "ctx-iso"},
+            ])
+            attached_targets = [p["targetId"] for m, _, p in calls if m == "Target.attachToTarget"]
+            self.assertEqual(attached_targets, ["parent-1", "child-1", "grandchild-1"])
+            self.assertIn(("Emulation.setFocusEmulationEnabled", "s-2", {"enabled": True}), calls)
+            self.assertIn(("Emulation.setFocusEmulationEnabled", "s-3", {"enabled": True}), calls)
+            child_tab = worker.held("child-1")
+            self.assertIsNotNone(child_tab)
+            self.assertEqual(child_tab.browser_context_id, "ctx-iso")
+            self.assertTrue(child_tab.captures_downloads)
+            self.assertIsNone(worker.held("personal-1"))
+            self.assertIsNone(worker.held("personal-2"))
+            self.assertIsNone(worker.held("sw-1"))
+
+            queued_events.append({"method": "Target.targetDestroyed", "params": {"targetId": "grandchild-1"}})
+            queued_events.append({"method": "Target.targetDestroyed", "params": {"targetId": "personal-1"}})
+            res2 = worker.dispatch({"action": "exec", "endpoint": ENDPOINT, "target": "parent-1", "session": "s-1", "code": "2"})
+            self.assertEqual(res2["destroyedTabs"], ["grandchild-1"])
+            self.assertNotIn("adoptedTabs", res2)
+            self.assertIsNone(worker.held("grandchild-1"))
+
+    def test_child_tab_inherits_remote_host_without_enabling_downloads_and_default_context_ignores_cdp_context_id(self):
+        queued_events = []
+        attach_seq = [0]
+
+        def cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Target.createTarget":
+                return {"targetId": "remote-parent"}
+            if method == "Target.attachToTarget":
+                attach_seq[0] += 1
+                return {"sessionId": f"rs-{attach_seq[0]}"}
+            if method == "Runtime.evaluate":
+                return {"result": {"value": "/home/user/Profile 1"}}
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"url": "https://app.example/"}}
+            return {}
+
+        def send(request, response_timeout=5.0):
+            if request == {"meta": "drain_events"}:
+                batch = list(queued_events)
+                queued_events.clear()
+                return {"events": batch}
+            return {}
+
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}), \
+                patch("browser_harness.helpers.cdp", cdp), patch("browser_harness.helpers._send", send):
+            worker = bridge.Worker(ENDPOINT)
+            worker.dispatch({"action": "open", "endpoint": ENDPOINT, "host": "desk"})
+            queued_events.append({
+                "method": "Target.targetCreated",
+                "params": {"targetInfo": {"targetId": "remote-child", "type": "page", "openerId": "remote-parent", "url": "https://app.example/pop", "browserContextId": "DEFAULT-CDP-CTX"}},
+            })
+            res = worker.dispatch({"action": "exec", "endpoint": ENDPOINT, "target": "remote-parent", "session": "rs-1", "host": "desk", "code": "1"})
+            self.assertEqual(res["adoptedTabs"], [
+                {"target": "remote-child", "session": "rs-2", "opener": "remote-parent", "url": "https://app.example/pop", "host": "desk"},
+            ])
+            child = worker.held("remote-child")
+            self.assertIsNotNone(child)
+            self.assertEqual(child.host, "desk")
+            self.assertTrue(child.away)
+            self.assertIsNone(child.browser_context_id)
+            self.assertFalse(child.captures_downloads)
+
+    def test_child_tab_cap_enforced_at_16_and_missing_target_race_is_caught_cleanly(self):
+        queued_events = []
+        attach_seq = [0]
+        calls = []
+
+        def cdp(method, session_id=None, _response_timeout=5.0, **params):
+            calls.append((method, session_id, params))
+            if method == "Target.createTarget":
+                return {"targetId": "root-1"}
+            if method == "Target.attachToTarget":
+                if params.get("targetId") == "vanished-child":
+                    raise RuntimeError("{'code': -32602, 'message': 'No target with given id found'}")
+                attach_seq[0] += 1
+                return {"sessionId": f"cap-{attach_seq[0]}"}
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"url": "http://127.0.0.1:8080/p"}}
+            return {}
+
+        def send(request, response_timeout=5.0):
+            if request == {"meta": "drain_events"}:
+                batch = list(queued_events)
+                queued_events.clear()
+                return {"events": batch}
+            return {}
+
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}), \
+                patch("browser_harness.helpers.cdp", cdp), patch("browser_harness.helpers._send", send):
+            worker = bridge.Worker(ENDPOINT)
+            worker.dispatch({"action": "open", "endpoint": ENDPOINT})
+
+            queued_events.append({
+                "method": "Target.targetCreated",
+                "params": {"targetInfo": {"targetId": "vanished-child", "type": "page", "openerId": "root-1", "url": "about:blank"}},
+            })
+            raced = worker.dispatch({"action": "exec", "endpoint": ENDPOINT, "target": "root-1", "session": "cap-1", "code": "1"})
+            self.assertEqual(raced["status"], "ok")
+            self.assertNotIn("adoptedTabs", raced)
+            self.assertIsNone(worker.held("vanished-child"))
+
+            for idx in range(1, 17):
+                queued_events.append({
+                    "method": "Target.targetCreated",
+                    "params": {"targetInfo": {"targetId": f"child-{idx}", "type": "page", "openerId": "root-1", "url": f"http://127.0.0.1:8080/{idx}"}},
+                })
+            capped = worker.dispatch({"action": "exec", "endpoint": ENDPOINT, "target": "root-1", "session": "cap-1", "code": "2"})
+            self.assertEqual(len(capped["adoptedTabs"]), 15)
+            self.assertEqual(len(capped["warnings"]), 1)
+            self.assertIn("child-16", capped["warnings"][0])
+            self.assertIn("16 owned tabs limit reached", capped["warnings"][0])
+            self.assertIsNone(worker.held("child-16"))
+            self.assertNotIn(("Target.attachToTarget", None, {"targetId": "child-16", "flatten": True}), calls)
+
 
 if __name__ == "__main__":
     unittest.main()

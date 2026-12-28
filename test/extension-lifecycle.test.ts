@@ -150,3 +150,75 @@ test('a slow in-flight closeUnused sweep does not delay closeIdle from closing a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('extension syncs adopted and self-closed child tabs into TabRecord', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-browser-child-record-'));
+  const tabsDir = join(dir, 'tabs');
+  const script = join(dir, 'popup-worker.mjs');
+  const parentId = 'A'.repeat(32);
+  const childId = 'B'.repeat(32);
+  writeFileSync(script, `
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.control === 'hello') return process.stdout.write(JSON.stringify({ id: msg.id, control: 'ready' }) + '\\n');
+  if (msg.control === 'ping') return process.stdout.write(JSON.stringify({ id: msg.id, ok: true, control: 'pong' }) + '\\n');
+  if (msg.action === 'open') return process.stdout.write(JSON.stringify({ id: msg.id, ok: true, result: { target: '${parentId}', session: 's-parent' } }) + '\\n');
+  if (msg.action === 'exec' && msg.code === 'spawn') {
+    return process.stdout.write(JSON.stringify({
+      id: msg.id,
+      ok: true,
+      result: {
+        status: 'ok',
+        output: 'spawned\\n',
+        url: 'http://127.0.0.1:9333/parent',
+        adoptedTabs: [{ target: '${childId}', session: 's-child', opener: '${parentId}', url: 'http://127.0.0.1:9333/child' }],
+      },
+    }) + '\\n');
+  }
+  if (msg.action === 'exec' && msg.code === 'close-self') {
+    return process.stdout.write(JSON.stringify({
+      id: msg.id,
+      ok: true,
+      result: {
+        status: 'ok',
+        output: 'closed\\n',
+        url: 'http://127.0.0.1:9333/child',
+        destroyedTabs: ['${childId}'],
+      },
+    }) + '\\n');
+  }
+  process.stdout.write(JSON.stringify({ id: msg.id, ok: true, result: { success: true } }) + '\\n');
+});
+`);
+  let shutdown: (() => Promise<unknown>) | undefined;
+  try {
+    const { handlers, tool } = loadExtension({
+      bridge: { command: { python: process.execPath, args: [script] }, closeGraceMs: 2000 },
+      idle: { minutes: 0, activity: join(dir, 'last-used'), record: join(dir, 'browser.json'), tabs: tabsDir },
+    });
+    shutdown = handlers.get('session_shutdown');
+    const ctx = { sessionManager: { getSessionId: () => 'child-record-session' } };
+
+    const opened = await tool.execute('c1', { action: 'open', endpoint: 'http://127.0.0.1:9333' }, undefined, undefined, ctx);
+    assert.equal(opened.isError, false);
+    assert.equal(existsSync(join(tabsDir, `${parentId}.json`)), true);
+
+    const spawned = await tool.execute('c2', { action: 'exec', tab: parentId, code: 'spawn' }, undefined, undefined, ctx);
+    assert.equal(spawned.isError, false);
+    const childFile = join(tabsDir, `${childId}.json`);
+    assert.equal(existsSync(childFile), true, 'adopted child tab must be written to TabRecord');
+    assert.deepEqual(JSON.parse(readFileSync(childFile, 'utf8')), {
+      endpoint: 'http://127.0.0.1:9333',
+      url: 'http://127.0.0.1:9333/child',
+    });
+
+    const selfClosed = await tool.execute('c3', { action: 'exec', tab: childId, code: 'close-self' }, undefined, undefined, ctx);
+    assert.equal(selfClosed.isError, false);
+    assert.equal(existsSync(childFile), false, 'destroyed child tab must be removed from TabRecord');
+  } finally {
+    if (shutdown) await shutdown();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
