@@ -113,10 +113,12 @@ def _normalize_cookie(cookie, redact=True, value_limit=MAX_COOKIE_VALUE_LEN):
     raw_value = cookie.get("value", "")
     if not isinstance(raw_value, str):
         raw_value = str(raw_value)
+    value_truncated = False
     if redact:
         value = REDACTED
     elif value_limit is not None and len(raw_value) > value_limit:
         value = raw_value[:value_limit]
+        value_truncated = True
     else:
         value = raw_value
     raw_expires = cookie.get("expires", -1)
@@ -138,16 +140,21 @@ def _normalize_cookie(cookie, redact=True, value_limit=MAX_COOKIE_VALUE_LEN):
         entry["sameSite"] = _SAME_SITE_MAP[same_site.lower()]
     else:
         entry["sameSite"] = "Lax"
+    if value_truncated:
+        entry["valueTruncated"] = True
+        entry["totalLength"] = len(raw_value)
     return entry
 
 
-def list_cookies(tab, name=None, redact=None):
+def list_cookies(tab, name=None, redact=None, include_meta=False):
     """List active-origin cookies (values redacted by default) or get a single named cookie."""
     current_url, _, _ = validate_active_origin(tab._page_url())
     if name is not None:
         _validate_cookie_name(name, "cookies")
     if redact is not None and not isinstance(redact, bool):
         raise ValueError("cookies(redact=...) must be a boolean")
+    if not isinstance(include_meta, bool):
+        raise ValueError("cookies(include_meta=...) must be a boolean")
     should_redact = (name is None) if redact is None else redact
     result = tab._read("Network.getCookies", urls=[current_url])
     raw_cookies = result.get("cookies") if isinstance(result, dict) else []
@@ -156,13 +163,43 @@ def list_cookies(tab, name=None, redact=None):
     if name is not None:
         for item in raw_cookies:
             if isinstance(item, dict) and item.get("name") == name:
-                return _normalize_cookie(item, redact=should_redact, value_limit=MAX_COOKIE_SET_VALUE_LEN)
+                normalized = _normalize_cookie(item, redact=should_redact, value_limit=MAX_COOKIE_SET_VALUE_LEN)
+                clipped = 1 if normalized.get("valueTruncated") else 0
+                truncated = clipped > 0
+                if truncated:
+                    print(
+                        f"[cookies] warning: output truncated (returned=1, total=1, clipped=1; "
+                        f"value clipped to {MAX_COOKIE_SET_VALUE_LEN}/{normalized['totalLength']} chars)"
+                    )
+                if include_meta:
+                    return {
+                        "items": normalized,
+                        "truncated": truncated,
+                        "totalCount": 1,
+                        "clippedCount": clipped,
+                    }
+                return normalized
+        if include_meta:
+            return {"items": None, "truncated": False, "totalCount": 0, "clippedCount": 0}
         return None
-    return [
+    valid_cookies = [item for item in raw_cookies if isinstance(item, dict)]
+    total_count = len(valid_cookies)
+    items = [
         _normalize_cookie(item, redact=should_redact, value_limit=MAX_COOKIE_VALUE_LEN)
-        for item in raw_cookies[:MAX_COOKIES]
-        if isinstance(item, dict)
+        for item in valid_cookies[:MAX_COOKIES]
     ]
+    clipped_count = sum(1 for item in items if item.get("valueTruncated"))
+    truncated = len(items) < total_count or clipped_count > 0
+    if truncated:
+        print(f"[cookies] warning: output truncated (returned={len(items)}, total={total_count}, clipped={clipped_count})")
+    if include_meta:
+        return {
+            "items": items,
+            "truncated": truncated,
+            "totalCount": total_count,
+            "clippedCount": clipped_count,
+        }
+    return items
 
 
 def set_cookie(tab, name, value, path=None, domain=None, secure=None, http_only=None, same_site=None, expires=None):
@@ -278,7 +315,13 @@ def _validate_storage_key(key, helper_name):
     return key
 
 
-def _read_raw_storage_entries(tab, storage_name, max_items=MAX_STORAGE_ITEMS, value_limit=MAX_STORAGE_VALUE_LEN, total_limit=MAX_STORAGE_TOTAL_CHARS):
+def _read_raw_storage_entries_with_meta(
+    tab,
+    storage_name,
+    max_items=MAX_STORAGE_ITEMS,
+    value_limit=MAX_STORAGE_VALUE_LEN,
+    total_limit=MAX_STORAGE_TOTAL_CHARS,
+):
     js = (
         f"(() => {{"
         f"const s = window[{json.dumps(storage_name)}];"
@@ -287,46 +330,135 @@ def _read_raw_storage_entries(tab, storage_name, max_items=MAX_STORAGE_ITEMS, va
         f"keys.sort();"
         f"const out = [];"
         f"let used = 0;"
+        f"let totalCount = 0;"
+        f"let clippedCount = 0;"
+        f"let stopped = false;"
         f"for (const k of keys) {{"
-        f"  if (out.length >= {int(max_items)}) break;"
         f"  const v = s.getItem(k);"
         f"  if (v === null) continue;"
-        f"  const clipped = {int(value_limit)} > 0 ? v.slice(0, {int(value_limit)}) : v;"
-        f"  if ({int(total_limit)} > 0 && used + k.length + clipped.length > {int(total_limit)}) break;"
+        f"  totalCount++;"
+        f"  if (stopped) continue;"
+        f"  if (out.length >= {int(max_items)}) {{ stopped = true; continue; }}"
+        f"  const wasClipped = {int(value_limit)} > 0 && v.length > {int(value_limit)};"
+        f"  const clipped = wasClipped ? v.slice(0, {int(value_limit)}) : v;"
+        f"  if ({int(total_limit)} > 0 && used + k.length + clipped.length > {int(total_limit)}) {{ stopped = true; continue; }}"
         f"  used += k.length + clipped.length;"
+        f"  if (wasClipped) clippedCount++;"
         f"  out.push([k, clipped]);"
         f"}}"
-        f"return out;"
+        f"return {{ entries: out, totalCount, clippedCount }};"
         f"}})()"
     )
-    entries = _eval_storage(tab, js, mutating=False)
-    if not isinstance(entries, list):
-        return []
-    return [(k, v) for pair in entries if isinstance(pair, list) and len(pair) == 2 for k, v in [(pair[0], pair[1])] if isinstance(k, str) and isinstance(v, str)]
+    raw = _eval_storage(tab, js, mutating=False)
+    if isinstance(raw, dict) and isinstance(raw.get("entries"), list):
+        entries = [
+            (k, v)
+            for pair in raw["entries"]
+            if isinstance(pair, list) and len(pair) == 2
+            for k, v in [(pair[0], pair[1])]
+            if isinstance(k, str) and isinstance(v, str)
+        ]
+        total_count = int(raw.get("totalCount", len(entries)))
+        clipped_count = int(raw.get("clippedCount", 0))
+        return entries, total_count, clipped_count
+    if not isinstance(raw, list):
+        return [], 0, 0
+    entries = []
+    used = 0
+    total_count = 0
+    clipped_count = 0
+    stopped = False
+    for pair in raw:
+        if not (isinstance(pair, list) and len(pair) == 2):
+            continue
+        k, v = pair[0], pair[1]
+        if not (isinstance(k, str) and isinstance(v, str)):
+            continue
+        total_count += 1
+        if stopped:
+            continue
+        if len(entries) >= int(max_items):
+            stopped = True
+            continue
+        was_clipped = int(value_limit) > 0 and len(v) > int(value_limit)
+        clipped = v[: int(value_limit)] if was_clipped else v
+        if int(total_limit) > 0 and used + len(k) + len(clipped) > int(total_limit):
+            stopped = True
+            continue
+        used += len(k) + len(clipped)
+        if was_clipped:
+            clipped_count += 1
+        entries.append((k, clipped))
+    return entries, total_count, clipped_count
 
 
-def read_storage(tab, storage_name, key=None, redact=None):
+def _read_raw_storage_entries(tab, storage_name, max_items=MAX_STORAGE_ITEMS, value_limit=MAX_STORAGE_VALUE_LEN, total_limit=MAX_STORAGE_TOTAL_CHARS):
+    entries, _, _ = _read_raw_storage_entries_with_meta(
+        tab,
+        storage_name,
+        max_items=max_items,
+        value_limit=value_limit,
+        total_limit=total_limit,
+    )
+    return entries
+
+
+def read_storage(tab, storage_name, key=None, redact=None, include_meta=False):
     """Read web storage (localStorage or sessionStorage) for the active origin."""
     helper_name = "local_storage" if storage_name == "localStorage" else "session_storage"
     validate_active_origin(tab._page_url())
     if redact is not None and not isinstance(redact, bool):
         raise ValueError(f"{helper_name}(redact=...) must be a boolean")
+    if not isinstance(include_meta, bool):
+        raise ValueError(f"{helper_name}(include_meta=...) must be a boolean")
     if key is not None:
         _validate_storage_key(key, helper_name)
         should_redact = False if redact is None else redact
         js = f"window[{json.dumps(storage_name)}].getItem({json.dumps(key)})"
         val = _eval_storage(tab, js, mutating=False)
         if val is None:
+            if include_meta:
+                return {"items": None, "truncated": False, "totalCount": 0, "clippedCount": 0}
             return None
         if should_redact:
+            if include_meta:
+                return {"items": REDACTED, "truncated": False, "totalCount": 1, "clippedCount": 0}
             return REDACTED
         text = str(val)
-        return text[:MAX_STORAGE_TOTAL_CHARS]
+        was_clipped = len(text) > MAX_STORAGE_TOTAL_CHARS
+        out_val = text[:MAX_STORAGE_TOTAL_CHARS]
+        clipped_count = 1 if was_clipped else 0
+        if was_clipped:
+            print(
+                f"[{helper_name}] warning: output truncated (returned=1, total=1, clipped=1; "
+                f"value clipped to {MAX_STORAGE_TOTAL_CHARS}/{len(text)} chars)"
+            )
+        if include_meta:
+            return {
+                "items": out_val,
+                "truncated": was_clipped,
+                "totalCount": 1,
+                "clippedCount": clipped_count,
+            }
+        return out_val
     should_redact = True if redact is None else redact
-    entries = _read_raw_storage_entries(tab, storage_name)
-    if should_redact:
-        return {k: REDACTED for k, _ in entries}
-    return {k: v for k, v in entries}
+    entries, total_count, raw_clipped_count = _read_raw_storage_entries_with_meta(tab, storage_name)
+    clipped_count = 0 if should_redact else raw_clipped_count
+    truncated = len(entries) < total_count or clipped_count > 0
+    if truncated:
+        print(
+            f"[{helper_name}] warning: output truncated "
+            f"(returned={len(entries)}, total={total_count}, clipped={clipped_count})"
+        )
+    items = {k: REDACTED for k, _ in entries} if should_redact else {k: v for k, v in entries}
+    if include_meta:
+        return {
+            "items": items,
+            "truncated": truncated,
+            "totalCount": total_count,
+            "clippedCount": clipped_count,
+        }
+    return items
 
 
 def set_storage_item(tab, storage_name, key, value):
@@ -477,13 +609,15 @@ def save_storage_state(tab, file_path=None, refused_cls=PermissionError, home_di
     raw_cookies = cookie_res.get("cookies") if isinstance(cookie_res, dict) else []
     if not isinstance(raw_cookies, list):
         raw_cookies = []
+    valid_cookies = [item for item in raw_cookies if isinstance(item, dict) and item.get("name")]
+    cookies_total = len(valid_cookies)
     cookies_out = [
         _normalize_cookie(item, redact=False, value_limit=None)
-        for item in raw_cookies[:MAX_COOKIES]
-        if isinstance(item, dict) and item.get("name")
+        for item in valid_cookies[:MAX_COOKIES]
     ]
+    cookies_dropped = max(0, cookies_total - len(cookies_out))
 
-    ls_entries = _read_raw_storage_entries(
+    ls_entries, ls_total, _ = _read_raw_storage_entries_with_meta(
         tab,
         "localStorage",
         max_items=MAX_STORAGE_ITEMS,
@@ -491,6 +625,8 @@ def save_storage_state(tab, file_path=None, refused_cls=PermissionError, home_di
         total_limit=MAX_STATE_FILE_BYTES,
     )
     local_storage_out = [{"name": k, "value": v} for k, v in ls_entries]
+    ls_dropped = max(0, ls_total - len(local_storage_out))
+    truncated = cookies_dropped > 0 or ls_dropped > 0
 
     payload = {
         "cookies": cookies_out,
@@ -498,19 +634,33 @@ def save_storage_state(tab, file_path=None, refused_cls=PermissionError, home_di
     }
     _write_private_json(resolved, payload)
     print(f"[storage_state] {resolved}")
+    if truncated:
+        parts = []
+        if cookies_dropped > 0:
+            parts.append(f"cookies {len(cookies_out)}/{cookies_total} ({cookies_dropped} dropped)")
+        if ls_dropped > 0:
+            parts.append(f"localStorage {len(local_storage_out)}/{ls_total} ({ls_dropped} dropped)")
+        print(f"[storage_state] warning: snapshot truncated ({', '.join(parts)})")
     return {
         "path": str(resolved),
         "origin": origin,
         "cookies": len(cookies_out),
+        "cookiesTotal": cookies_total,
+        "cookiesDropped": cookies_dropped,
         "localStorage": len(local_storage_out),
+        "localStorageTotal": ls_total,
+        "localStorageDropped": ls_dropped,
+        "truncated": truncated,
     }
 
 
-def load_storage_state(tab, file_path, clear=True, refused_cls=PermissionError, home_dir=None):
+def load_storage_state(tab, file_path, clear=True, allow_mismatch=False, refused_cls=PermissionError, home_dir=None):
     """Restore active-origin cookies and localStorage from a Playwright-compatible JSON snapshot."""
     _guard_storage_state(tab, refused_cls)
     if not isinstance(clear, bool):
         raise ValueError("storage_state_load(clear=...) must be a boolean")
+    if not isinstance(allow_mismatch, bool):
+        raise ValueError("storage_state_load(allow_mismatch=...) must be a boolean")
     current_url, origin, parsed = validate_active_origin(tab._page_url())
     resolved = resolve_storage_state_path(file_path, target=tab.target, home_dir=home_dir, require_path=True)
 
@@ -528,15 +678,68 @@ def load_storage_state(tab, file_path, clear=True, refused_cls=PermissionError, 
     if not isinstance(raw_cookies, list) or not isinstance(raw_origins, list):
         raise ValueError("storage state JSON must contain 'cookies' and 'origins' lists")
 
+    snapshot_origins = []
+    seen_origins = set()
+    seen_hosts = set()
+
+    def _record_origin(value):
+        if value not in seen_origins:
+            seen_origins.add(value)
+            snapshot_origins.append(value)
+            parsed_orig = urlparse(value)
+            if parsed_orig.hostname:
+                seen_hosts.add(parsed_orig.hostname.lower())
+
+    ls_pairs = []
+    origins_skipped = 0
+    ls_dropped = 0
+    for entry in raw_origins:
+        if not isinstance(entry, dict):
+            origins_skipped += 1
+            continue
+        entry_origin = entry.get("origin")
+        if isinstance(entry_origin, str) and entry_origin.strip():
+            _record_origin(entry_origin.strip())
+        if entry_origin != origin:
+            origins_skipped += 1
+            continue
+        items = entry.get("localStorage")
+        if not isinstance(items, list):
+            continue
+        for pair in items:
+            if isinstance(pair, dict) and isinstance(pair.get("name"), str) and isinstance(pair.get("value"), str):
+                if len(ls_pairs) >= MAX_STORAGE_ITEMS:
+                    ls_dropped += 1
+                    continue
+                key = _validate_storage_key(pair["name"], "local_storage_set")
+                value = pair["value"]
+                if len(value) > MAX_STORAGE_SET_VALUE_LEN:
+                    raise ValueError(f"local_storage_set(value=...) must be a string (<= {MAX_STORAGE_SET_VALUE_LEN} chars)")
+                ls_pairs.append([key, value])
+
     cookie_params = []
     cookies_skipped = 0
-    for item in raw_cookies[:MAX_COOKIES]:
+    cookies_domain_mismatched = 0
+    cookies_dropped = 0
+    for item in raw_cookies:
         if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not isinstance(item.get("value"), str):
             cookies_skipped += 1
             continue
         dom = item.get("domain")
+        if isinstance(dom, str) and dom.strip():
+            cand_host = dom.strip().lstrip(".").lower()
+            if cand_host and cand_host not in seen_hosts:
+                seen_hosts.add(cand_host)
+                clean_dom = dom.strip()
+                if clean_dom not in seen_origins:
+                    seen_origins.add(clean_dom)
+                    snapshot_origins.append(clean_dom)
         if dom is not None and not _domain_matches_host(dom, parsed.hostname):
             cookies_skipped += 1
+            cookies_domain_mismatched += 1
+            continue
+        if len(cookie_params) >= MAX_COOKIES:
+            cookies_dropped += 1
             continue
         params = {"name": item["name"], "value": item["value"], "url": current_url}
         if isinstance(dom, str) and dom:
@@ -556,20 +759,14 @@ def load_storage_state(tab, file_path, clear=True, refused_cls=PermissionError, 
             params["expires"] = float(expires)
         cookie_params.append(params)
 
-    ls_pairs = []
-    for entry in raw_origins:
-        if not isinstance(entry, dict) or entry.get("origin") != origin:
-            continue
-        items = entry.get("localStorage")
-        if not isinstance(items, list):
-            continue
-        for pair in items[:MAX_STORAGE_ITEMS]:
-            if isinstance(pair, dict) and isinstance(pair.get("name"), str) and isinstance(pair.get("value"), str):
-                key = _validate_storage_key(pair["name"], "local_storage_set")
-                value = pair["value"]
-                if len(value) > MAX_STORAGE_SET_VALUE_LEN:
-                    raise ValueError(f"local_storage_set(value=...) must be a string (<= {MAX_STORAGE_SET_VALUE_LEN} chars)")
-                ls_pairs.append([key, value])
+    has_other_origin_entries = origins_skipped > 0 or cookies_domain_mismatched > 0
+    if has_other_origin_entries and not cookie_params and not ls_pairs and not allow_mismatch:
+        origins_desc = ", ".join(snapshot_origins) if snapshot_origins else "(unknown)"
+        raise ValueError(
+            f"storage_state_load origin mismatch: active origin is {origin!r}, "
+            f"but snapshot only has entries for [{origins_desc}] (0 matching cookies or localStorage items); "
+            f"navigate to a matching origin or pass allow_mismatch=True"
+        )
 
     tab.effect = True
     if clear:
@@ -597,12 +794,25 @@ def load_storage_state(tab, file_path, clear=True, refused_cls=PermissionError, 
                     cookies_restored += 1
 
     ls_restored = _restore_storage_items(tab, "localStorage", ls_pairs, clear=clear)
+    truncated = cookies_dropped > 0 or ls_dropped > 0
+    if truncated:
+        parts = []
+        if cookies_dropped > 0:
+            parts.append(f"cookies dropped={cookies_dropped}")
+        if ls_dropped > 0:
+            parts.append(f"localStorage dropped={ls_dropped}")
+        print(f"[storage_state] warning: load truncated ({', '.join(parts)})")
 
     return {
         "path": str(resolved),
         "origin": origin,
         "cookiesRestored": cookies_restored,
         "cookiesSkipped": cookies_skipped,
+        "cookiesDropped": cookies_dropped,
         "localStorageRestored": ls_restored,
+        "localStorageDropped": ls_dropped,
+        "originsSkipped": origins_skipped,
+        "snapshotOrigins": snapshot_origins,
+        "truncated": truncated,
         "cleared": clear,
     }
