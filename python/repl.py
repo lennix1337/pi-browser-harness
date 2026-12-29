@@ -20,11 +20,13 @@ import threading
 import time
 import traceback
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ax  # noqa: E402  vendored from browser-use 1.0.12, never edited
+from harness_paths import harness_home  # noqa: E402
 
 OUTPUT_LIMIT = 1_000_000
 PROGRESS_FLUSH_CHARS = 8192
@@ -85,6 +87,7 @@ CHILD_QUERY_TIMEOUT = 3.0
 CHILD_PROBE_TIMEOUT = 1.5
 CHILD_ID_STRIDE = 1_000_000
 _PENDING_ATTACH_LIMIT = 64
+ATTACH_POOL_WORKERS = 4
 
 
 class Refused(Exception):
@@ -214,8 +217,18 @@ def _validate_body_limit(limit, param_name, helper_name):
     return limit
 
 
+def _validate_finite_number(value, param_name, helper_name, *, allow_zero=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        requirement = "finite non-negative number (>= 0)" if allow_zero else "finite positive number (> 0)"
+        raise ValueError(f"{helper_name}({param_name}=...) must be a {requirement}")
+    if (value < 0) if allow_zero else (value <= 0):
+        requirement = "finite non-negative number (>= 0)" if allow_zero else "finite positive number (> 0)"
+        raise ValueError(f"{helper_name}({param_name}=...) must be a {requirement}")
+    return float(value)
+
+
 def downloads_dir():
-    directory = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness")) / "downloads"
+    directory = harness_home() / "downloads"
     directory.mkdir(parents=True, exist_ok=True)
     return directory
 
@@ -663,60 +676,20 @@ def validate_pdf_args(
     return params
 
 
-PERMISSION_TYPES = {
-    "geolocation": "geolocation",
-    "clipboard-read": "clipboardReadWrite",
-    "clipboard-write": "clipboardSanitizedWrite",
-    "notifications": "notifications",
-    "camera": "videoCapture",
-    "microphone": "audioCapture",
-    "midi": "midi",
-    "midi-sysex": "midiSysex",
-    "background-sync": "backgroundSync",
-    "background-fetch": "backgroundFetch",
-    "periodic-background-sync": "periodicBackgroundSync",
-    "ambient-light-sensor": "sensors",
-    "accelerometer": "sensors",
-    "gyroscope": "sensors",
-    "magnetometer": "sensors",
-    "sensors": "sensors",
-    "payment-handler": "paymentHandler",
-    "storage-access": "storageAccess",
-    "top-level-storage-access": "topLevelStorageAccess",
-    "window-management": "windowManagement",
-    "local-fonts": "localFonts",
-    "idle-detection": "idleDetection",
-    "screen-wake-lock": "wakeLockScreen",
-    "system-wake-lock": "wakeLockSystem",
-    "durable-storage": "durableStorage",
-    "display-capture": "displayCapture",
-    "speaker-selection": "speakerSelection",
-    "nfc": "nfc",
-    "ar": "ar",
-    "vr": "vr",
-    "keyboard-lock": "keyboardLock",
-    "pointer-lock": "pointerLock",
-    "audioCapture": "audioCapture",
-    "videoCapture": "videoCapture",
-    "clipboardReadWrite": "clipboardReadWrite",
-    "clipboardSanitizedWrite": "clipboardSanitizedWrite",
-    "backgroundFetch": "backgroundFetch",
-    "backgroundSync": "backgroundSync",
-    "periodicBackgroundSync": "periodicBackgroundSync",
-    "midiSysex": "midiSysex",
-    "paymentHandler": "paymentHandler",
-    "storageAccess": "storageAccess",
-    "topLevelStorageAccess": "topLevelStorageAccess",
-    "windowManagement": "windowManagement",
-    "localFonts": "localFonts",
-    "idleDetection": "idleDetection",
-    "wakeLockScreen": "wakeLockScreen",
-    "wakeLockSystem": "wakeLockSystem",
-    "durableStorage": "durableStorage",
-    "displayCapture": "displayCapture",
-    "speakerSelection": "speakerSelection",
-    "keyboardLock": "keyboardLock",
-    "pointerLock": "pointerLock",
+# The web names Browser.setPermission accepts. It adds one permission at a time;
+# Browser.grantPermissions would reject every permission it does not list.
+PERMISSION_NAMES = (
+    "geolocation", "clipboard-read", "clipboard-write", "notifications", "camera", "microphone",
+    "midi", "background-sync", "background-fetch", "periodic-background-sync",
+    "ambient-light-sensor", "accelerometer", "gyroscope", "magnetometer", "payment-handler",
+    "storage-access", "window-management", "local-fonts", "idle-detection", "screen-wake-lock",
+    "system-wake-lock", "persistent-storage", "display-capture", "speaker-selection", "nfc",
+    "keyboard-lock", "pointer-lock",
+)
+PERMISSION_ALIASES = {
+    "midi-sysex": ({"name": "midi", "sysex": True},),
+    "durable-storage": ({"name": "persistent-storage"},),
+    "sensors": tuple({"name": name} for name in ("ambient-light-sensor", "accelerometer", "gyroscope", "magnetometer")),
 }
 
 
@@ -725,21 +698,18 @@ def validate_permissions(permissions):
         raise ValueError(
             "grant_permissions(permissions) requires a non-empty list of permission names, e.g. ['geolocation']"
         )
-    mapped = []
-    seen = set()
+    requested = {}
     for item in permissions:
         if not isinstance(item, str) or not item.strip():
             raise ValueError("grant_permissions(permissions) entries must be non-empty strings")
-        key = item.strip()
-        cdp_name = PERMISSION_TYPES.get(key)
-        if cdp_name is None:
+        name = item.strip()
+        descriptors = PERMISSION_ALIASES.get(name) or (({"name": name},) if name in PERMISSION_NAMES else None)
+        if descriptors is None:
             raise ValueError(
                 f"Unsupported permission {item!r}; supported names include geolocation, clipboard-read, clipboard-write, notifications, camera, and microphone"
             )
-        if cdp_name not in seen:
-            seen.add(cdp_name)
-            mapped.append(cdp_name)
-    return mapped
+        requested[name] = descriptors
+    return requested
 
 
 def validate_permission_origin(origin):
@@ -920,7 +890,7 @@ FREED = {"busy": "the page still answers: only this call took too long",
 class Router:
     """Drains the daemon's event buffer once and hands each event to the tab that owns its session."""
 
-    def __init__(self, min_interval=0.025, max_interval=1.0, on_target_event=None):
+    def __init__(self, min_interval=0.025, max_interval=1.0, on_target_event=None, async_attaches=False):
         from browser_harness import helpers
         helpers.cdp = _guard_helper(helpers.cdp, "browser_harness.helpers.cdp")
         helpers._send = _guard_helper(helpers._send, "browser_harness.helpers._send")
@@ -929,6 +899,7 @@ class Router:
         self._targets = {}
         self._child_sessions = {}
         self._pending_attaches = {}
+        self._inflight_frame_attaches = set()
         self._frames = {}
         self._download_owners = {}
         self._on_target_event = on_target_event
@@ -941,7 +912,36 @@ class Router:
         self._wake_seq = 0
         self.min_interval = min_interval
         self.max_interval = max_interval
+        self._async_attaches = bool(async_attaches)
+        self._attach_pool = None
         self.thread = None
+
+    def _use_async_attaches_locked(self):
+        return self._async_attaches or (self.thread is not None and self.thread.is_alive())
+
+    def submit_attach(self, fn):
+        pool = None
+        with self._cond:
+            if self._stop:
+                return False
+            if self._use_async_attaches_locked():
+                if self._attach_pool is None:
+                    self._attach_pool = ThreadPoolExecutor(
+                        max_workers=ATTACH_POOL_WORKERS,
+                        thread_name_prefix="pi-attach-worker",
+                    )
+                pool = self._attach_pool
+        if pool is not None:
+            def _run():
+                with contextlib.suppress(Exception):
+                    fn()
+            try:
+                pool.submit(_run)
+                return True
+            except RuntimeError:
+                return False
+        fn()
+        return True
 
     def register(self, tab):
         pending_actions = []
@@ -961,7 +961,7 @@ class Router:
             self._cond.notify_all()
         for action in pending_actions:
             with contextlib.suppress(Exception):
-                action()
+                self.submit_attach(action)
 
     def unregister(self, session):
         with self._cond:
@@ -969,6 +969,9 @@ class Router:
             self._resting.discard(session)
             self._pending_attaches.pop(session, None)
             if removed is not None:
+                removed_id = id(removed)
+                for key in [k for k in self._inflight_frame_attaches if k[0] == removed_id]:
+                    self._inflight_frame_attaches.discard(key)
                 if removed.target and self._targets.get(removed.target) is removed:
                     self._targets.pop(removed.target, None)
                 for sid in [k for k, v in self._child_sessions.items() if v is removed]:
@@ -1105,7 +1108,7 @@ class Router:
                         if tab is not None:
                             action = self._attach_child_locked(tab, event_session, params)
                             if action is not None:
-                                attaches.append(action)
+                                attaches.append((action, None))
                         elif isinstance(event_session, str) and event_session and (params.get("targetInfo") or {}).get("type") == "iframe":
                             if len(self._pending_attaches) >= _PENDING_ATTACH_LIMIT and event_session not in self._pending_attaches:
                                 self._pending_attaches.pop(next(iter(self._pending_attaches)), None)
@@ -1141,8 +1144,19 @@ class Router:
                         tab = (self.tabs.get(event_session) or self._child_sessions.get(event_session)) if event_session else None
                         if tab is not None and isinstance(frame_id, str) and frame_id:
                             if reason == "swap":
-                                parent_sid = event_session
-                                attaches.append(lambda t=tab, p=parent_sid, fid=frame_id: t._attach_oopif_frame(p, fid))
+                                inflight_key = (id(tab), frame_id)
+                                if inflight_key not in self._inflight_frame_attaches:
+                                    self._inflight_frame_attaches.add(inflight_key)
+                                    parent_sid = event_session
+
+                                    def _attach_frame(t=tab, p=parent_sid, fid=frame_id, key=inflight_key):
+                                        try:
+                                            t._attach_oopif_frame(p, fid)
+                                        finally:
+                                            with self._tabs_lock:
+                                                self._inflight_frame_attaches.discard(key)
+
+                                    attaches.append((_attach_frame, inflight_key))
                             elif reason == "remove":
                                 removed_ids = tab.on_frame_removed(frame_id)
                                 for sid in removed_ids:
@@ -1184,14 +1198,21 @@ class Router:
                                 ax_pumps.append(action)
         # A download is marked in flight when its event is read, so one failed action must not drop the ones after it.
         failures = []
+        for action in (*ax_pumps, *dialogs, *downloads):
+            try:
+                action()
+            except Exception as exc:
+                failures.append(exc)
         for method, params in target_events:
             try:
                 self._on_target_event(method, params)
             except Exception as exc:
                 failures.append(exc)
-        for action in (*attaches, *ax_pumps, *dialogs, *downloads):
+        for action, inflight_key in attaches:
             try:
-                action()
+                if not self.submit_attach(action) and inflight_key is not None:
+                    with self._tabs_lock:
+                        self._inflight_frame_attaches.discard(inflight_key)
             except Exception as exc:
                 failures.append(exc)
         if failures:
@@ -1249,9 +1270,14 @@ class Router:
         with self._cond:
             self._stop = True
             thread = self.thread
+            pool = self._attach_pool
+            self._attach_pool = None
             self._cond.notify_all()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=timeout)
+        if pool is not None:
+            # No wait: an attach stuck in the browser must not keep the worker from ending its daemon in time.
+            pool.shutdown(wait=False, cancel_futures=True)
         with self._cond:
             if self.thread is thread and (thread is None or not thread.is_alive()):
                 self.thread = None
@@ -1997,6 +2023,18 @@ class _TabAxHelpers(ax.AxHelpers):
                 self.cdp("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y, _response_timeout=2)
         self._click_at(x, y)
 
+    def _click_at(self, x, y):
+        if not all(math.isfinite(v) for v in (x, y)):
+            raise ValueError("Coordinates must be finite.")
+        event = {"x": x, "y": y, "button": "left", "clickCount": 1}
+        self.cdp("Input.dispatchMouseEvent", type="mousePressed", **event)
+        try:
+            self.cdp("Input.dispatchMouseEvent", type="mouseReleased", **event)
+        except RuntimeError as error:
+            # A page that closes itself on this click can be gone before Chrome answers the release.
+            if SESSION_ENDED not in str(error):
+                raise
+
     def click(self, id):
         session_id, _ = self._resolve_target(id)
         is_child = session_id is not None and session_id != self._main_session()
@@ -2640,18 +2678,23 @@ class Tab:
             self.ended = True
             raise RuntimeError("the connection to the browser ended") from None
 
-    def grant_permissions(self, permissions, origin=None):
-        self._guard_permissions("grant_permissions")
-        mapped = validate_permissions(permissions)
-        normalized_origin = validate_permission_origin(origin)
-        params = {"permissions": mapped}
-        if normalized_origin is not None:
-            params["origin"] = normalized_origin
+    def _grant(self, descriptor, origin=None):
+        params = {"permission": descriptor, "setting": "granted"}
+        if origin is not None:
+            params["origin"] = origin
         if self.browser_context_id is not None:
             params["browserContextId"] = self.browser_context_id
+        self._browser_cdp("Browser.setPermission", **params)
+
+    def grant_permissions(self, permissions, origin=None):
+        self._guard_permissions("grant_permissions")
+        requested = validate_permissions(permissions)
+        normalized_origin = validate_permission_origin(origin)
         self.effect = True
-        self._browser_cdp("Browser.grantPermissions", **params)
-        result = {"permissions": list(mapped)}
+        for descriptors in requested.values():
+            for descriptor in descriptors:
+                self._grant(descriptor, normalized_origin)
+        result = {"permissions": list(requested)}
         if normalized_origin is not None:
             result["origin"] = normalized_origin
         if self.browser_context_id is not None:
@@ -2730,6 +2773,22 @@ class Tab:
         self.router.pump()
         with self.lock:
             return any(time.monotonic() - t < 1.5 for t in self.inflight.values())
+
+    def _poll_until(self, check, *, timeout, interval, helper_name, suffix=""):
+        timeout_s = _validate_finite_number(timeout, "timeout", helper_name)
+        start = time.monotonic()
+        requested_deadline = start + timeout_s
+        deadline = min(requested_deadline, self.deadline)
+        while True:
+            result = check()
+            if result is not None:
+                return result
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if self.deadline < requested_deadline:
+                    raise TimeoutError(f"{helper_name} timed out at cell deadline{suffix}")
+                raise TimeoutError(f"{helper_name} timed out after {timeout}s{suffix}")
+            time.sleep(min(interval, remaining))
 
     def _acted(self):
         self.effect = True
@@ -2883,14 +2942,12 @@ class Tab:
 
         def wait_for_download(timeout=30.0, filename=None):
             _require_download_capture()
-            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
-                raise ValueError("wait_for_download(timeout=...) must be a positive number")
+            _validate_finite_number(timeout, "timeout", "wait_for_download")
             if filename is not None and (not isinstance(filename, str) or not filename):
                 raise ValueError("wait_for_download(filename=...) must be a non-empty string")
-            start = time.monotonic()
-            requested_deadline = start + float(timeout)
-            deadline = min(requested_deadline, tab.deadline)
-            while True:
+            suffix = f" matching {filename!r}" if filename is not None else ""
+
+            def check():
                 tab.router.pump()
                 with tab.lock:
                     for guid, entry in tab.download_entries.items():
@@ -2909,13 +2966,9 @@ class Tab:
                         if state == "canceled":
                             raise RuntimeError(f"download canceled: {name}")
                         raise RuntimeError(f"download failed: {name}")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    suffix = f" matching {filename!r}" if filename is not None else ""
-                    if tab.deadline < requested_deadline:
-                        raise TimeoutError(f"wait_for_download timed out at cell deadline{suffix}")
-                    raise TimeoutError(f"wait_for_download timed out after {timeout}s{suffix}")
-                time.sleep(min(0.05, remaining))
+                return None
+
+            return tab._poll_until(check, timeout=timeout, interval=0.05, helper_name="wait_for_download", suffix=suffix)
 
         def js(expression):
             tab._await_action()
@@ -2945,24 +2998,23 @@ class Tab:
             return bool((found.get("result") or {}).get("value"))
 
         def wait_for(condition, timeout=10.0):
-            deadline = time.monotonic() + timeout
-            while True:
+            def check():
                 ok = condition() if callable(condition) else visible(condition)
-                if ok:
-                    return True
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"wait_for timed out after {timeout}s")
-                time.sleep(0.1)
+                return True if ok else None
+
+            return tab._poll_until(check, timeout=timeout, interval=0.1, helper_name="wait_for")
 
         def wait_for_network_idle(timeout=10.0, idle_ms=500):
-            deadline = time.monotonic() + timeout
-            while True:
+            _validate_finite_number(timeout, "timeout", "wait_for_network_idle")
+            idle_limit_ms = _validate_finite_number(idle_ms, "idle_ms", "wait_for_network_idle", allow_zero=True)
+
+            def check():
                 busy = tab._requesting()
-                if not busy and (time.monotonic() - tab.last_net) * 1000 >= idle_ms:
+                if not busy and (time.monotonic() - tab.last_net) * 1000 >= idle_limit_ms:
                     return True
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"network still busy after {timeout}s")
-                time.sleep(0.05)
+                return None
+
+            return tab._poll_until(check, timeout=timeout, interval=0.05, helper_name="wait_for_network_idle")
 
         def network(urlContains=None, **criteria):
             if urlContains is not None:
@@ -3193,7 +3245,7 @@ class Tab:
                 quality=quality,
                 omit_background=omit_background,
             )
-            directory = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness")) / "shots"
+            directory = harness_home() / "shots"
             directory.mkdir(parents=True, exist_ok=True)
             ext = SCREENSHOT_EXTENSIONS[shot["format"]]
             path = directory / f"{tab.target[:12]}-{int(time.time() * 1000)}.{ext}"
@@ -3229,16 +3281,16 @@ class Tab:
                 page_ranges=page_ranges,
                 prefer_css_page_size=prefer_css_page_size,
             )
-            directory = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness")) / "pdfs"
+            directory = harness_home() / "pdfs"
             directory.mkdir(parents=True, exist_ok=True)
             path = directory / f"{tab.target[:12]}-{int(time.time() * 1000)}.pdf"
             path.write_bytes(base64.b64decode(doc["data"]))
             print(f"[pdf] {path}")
             return ax.Printed(str(path))
 
-        def cookies(name=None, redact=None):
+        def cookies(name=None, redact=None, include_meta=False):
             import storage
-            return storage.list_cookies(tab, name=name, redact=redact)
+            return storage.list_cookies(tab, name=name, redact=redact, include_meta=include_meta)
 
         def cookie_set(name, value, path=None, domain=None, secure=None, http_only=None, same_site=None, expires=None):
             import storage
@@ -3262,9 +3314,9 @@ class Tab:
             import storage
             return storage.clear_cookies(tab)
 
-        def local_storage(key=None, redact=None):
+        def local_storage(key=None, redact=None, include_meta=False):
             import storage
-            return storage.read_storage(tab, "localStorage", key=key, redact=redact)
+            return storage.read_storage(tab, "localStorage", key=key, redact=redact, include_meta=include_meta)
 
         def local_storage_set(key, value):
             import storage
@@ -3278,9 +3330,9 @@ class Tab:
             import storage
             return storage.clear_storage(tab, "localStorage")
 
-        def session_storage(key=None, redact=None):
+        def session_storage(key=None, redact=None, include_meta=False):
             import storage
-            return storage.read_storage(tab, "sessionStorage", key=key, redact=redact)
+            return storage.read_storage(tab, "sessionStorage", key=key, redact=redact, include_meta=include_meta)
 
         def session_storage_set(key, value):
             import storage
@@ -3298,9 +3350,9 @@ class Tab:
             import storage
             return storage.save_storage_state(tab, file_path=file_path, refused_cls=Refused)
 
-        def storage_state_load(file_path, clear=True):
+        def storage_state_load(file_path, clear=True, allow_mismatch=False):
             import storage
-            return storage.load_storage_state(tab, file_path, clear=clear, refused_cls=Refused)
+            return storage.load_storage_state(tab, file_path, clear=clear, allow_mismatch=allow_mismatch, refused_cls=Refused)
 
         def grant_permissions(permissions, origin=None):
             return tab.grant_permissions(permissions, origin=origin)
@@ -3833,10 +3885,7 @@ class Tab:
                 self.cdp("Emulation.setGeolocationOverride", **geo)
                 self._emulation["geolocation"] = dict(geo)
                 if self._allows_permission_changes():
-                    perm_params = {"permissions": ["geolocation"]}
-                    if self.browser_context_id is not None:
-                        perm_params["browserContextId"] = self.browser_context_id
-                    self._browser_cdp("Browser.grantPermissions", **perm_params)
+                    self._grant({"name": "geolocation"})
                 else:
                     self._emit(
                         "[warning] emulate(geolocation=...) did not auto-grant geolocation on an external personal browser's default context; open a tab with isolatedContext to auto-grant permissions"
