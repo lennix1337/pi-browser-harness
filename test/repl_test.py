@@ -3264,6 +3264,18 @@ class WaitHelpers(unittest.TestCase):
         self.assertTrue(all(0 < s <= 0.035 for s in sleeps), f"expected capped sleep slices, got {sleeps}")
 
 
+class AttachPoolStop(unittest.TestCase):
+    def test_stop_does_not_wait_for_a_stuck_attach(self):
+        # The worker ends its daemon after stop(); the host kills it after a 3 s grace.
+        router = repl.Router(async_attaches=True)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.assertTrue(router.submit_attach(lambda: release.wait(2)))
+        started = time.monotonic()
+        router.stop(timeout=0.1)
+        self.assertLess(time.monotonic() - started, 0.5)
+
+
 class PermissionsTest(unittest.TestCase):
     def test_grant_permissions_adds_each_permission_scoped_to_context_and_origin(self):
         # Browser.grantPermissions rejects every permission it does not list; setPermission only adds.

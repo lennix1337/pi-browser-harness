@@ -1276,8 +1276,8 @@ class Router:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=timeout)
         if pool is not None:
-            wait = threading.current_thread() not in getattr(pool, "_threads", ())
-            pool.shutdown(wait=wait, cancel_futures=True)
+            # No wait: an attach stuck in the browser must not keep the worker from ending its daemon in time.
+            pool.shutdown(wait=False, cancel_futures=True)
         with self._cond:
             if self.thread is thread and (thread is None or not thread.is_alive()):
                 self.thread = None
