@@ -3002,5 +3002,194 @@ class OopifRouting(unittest.TestCase):
             self.assertNotIn("child-req-1", tab.ax.inflight.get("child-1", {}))
 
 
+class InitScripts(unittest.TestCase):
+    def test_persistent_add_and_remove_tracks_overrides(self):
+        harness, _, tab = make_tab(self)
+        ids = iter(["script-1", "script-2"])
+        orig_cdp = harness.cdp
+
+        def cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Page.addScriptToEvaluateOnNewDocument":
+                harness.calls.append((method, session_id, params))
+                return {"identifier": next(ids)}
+            return orig_cdp(method, session_id=session_id, _response_timeout=_response_timeout, **params)
+
+        with patch.object(harness.helpers, "cdp", cdp):
+            res = tab.run(
+                "s1 = add_init_script('window.__a = 1;')\n"
+                "s2 = add_init_script('window.__b = 2;')\n"
+                "(s1, s2)"
+            )
+            self.assertEqual(res["status"], "ok")
+            self.assertIn("('script-1', 'script-2')", res["output"])
+            self.assertEqual(tab.overrides(), ["init_scripts"])
+
+            rm1 = tab.run("remove_init_script(s1)")
+            self.assertEqual(rm1["status"], "ok")
+            self.assertEqual(tab.overrides(), ["init_scripts"])
+
+            rm2 = tab.run("remove_init_script(s2)")
+            self.assertEqual(rm2["status"], "ok")
+            self.assertEqual(tab.overrides(), [])
+
+        add_calls = [c for c in harness.calls if c[0] == "Page.addScriptToEvaluateOnNewDocument"]
+        rm_calls = [c for c in harness.calls if c[0] == "Page.removeScriptToEvaluateOnNewDocument"]
+        self.assertEqual([c[2]["source"] for c in add_calls], ["window.__a = 1;", "window.__b = 2;"])
+        self.assertEqual([c[2]["identifier"] for c in rm_calls], ["script-1", "script-2"])
+
+    def test_goto_and_reload_one_shot_init_script_registers_before_and_removes_after(self):
+        harness, _, tab = make_tab(self)
+        ids = iter(["persist-1", "oneshot-goto", "oneshot-reload"])
+        orig_cdp = harness.cdp
+
+        def cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Page.addScriptToEvaluateOnNewDocument":
+                harness.calls.append((method, session_id, params))
+                return {"identifier": next(ids)}
+            return orig_cdp(method, session_id=session_id, _response_timeout=_response_timeout, **params)
+
+        with patch.object(harness.helpers, "cdp", cdp):
+            res_persist = tab.run("p = add_init_script('window.__persist = true;')")
+            self.assertEqual(res_persist["status"], "ok")
+            harness.calls.clear()
+
+            res_goto = tab.run("goto('http://127.0.0.1:8080/next', init_script='window.__once = 1;')")
+            self.assertEqual(res_goto["status"], "ok")
+            goto_seq = [m for m in harness.methods() if m.startswith("Page.")]
+            self.assertEqual(
+                goto_seq,
+                [
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    "Page.navigate",
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                ],
+            )
+            rm_goto = [c for c in harness.calls if c[0] == "Page.removeScriptToEvaluateOnNewDocument"]
+            self.assertEqual(rm_goto[0][2]["identifier"], "oneshot-goto")
+            self.assertEqual(tab.overrides(), ["init_scripts"], "persistent script remains tracked")
+
+            harness.calls.clear()
+            res_reload = tab.run("reload(ignore_cache=True, init_script='window.__reload = 1;')")
+            self.assertEqual(res_reload["status"], "ok")
+            reload_seq = [m for m in harness.methods() if m.startswith("Page.")]
+            self.assertEqual(
+                reload_seq,
+                [
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    "Page.reload",
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                ],
+            )
+            rm_reload = [c for c in harness.calls if c[0] == "Page.removeScriptToEvaluateOnNewDocument"]
+            self.assertEqual(rm_reload[0][2]["identifier"], "oneshot-reload")
+            self.assertEqual(tab.overrides(), ["init_scripts"])
+
+    def test_one_shot_init_script_cleans_up_on_navigation_error_and_suppresses_removal_errors(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["Page.addScriptToEvaluateOnNewDocument"] = {"identifier": "oneshot-err"}
+        harness.answers["Page.navigate"] = {"errorText": "net::ERR_CONNECTION_REFUSED"}
+        res = tab.run("goto('http://127.0.0.1:8080/fail', init_script='window.__x = 1;')")
+        self.assertEqual(res["status"], "outcome_uncertain")
+        self.assertIn("ERR_CONNECTION_REFUSED", res["error"])
+        rm_calls = [c for c in harness.calls if c[0] == "Page.removeScriptToEvaluateOnNewDocument"]
+        self.assertEqual(len(rm_calls), 1)
+        self.assertEqual(rm_calls[0][2]["identifier"], "oneshot-err")
+        self.assertEqual(tab.overrides(), [])
+
+        harness.calls.clear()
+        harness.answers.pop("Page.navigate", None)
+        harness.fail["Page.reload"] = "session ended during reload"
+        harness.fail["Page.removeScriptToEvaluateOnNewDocument"] = "Session with given id not found"
+        res_reload = tab.run("reload(init_script='window.__y = 1;')")
+        self.assertEqual(res_reload["status"], "outcome_uncertain")
+        self.assertIn("session ended during reload", res_reload["error"])
+        self.assertEqual(tab.overrides(), [])
+
+    def test_rejects_invalid_inputs_and_untracked_script_ids(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["Page.addScriptToEvaluateOnNewDocument"] = {"identifier": "tracked-1"}
+
+        for code in [
+            "add_init_script('')",
+            "add_init_script('   ')",
+            "add_init_script(None)",
+            "add_init_script(123)",
+            "remove_init_script('')",
+            "remove_init_script('   ')",
+            "remove_init_script(None)",
+            "remove_init_script(42)",
+            "remove_init_script('webmcp-shim-id')",
+            "goto('http://127.0.0.1:8080/', init_script='')",
+            "reload(init_script=123)",
+        ]:
+            with self.subTest(code=code):
+                harness.calls.clear()
+                res = tab.run(code)
+                self.assertEqual(res["status"], "error")
+                self.assertEqual(
+                    [m for m in harness.methods() if m != "Target.getTargetInfo"],
+                    [],
+                    "invalid inputs must fail before dispatching CDP",
+                )
+
+        # Removing an already-removed script ID is also rejected.
+        self.assertEqual(tab.run("sid = add_init_script('window.__ok = 1;')")["status"], "ok")
+        self.assertEqual(tab.run("remove_init_script(sid)")["status"], "ok")
+        again = tab.run("remove_init_script(sid)")
+        self.assertEqual(again["status"], "error")
+        self.assertIn("unknown init script id", again["error"])
+
+    def test_join_clears_init_scripts_and_reports_override(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["Page.addScriptToEvaluateOnNewDocument"] = {"identifier": "before-join"}
+        self.assertEqual(tab.run("add_init_script('window.__j = 1;')")["status"], "ok")
+        self.assertEqual(tab.overrides(), ["init_scripts"])
+
+        harness.calls.clear()
+        tab.join("rejoined-session")
+        self.assertEqual(tab.overrides(), [])
+        self.assertIn("init_scripts", tab.take_cleared())
+        self.assertEqual(harness.calls, [], "join must not replay or remove init scripts on the old session")
+
+    def test_close_removes_tracked_init_scripts_with_bounded_timeout_and_error_suppression(self):
+        harness, _, tab = make_tab(self)
+        ids = iter(["close-1", "close-2"])
+        orig_cdp = harness.cdp
+
+        def cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Page.addScriptToEvaluateOnNewDocument":
+                harness.calls.append((method, session_id, params))
+                return {"identifier": next(ids)}
+            return orig_cdp(method, session_id=session_id, _response_timeout=_response_timeout, **params)
+
+        with patch.object(harness.helpers, "cdp", cdp):
+            self.assertEqual(tab.run("add_init_script('window.__c1 = 1;')")["status"], "ok")
+            self.assertEqual(tab.run("add_init_script('window.__c2 = 2;')")["status"], "ok")
+            harness.calls.clear()
+            tab.close(deadline=time.monotonic() + 1.0)
+
+        rm_calls = [c for c in harness.calls if c[0] == "Page.removeScriptToEvaluateOnNewDocument"]
+        self.assertEqual({c[2]["identifier"] for c in rm_calls}, {"close-1", "close-2"})
+        self.assertTrue(all(c[1] == "owned-session" for c in rm_calls))
+        self.assertEqual(tab.overrides(), [])
+
+        # Suppresses CDP errors when the session has already ended.
+        harness2, _, tab2 = make_tab(self)
+        harness2.answers["Page.addScriptToEvaluateOnNewDocument"] = {"identifier": "dead-1"}
+        self.assertEqual(tab2.run("add_init_script('window.__d = 1;')")["status"], "ok")
+        harness2.fail["Page.removeScriptToEvaluateOnNewDocument"] = "Session with given id not found"
+        tab2.close()
+        self.assertEqual(tab2.overrides(), [])
+
+        # Respects expired deadline without dispatching removal calls.
+        harness3, _, tab3 = make_tab(self)
+        harness3.answers["Page.addScriptToEvaluateOnNewDocument"] = {"identifier": "late-1"}
+        self.assertEqual(tab3.run("add_init_script('window.__t = 1;')")["status"], "ok")
+        harness3.calls.clear()
+        tab3.close(deadline=time.monotonic() - 1.0)
+        self.assertEqual([c for c in harness3.calls if c[0] == "Page.removeScriptToEvaluateOnNewDocument"], [])
+        self.assertEqual(tab3.overrides(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

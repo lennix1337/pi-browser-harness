@@ -1993,6 +1993,7 @@ class Tab:
         self.tracer = None
         self._viewport = None
         self._emulation = {}
+        self._init_scripts = set()
         self._cleared = []
         self.url = None
         self.effect = False
@@ -2013,6 +2014,8 @@ class Tab:
         self.stop_tracer()
         self._viewport = None
         self._emulation.clear()
+        with self.lock:
+            self._init_scripts.clear()
         self.router.unregister(self.session)
         with self.lock:
             for info in self._child_sessions.values():
@@ -2284,6 +2287,7 @@ class Tab:
             "emulation": bool(self._emulation),
             "interception": self.interceptor is not None,
             "tracing": self._tracer_active(),
+            "init_scripts": bool(self._init_scripts),
         }
         return [name for name, on in active.items() if on]
 
@@ -2588,16 +2592,25 @@ class Tab:
                 print(repr(value))
             return None
 
-        def goto(url, settle_ms=SETTLE_MS):
+        def goto(url, settle_ms=SETTLE_MS, init_script=None):
             page_url(url)
-            started = ax.now()
-            result = tab.cdp("Page.navigate", url=url)
-            if result.get("errorText"):
-                raise RuntimeError(f"goto failed: {result['errorText']}")
-            tab._acted()
-            tab.ax.settle(cap_ms=settle_ms, since=started)
-            print(f"[ok] goto {url}")
-            return ax.Printed(url)
+            script_id = tab.add_init_script(init_script) if init_script is not None else None
+            try:
+                started = ax.now()
+                result = tab.cdp("Page.navigate", url=url)
+                if result.get("errorText"):
+                    raise RuntimeError(f"goto failed: {result['errorText']}")
+                tab._acted()
+                tab.ax.settle(cap_ms=settle_ms, since=started)
+                print(f"[ok] goto {url}")
+                return ax.Printed(url)
+            finally:
+                if script_id is not None:
+                    try:
+                        tab.remove_init_script(script_id)
+                    except Exception:
+                        with tab.lock:
+                            tab._init_scripts.discard(script_id)
 
         def _history_step(delta, name, settle_ms):
             history = tab.cdp("Page.getNavigationHistory") or {}
@@ -2624,15 +2637,24 @@ class Tab:
         def forward(settle_ms=SETTLE_MS):
             return _history_step(1, "forward", settle_ms)
 
-        def reload(ignore_cache=False, settle_ms=SETTLE_MS):
+        def reload(ignore_cache=False, settle_ms=SETTLE_MS, init_script=None):
             if not isinstance(ignore_cache, bool):
                 raise ValueError("reload(ignore_cache=...) must be a boolean")
-            started = ax.now()
-            tab.cdp("Page.reload", ignoreCache=ignore_cache)
-            tab._acted()
-            tab.ax.settle(cap_ms=settle_ms, since=started)
-            print("[ok] reload (ignore_cache=True)" if ignore_cache else "[ok] reload")
-            return ax.Printed("reload")
+            script_id = tab.add_init_script(init_script) if init_script is not None else None
+            try:
+                started = ax.now()
+                tab.cdp("Page.reload", ignoreCache=ignore_cache)
+                tab._acted()
+                tab.ax.settle(cap_ms=settle_ms, since=started)
+                print("[ok] reload (ignore_cache=True)" if ignore_cache else "[ok] reload")
+                return ax.Printed("reload")
+            finally:
+                if script_id is not None:
+                    try:
+                        tab.remove_init_script(script_id)
+                    except Exception:
+                        with tab.lock:
+                            tab._init_scripts.discard(script_id)
 
         def state(max=3000):
             return tab._state(max=max)
@@ -3144,11 +3166,18 @@ class Tab:
             import storage
             return storage.load_storage_state(tab, file_path, clear=clear, refused_cls=Refused)
 
+        def add_init_script(source):
+            return tab.add_init_script(source)
+
+        def remove_init_script(script_id):
+            return tab.remove_init_script(script_id)
+
         def cdp(method, session_id=None, **params):
             return tab.cdp(method, session_id=session_id, **params)
 
         return {"__name__": "__cell__", "__builtins__": __builtins__, "__bu_echo": echo, "__bu_state": unprinted("state", state), "__bu_find": unprinted("find", find), "json": json, "re": re, "time": time,
                 "math": math, "cdp": cdp, "goto": goto, "back": back, "forward": forward, "reload": reload,
+                "add_init_script": add_init_script, "remove_init_script": remove_init_script,
                 "state": state, "find": find, "click": click, "type": type_, "press": press,
                 "scroll": scroll, "upload": upload, "downloads": downloads, "wait_for_download": wait_for_download,
                 "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
@@ -3755,6 +3784,57 @@ class Tab:
             call("Emulation.setLocaleOverride", locale="")
         self._emulation.clear()
 
+    def add_init_script(self, source):
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("add_init_script(source) requires a non-empty string")
+        result = self.cdp("Page.addScriptToEvaluateOnNewDocument", source=source)
+        identifier = result.get("identifier") if isinstance(result, dict) else None
+        if not isinstance(identifier, str) or not identifier:
+            raise RuntimeError("Page.addScriptToEvaluateOnNewDocument did not return a script identifier")
+        with self.lock:
+            self._init_scripts.add(identifier)
+        return identifier
+
+    def remove_init_script(self, script_id):
+        if not isinstance(script_id, str) or not script_id.strip():
+            raise ValueError("remove_init_script(script_id) requires a non-empty string")
+        with self.lock:
+            tracked = script_id in self._init_scripts
+        if not tracked:
+            raise ValueError(f"unknown init script id: {script_id!r}")
+        self.cdp("Page.removeScriptToEvaluateOnNewDocument", identifier=script_id)
+        with self.lock:
+            self._init_scripts.discard(script_id)
+        return script_id
+
+    def clear_init_scripts(self, deadline=None):
+        with self.lock:
+            script_ids = list(self._init_scripts)
+            self._init_scripts.clear()
+        if not script_ids:
+            return
+        timed_out = False
+        for script_id in script_ids:
+            if timed_out:
+                break
+            timeout = 2.0
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                timeout = min(2.0, remaining)
+            try:
+                self.helpers.cdp(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    session_id=self.session,
+                    _response_timeout=timeout,
+                    identifier=script_id,
+                )
+            except TimeoutError:
+                timed_out = True
+            except Exception:
+                pass
+
     def clear_emulation(self, deadline=None):
         self._reset_emulation(
             via_cdp=lambda method, _response_timeout=2, **params: self.helpers.cdp(
@@ -3773,28 +3853,31 @@ class Tab:
                 self.stop_tracer(deadline=deadline)
             finally:
                 try:
-                    self.clear_emulation(deadline=deadline)
+                    self.clear_init_scripts(deadline=deadline)
                 finally:
-                    self.router.unregister(self.session)
-                    with self.lock:
-                        for info in self._child_sessions.values():
-                            info["init_done"].set()
-                        self._child_sessions.clear()
-                        helpers, self._ax = self._ax, None
-                        self.ax_queue.clear()
                     try:
-                        if helpers is not None:
-                            if hasattr(helpers, "clear_sessions"):
-                                helpers.clear_sessions()
-                            close = getattr(helpers, "close", None)
-                            if callable(close):
-                                close()
-                            else:
-                                pool = getattr(helpers, "_pool", None)
-                                if pool is not None:
-                                    pool.shutdown(wait=True, cancel_futures=True)
+                        self.clear_emulation(deadline=deadline)
                     finally:
-                        self.namespace.clear()
+                        self.router.unregister(self.session)
+                        with self.lock:
+                            for info in self._child_sessions.values():
+                                info["init_done"].set()
+                            self._child_sessions.clear()
+                            helpers, self._ax = self._ax, None
+                            self.ax_queue.clear()
+                        try:
+                            if helpers is not None:
+                                if hasattr(helpers, "clear_sessions"):
+                                    helpers.clear_sessions()
+                                close = getattr(helpers, "close", None)
+                                if callable(close):
+                                    close()
+                                else:
+                                    pool = getattr(helpers, "_pool", None)
+                                    if pool is not None:
+                                        pool.shutdown(wait=True, cancel_futures=True)
+                        finally:
+                            self.namespace.clear()
 
 
 class _Writer(io.TextIOBase):
