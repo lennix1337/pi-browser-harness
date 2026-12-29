@@ -3078,9 +3078,9 @@ class Tab:
             print(f"[pdf] {path}")
             return ax.Printed(str(path))
 
-        def cookies(name=None, redact=None):
+        def cookies(name=None, redact=None, include_meta=False):
             import storage
-            return storage.list_cookies(tab, name=name, redact=redact)
+            return storage.list_cookies(tab, name=name, redact=redact, include_meta=include_meta)
 
         def cookie_set(name, value, path=None, domain=None, secure=None, http_only=None, same_site=None, expires=None):
             import storage
@@ -3104,9 +3104,9 @@ class Tab:
             import storage
             return storage.clear_cookies(tab)
 
-        def local_storage(key=None, redact=None):
+        def local_storage(key=None, redact=None, include_meta=False):
             import storage
-            return storage.read_storage(tab, "localStorage", key=key, redact=redact)
+            return storage.read_storage(tab, "localStorage", key=key, redact=redact, include_meta=include_meta)
 
         def local_storage_set(key, value):
             import storage
@@ -3120,9 +3120,9 @@ class Tab:
             import storage
             return storage.clear_storage(tab, "localStorage")
 
-        def session_storage(key=None, redact=None):
+        def session_storage(key=None, redact=None, include_meta=False):
             import storage
-            return storage.read_storage(tab, "sessionStorage", key=key, redact=redact)
+            return storage.read_storage(tab, "sessionStorage", key=key, redact=redact, include_meta=include_meta)
 
         def session_storage_set(key, value):
             import storage
@@ -3140,9 +3140,9 @@ class Tab:
             import storage
             return storage.save_storage_state(tab, file_path=file_path, refused_cls=Refused)
 
-        def storage_state_load(file_path, clear=True):
+        def storage_state_load(file_path, clear=True, allow_mismatch=False):
             import storage
-            return storage.load_storage_state(tab, file_path, clear=clear, refused_cls=Refused)
+            return storage.load_storage_state(tab, file_path, clear=clear, allow_mismatch=allow_mismatch, refused_cls=Refused)
 
         def cdp(method, session_id=None, **params):
             return tab.cdp(method, session_id=session_id, **params)
