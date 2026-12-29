@@ -324,6 +324,20 @@ class Serve(unittest.TestCase):
             self.assertEqual(outbox[2]["result"]["output"], "7\n")
 
 
+class AdoptionOrder(unittest.TestCase):
+    def test_a_popup_is_reported_only_after_the_tab_that_opened_it(self):
+        # The host drops a popup whose opener it does not know yet, and the worker never reports it again.
+        worker = bridge.Worker(ENDPOINT, start_router=False)
+        worker._pending_attaches["child"] = {"opener": "parent"}
+        worker._pending_adopted["grand"] = {"target": "grand", "opener": "child"}
+        self.assertNotIn("adoptedTabs", worker._collect_target_deltas())
+
+        del worker._pending_attaches["child"]
+        worker._pending_adopted["child"] = {"target": "child", "opener": "parent"}
+        adopted = worker._collect_target_deltas()["adoptedTabs"]
+        self.assertEqual([tab["target"] for tab in adopted], ["child", "grand"])
+
+
 class RouterIntegration(unittest.TestCase):
     def setUp(self):
         listener = patch.object(bridge, "verify_endpoint", side_effect=OSError("no browser behind ENDPOINT"))

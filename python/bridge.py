@@ -550,10 +550,13 @@ class Worker:
                 if remaining <= 0:
                     break
                 self._target_cond.wait(timeout=remaining)
-            adopted = list(self._pending_adopted.values())
+            # A popup waits until its opener is reported: the host drops one whose opener it does not know.
+            adopted = []
+            waiting = self._pending_adopted
+            while ready := [t for t, r in waiting.items() if r["opener"] not in self._pending_attaches and r["opener"] not in waiting]:
+                adopted.extend(waiting.pop(t) for t in ready)
             for record in adopted:
                 self._known_to_controller.add(record["target"])
-            self._pending_adopted.clear()
             destroyed = list(self._pending_destroyed)
             self._pending_destroyed.clear()
             warnings = list(self._pending_warnings)
