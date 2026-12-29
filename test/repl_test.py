@@ -3002,5 +3002,158 @@ class OopifRouting(unittest.TestCase):
             self.assertNotIn("child-req-1", tab.ax.inflight.get("child-1", {}))
 
 
+class WaitHelpers(unittest.TestCase):
+    def test_wait_for_clamps_to_tab_deadline_and_preserves_repl_state(self):
+        import time
+
+        harness, _, tab = make_tab(self)
+        tab.run("saved = 'still here'")
+        started = time.monotonic()
+        tab.deadline = started + 0.08
+        res = tab.run("wait_for(lambda: False, timeout=30.0)")
+        elapsed = time.monotonic() - started
+        self.assertEqual(res["status"], "error")
+        self.assertIn("TimeoutError", res["error"])
+        self.assertIn("cell deadline", res["error"])
+        self.assertLess(elapsed, 0.5, "wait_for must stop at tab.deadline instead of waiting 30s")
+        self.assertEqual(tab.run("saved")["output"], "'still here'\n")
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate":
+                return {"result": {"value": False}}
+            return {}
+
+        started = time.monotonic()
+        tab.deadline = started + 0.08
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            text_res = tab.run("wait_for('Never appears', timeout=30.0)")
+        text_elapsed = time.monotonic() - started
+        self.assertEqual(text_res["status"], "error")
+        self.assertIn("TimeoutError", text_res["error"])
+        self.assertIn("cell deadline", text_res["error"])
+        self.assertLess(text_elapsed, 0.5, "wait_for(text) must stop at tab.deadline instead of waiting 30s")
+        self.assertEqual(tab.run("saved")["output"], "'still here'\n")
+
+    def test_wait_for_times_out_at_own_timeout_and_returns_true_when_satisfied(self):
+        _, _, tab = make_tab(self)
+        res = tab.run("wait_for(lambda: False, timeout=0.04)")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("TimeoutError", res["error"])
+        self.assertIn("after 0.04s", res["error"])
+        self.assertNotIn("cell deadline", res["error"])
+
+        ok = tab.run("attempts = 0\ndef ready():\n    global attempts\n    attempts += 1\n    return attempts >= 2\nwait_for(ready)")
+        self.assertEqual(ok["status"], "ok")
+        self.assertEqual(ok["output"], "True\n")
+
+    def test_wait_for_network_idle_clamps_to_tab_deadline_and_preserves_repl_state(self):
+        import time
+
+        _, _, tab = make_tab(self)
+        tab.run("saved = 'still here'")
+        started = time.monotonic()
+        tab.inflight["req-1"] = started
+        tab.deadline = started + 0.08
+        res = tab.run("wait_for_network_idle(timeout=30.0)")
+        elapsed = time.monotonic() - started
+        self.assertEqual(res["status"], "error")
+        self.assertIn("TimeoutError", res["error"])
+        self.assertIn("cell deadline", res["error"])
+        self.assertLess(elapsed, 0.5, "wait_for_network_idle must stop at tab.deadline instead of waiting 30s")
+        self.assertEqual(tab.run("saved")["output"], "'still here'\n")
+
+    def test_wait_for_network_idle_times_out_at_own_timeout_and_accepts_zero_idle_ms(self):
+        import time
+
+        _, _, tab = make_tab(self)
+        tab.inflight["req-1"] = time.monotonic()
+        res = tab.run("wait_for_network_idle(timeout=0.04)")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("TimeoutError", res["error"])
+        self.assertIn("after 0.04s", res["error"])
+        self.assertNotIn("cell deadline", res["error"])
+
+        tab.inflight.clear()
+        tab.last_net = time.monotonic()
+        ok = tab.run("wait_for_network_idle(timeout=1.0, idle_ms=0)")
+        self.assertEqual(ok["status"], "ok")
+        self.assertEqual(ok["output"], "True\n")
+
+    def test_wait_helpers_reject_invalid_numeric_arguments_immediately(self):
+        import time
+
+        _, _, tab = make_tab(self)
+        tab.run("saved = 'intact'")
+        bad_timeouts = [
+            "True",
+            "False",
+            "float('nan')",
+            "float('inf')",
+            "float('-inf')",
+            "0",
+            "0.0",
+            "-1",
+            "'10'",
+            "None",
+        ]
+        for expr in bad_timeouts:
+            tab.run("calls = 0\ndef bump():\n    global calls\n    calls += 1\n    return False")
+            started = time.monotonic()
+            res = tab.run(f"wait_for(bump, timeout={expr})")
+            self.assertEqual(res["status"], "error", f"wait_for(timeout={expr}) should fail")
+            self.assertIn("ValueError", res["error"])
+            self.assertIn("timeout", res["error"])
+            self.assertLess(time.monotonic() - started, 0.1)
+            self.assertEqual(tab.namespace["calls"], 0, f"wait_for(timeout={expr}) must not poll")
+
+            net_res = tab.run(f"wait_for_network_idle(timeout={expr})")
+            self.assertEqual(net_res["status"], "error", f"wait_for_network_idle(timeout={expr}) should fail")
+            self.assertIn("ValueError", net_res["error"])
+            self.assertIn("timeout", net_res["error"])
+
+            dl_res = tab.run(f"wait_for_download(timeout={expr})")
+            self.assertEqual(dl_res["status"], "error", f"wait_for_download(timeout={expr}) should fail")
+            self.assertIn("ValueError", dl_res["error"])
+            self.assertIn("timeout", dl_res["error"])
+
+        bad_idle = [
+            "True",
+            "False",
+            "float('nan')",
+            "float('inf')",
+            "float('-inf')",
+            "-1",
+            "-0.5",
+            "'500'",
+            "None",
+        ]
+        for expr in bad_idle:
+            net_res = tab.run(f"wait_for_network_idle(timeout=1.0, idle_ms={expr})")
+            self.assertEqual(net_res["status"], "error", f"wait_for_network_idle(idle_ms={expr}) should fail")
+            self.assertIn("ValueError", net_res["error"])
+            self.assertIn("idle_ms", net_res["error"])
+
+        self.assertEqual(tab.run("saved")["output"], "'intact'\n")
+
+    def test_wait_helpers_cap_sleep_slice_to_remaining_time(self):
+        import time
+
+        _, _, tab = make_tab(self)
+        sleeps = []
+        real_sleep = time.sleep
+
+        def record_sleep(duration):
+            sleeps.append(duration)
+            real_sleep(duration)
+
+        tab.deadline = time.monotonic() + 0.03
+        with patch.object(repl.time, "sleep", side_effect=record_sleep):
+            res = tab.run("wait_for(lambda: False, timeout=10.0)")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("TimeoutError", res["error"])
+        self.assertIn("cell deadline", res["error"])
+        self.assertTrue(all(0 < s <= 0.035 for s in sleeps), f"expected capped sleep slices, got {sleeps}")
+
+
 if __name__ == "__main__":
     unittest.main()
