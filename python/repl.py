@@ -214,6 +214,16 @@ def _validate_body_limit(limit, param_name, helper_name):
     return limit
 
 
+def _validate_finite_number(value, param_name, helper_name, *, allow_zero=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        requirement = "finite non-negative number (>= 0)" if allow_zero else "finite positive number (> 0)"
+        raise ValueError(f"{helper_name}({param_name}=...) must be a {requirement}")
+    if (value < 0) if allow_zero else (value <= 0):
+        requirement = "finite non-negative number (>= 0)" if allow_zero else "finite positive number (> 0)"
+        raise ValueError(f"{helper_name}({param_name}=...) must be a {requirement}")
+    return float(value)
+
+
 def downloads_dir():
     directory = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness")) / "downloads"
     directory.mkdir(parents=True, exist_ok=True)
@@ -2573,6 +2583,22 @@ class Tab:
         with self.lock:
             return any(time.monotonic() - t < 1.5 for t in self.inflight.values())
 
+    def _poll_until(self, check, *, timeout, interval, helper_name, suffix=""):
+        timeout_s = _validate_finite_number(timeout, "timeout", helper_name)
+        start = time.monotonic()
+        requested_deadline = start + timeout_s
+        deadline = min(requested_deadline, self.deadline)
+        while True:
+            result = check()
+            if result is not None:
+                return result
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if self.deadline < requested_deadline:
+                    raise TimeoutError(f"{helper_name} timed out at cell deadline{suffix}")
+                raise TimeoutError(f"{helper_name} timed out after {timeout}s{suffix}")
+            time.sleep(min(interval, remaining))
+
     def _acted(self):
         self.effect = True
         self.ax.acted = True
@@ -2725,14 +2751,12 @@ class Tab:
 
         def wait_for_download(timeout=30.0, filename=None):
             _require_download_capture()
-            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
-                raise ValueError("wait_for_download(timeout=...) must be a positive number")
+            _validate_finite_number(timeout, "timeout", "wait_for_download")
             if filename is not None and (not isinstance(filename, str) or not filename):
                 raise ValueError("wait_for_download(filename=...) must be a non-empty string")
-            start = time.monotonic()
-            requested_deadline = start + float(timeout)
-            deadline = min(requested_deadline, tab.deadline)
-            while True:
+            suffix = f" matching {filename!r}" if filename is not None else ""
+
+            def check():
                 tab.router.pump()
                 with tab.lock:
                     for guid, entry in tab.download_entries.items():
@@ -2751,13 +2775,9 @@ class Tab:
                         if state == "canceled":
                             raise RuntimeError(f"download canceled: {name}")
                         raise RuntimeError(f"download failed: {name}")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    suffix = f" matching {filename!r}" if filename is not None else ""
-                    if tab.deadline < requested_deadline:
-                        raise TimeoutError(f"wait_for_download timed out at cell deadline{suffix}")
-                    raise TimeoutError(f"wait_for_download timed out after {timeout}s{suffix}")
-                time.sleep(min(0.05, remaining))
+                return None
+
+            return tab._poll_until(check, timeout=timeout, interval=0.05, helper_name="wait_for_download", suffix=suffix)
 
         def js(expression):
             tab._await_action()
@@ -2787,24 +2807,23 @@ class Tab:
             return bool((found.get("result") or {}).get("value"))
 
         def wait_for(condition, timeout=10.0):
-            deadline = time.monotonic() + timeout
-            while True:
+            def check():
                 ok = condition() if callable(condition) else visible(condition)
-                if ok:
-                    return True
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"wait_for timed out after {timeout}s")
-                time.sleep(0.1)
+                return True if ok else None
+
+            return tab._poll_until(check, timeout=timeout, interval=0.1, helper_name="wait_for")
 
         def wait_for_network_idle(timeout=10.0, idle_ms=500):
-            deadline = time.monotonic() + timeout
-            while True:
+            _validate_finite_number(timeout, "timeout", "wait_for_network_idle")
+            idle_limit_ms = _validate_finite_number(idle_ms, "idle_ms", "wait_for_network_idle", allow_zero=True)
+
+            def check():
                 busy = tab._requesting()
-                if not busy and (time.monotonic() - tab.last_net) * 1000 >= idle_ms:
+                if not busy and (time.monotonic() - tab.last_net) * 1000 >= idle_limit_ms:
                     return True
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"network still busy after {timeout}s")
-                time.sleep(0.05)
+                return None
+
+            return tab._poll_until(check, timeout=timeout, interval=0.05, helper_name="wait_for_network_idle")
 
         def network(urlContains=None, **criteria):
             if urlContains is not None:
