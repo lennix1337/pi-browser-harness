@@ -1,7 +1,13 @@
 {
   "name": "@lennix1337/pi-browser-harness",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.1.1",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lennix1337/pi-browser-harness.git"
+  },
   "type": "module",
   "description": "Native Pi browser control backed by browser-use/browser-harness, with explicit owned tabs.",
   "license": "MIT",
@@ -10,6 +16,16 @@
     "pi-package",
     "pi-extension",
     "browser"
+  ],
+  "files": [
+    "src",
+    "python",
+    "skills",
+    "scripts/browser.mjs",
+    "scripts/browser.d.mts",
+    "pyproject.toml",
+    "uv.lock",
+    "!**/__pycache__"
   ],
   "pi": {
     "extensions": [
