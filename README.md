@@ -12,6 +12,8 @@ npm run setup
 npm run hooks:install
 ```
 
+Pelo npm, sem clonar: `pi install npm:@lennix1337/pi-browser-harness` e depois `npm run setup` dentro da pasta em que o Pi instalou o pacote, que cria o `.venv` do Python.
+
 Requer Node 24.2+, `uv` e Edge/Chrome instalado. `uv sync --frozen --python 3.12` usa ambiente `.venv` local e dependências fixadas por `uv.lock`; não instala ferramentas globais. Depois de um `git pull` que muda a versão, rode `npm run setup` de novo: até lá, `status` e `open` avisam em `outdated`. `npm run hooks:install` configura `git config core.hooksPath .githooks` para executar o lint de comentários e a checagem de tipos TypeScript (`.githooks/pre-commit`) antes de cada commit, mantendo a instalação compatível com `npm ci --ignore-scripts`. Adicione o caminho absoluto deste pacote a `packages` em `~/.pi/agent/settings.json` e faça `/reload` uma vez. Os dotfiles do proprietário já contêm pacote, pin e instaladores Windows/macOS.
 
 ```sh
@@ -110,4 +112,4 @@ As mesmas receitas estão em `.pi/checks.json` (incluindo `lint-comments` e `typ
 
 ## Origem
 
-Implementação Pi própria, não um fork integral. Atribuição: browser-harness, Browser Use, licença MIT; upstream inspecionado em `7080b112d508459236a4124d874637f980b44ba3`. O pacote Python distribuído é fixado em `pyproject.toml`, com hashes no `uv.lock`. Sem release npm ou serviço externo.
+Implementação Pi própria, não um fork integral. Atribuição: browser-harness, Browser Use, licença MIT; upstream inspecionado em `7080b112d508459236a4124d874637f980b44ba3`. O pacote Python distribuído é fixado em `pyproject.toml`, com hashes no `uv.lock`. Sem serviço externo.
