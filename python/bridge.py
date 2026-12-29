@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from harness_paths import harness_home  # noqa: E402
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -60,8 +61,7 @@ def startup_lock(path):
 
 
 def runtime_for(endpoint):
-    home = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness"))
-    return home / hashlib.sha256(endpoint.encode()).hexdigest()[:16]
+    return harness_home() / hashlib.sha256(endpoint.encode()).hexdigest()[:16]
 
 
 def daemon_name():
@@ -87,9 +87,8 @@ def configure(value):
 
 def harness_browser(endpoint):
     """Whether `endpoint` is the browser this package started, the one recorded in browser.json."""
-    home = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness"))
     try:
-        return json.loads((home / "browser.json").read_text())["endpoint"] == endpoint
+        return json.loads((harness_home() / "browser.json").read_text())["endpoint"] == endpoint
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -550,10 +549,13 @@ class Worker:
                 if remaining <= 0:
                     break
                 self._target_cond.wait(timeout=remaining)
-            adopted = list(self._pending_adopted.values())
+            # A popup waits until its opener is reported: the host drops one whose opener it does not know.
+            adopted = []
+            waiting = self._pending_adopted
+            while ready := [t for t, r in waiting.items() if r["opener"] not in self._pending_attaches and r["opener"] not in waiting]:
+                adopted.extend(waiting.pop(t) for t in ready)
             for record in adopted:
                 self._known_to_controller.add(record["target"])
-            self._pending_adopted.clear()
             destroyed = list(self._pending_destroyed)
             self._pending_destroyed.clear()
             warnings = list(self._pending_warnings)
