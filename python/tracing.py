@@ -5,15 +5,14 @@ from concurrent.futures import Future
 import gzip
 import json
 import math
-import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 import time
 import zlib
 
 from cdp_session import DedicatedCDPSession, _cdp_error, cdp_error_info, is_valid_text as _is_valid_text
+from harness_paths import resolve_artifact_path
 
 DEFAULT_CATEGORIES = (
     '-*',
@@ -92,52 +91,18 @@ def validate_max_duration(max_duration_s):
     return value
 
 
-def _harness_home(home_dir=None):
-    if home_dir is not None:
-        return Path(home_dir).expanduser().resolve()
-    env_home = os.environ.get('PI_BROWSER_HARNESS_HOME')
-    base = Path(env_home) if env_home else Path.home() / '.cache' / 'pi-browser-harness'
-    return base.expanduser().resolve()
-
-
-def _is_within(path, root):
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
-
-
 def resolve_trace_path(file_path=None, target='trace', home_dir=None):
     """Validate and resolve a trace output path inside allowed directories."""
-    home = _harness_home(home_dir)
-    traces_dir = (home / 'traces').resolve()
-
-    if file_path is None:
-        safe_target = ''.join(ch for ch in str(target)[:12] if ch.isalnum() or ch in '-_') or 'trace'
-        return traces_dir / f'{safe_target}-{int(time.time() * 1000)}.json'
-
-    if not _is_valid_text(file_path, 4096):
-        raise ValueError('file_path must be a non-empty string (<= 4096 chars, no CR/LF/NUL)')
-
-    lower = file_path.lower()
-    if not (lower.endswith('.json') or lower.endswith('.json.gz')):
-        raise ValueError('file_path must end with .json or .json.gz')
-
-    candidate = Path(file_path).expanduser()
-    if candidate.is_absolute():
-        resolved = candidate.resolve()
-        temp_root = Path(tempfile.gettempdir()).resolve()
-        if not (_is_within(resolved, home) or _is_within(resolved, temp_root)):
-            raise ValueError(
-                f'file_path must stay within {home} or the system temp directory; pass a relative filename to save under {traces_dir}'
-            )
-    else:
-        resolved = (traces_dir / candidate).resolve()
-        if not _is_within(resolved, traces_dir):
-            raise ValueError(f'relative file_path cannot escape {traces_dir}')
-
-    return resolved
+    return resolve_artifact_path(
+        file_path,
+        subdir='traces',
+        target=target,
+        default_target='trace',
+        extensions=('.json', '.json.gz'),
+        home_dir=home_dir,
+        require_path=False,
+        allow_home_root=True,
+    )
 
 
 class TraceRecorder(DedicatedCDPSession):

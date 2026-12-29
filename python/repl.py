@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ax  # noqa: E402  vendored from browser-use 1.0.12, never edited
+from harness_paths import harness_home  # noqa: E402
 
 OUTPUT_LIMIT = 1_000_000
 PROGRESS_FLUSH_CHARS = 8192
@@ -215,7 +216,7 @@ def _validate_body_limit(limit, param_name, helper_name):
 
 
 def downloads_dir():
-    directory = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness")) / "downloads"
+    directory = harness_home() / "downloads"
     directory.mkdir(parents=True, exist_ok=True)
     return directory
 
@@ -3035,7 +3036,7 @@ class Tab:
                 quality=quality,
                 omit_background=omit_background,
             )
-            directory = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness")) / "shots"
+            directory = harness_home() / "shots"
             directory.mkdir(parents=True, exist_ok=True)
             ext = SCREENSHOT_EXTENSIONS[shot["format"]]
             path = directory / f"{tab.target[:12]}-{int(time.time() * 1000)}.{ext}"
@@ -3071,7 +3072,7 @@ class Tab:
                 page_ranges=page_ranges,
                 prefer_css_page_size=prefer_css_page_size,
             )
-            directory = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness")) / "pdfs"
+            directory = harness_home() / "pdfs"
             directory.mkdir(parents=True, exist_ok=True)
             path = directory / f"{tab.target[:12]}-{int(time.time() * 1000)}.pdf"
             path.write_bytes(base64.b64decode(doc["data"]))

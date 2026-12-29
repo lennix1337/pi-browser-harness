@@ -3,10 +3,10 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
-from pathlib import Path
-import tempfile
-import time
 from urllib.parse import urlparse
+
+from cdp_session import is_valid_text as _is_valid_text
+from harness_paths import resolve_artifact_path
 
 REDACTED = "[redacted]"
 MAX_COOKIES = 200
@@ -20,26 +20,6 @@ MAX_STORAGE_SET_VALUE_LEN = 65536
 MAX_STORAGE_TOTAL_CHARS = 65536
 MAX_STATE_FILE_BYTES = 5 * 1024 * 1024
 _SAME_SITE_MAP = {"strict": "Strict", "lax": "Lax", "none": "None"}
-
-
-def _is_valid_text(value, maximum=2048):
-    return isinstance(value, str) and 0 < len(value) <= maximum and not any(c in value for c in "\r\n\0")
-
-
-def _harness_home(home_dir=None):
-    if home_dir is not None:
-        return Path(home_dir).expanduser().resolve()
-    env_home = os.environ.get("PI_BROWSER_HARNESS_HOME")
-    base = Path(env_home) if env_home else Path.home() / ".cache" / "pi-browser-harness"
-    return base.expanduser().resolve()
-
-
-def _is_within(path, root):
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
 
 
 def validate_active_origin(url):
@@ -401,35 +381,16 @@ def clear_storage(tab, storage_name):
 
 def resolve_storage_state_path(file_path=None, target="state", home_dir=None, require_path=False):
     """Validate and resolve a storage-state JSON path inside PI_BROWSER_HARNESS_HOME/storage-state/ or temp dir."""
-    home = _harness_home(home_dir)
-    state_dir = (home / "storage-state").resolve()
-
-    if file_path is None:
-        if require_path:
-            raise ValueError("file_path is required and must be a .json path inside storage-state or the temp directory")
-        safe_target = "".join(ch for ch in str(target)[:12] if ch.isalnum() or ch in "-_") or "state"
-        return state_dir / f"{safe_target}-{int(time.time() * 1000)}.json"
-
-    if not _is_valid_text(file_path, 4096):
-        raise ValueError("file_path must be a non-empty string (<= 4096 chars, no CR/LF/NUL)")
-
-    if not file_path.lower().endswith(".json"):
-        raise ValueError("file_path must end with .json")
-
-    candidate = Path(file_path).expanduser()
-    if candidate.is_absolute():
-        resolved = candidate.resolve()
-        temp_root = Path(tempfile.gettempdir()).resolve()
-        if not (_is_within(resolved, state_dir) or _is_within(resolved, temp_root)):
-            raise ValueError(
-                f"file_path must stay within {state_dir} or the system temp directory; pass a relative filename to save under {state_dir}"
-            )
-    else:
-        resolved = (state_dir / candidate).resolve()
-        if not _is_within(resolved, state_dir):
-            raise ValueError(f"relative file_path cannot escape {state_dir}")
-
-    return resolved
+    return resolve_artifact_path(
+        file_path,
+        subdir="storage-state",
+        target=target,
+        default_target="state",
+        extensions=(".json",),
+        home_dir=home_dir,
+        require_path=require_path,
+        allow_home_root=False,
+    )
 
 
 def _guard_storage_state(tab, refused_cls):
