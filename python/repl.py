@@ -20,6 +20,7 @@ import threading
 import time
 import traceback
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -80,6 +81,7 @@ AX_MUTATING_METHODS = frozenset({"Input.dispatchMouseEvent", "Input.dispatchKeyE
 AX_MUTATING_SCRIPTS = frozenset({ax.SELECT_JS, ax.DATE_JS})
 CHILD_DOMAINS = ("Page", "Network", "DOM", "Runtime")
 MAX_IFRAME_DEPTH = 8
+OOPIF_WORKERS = 8
 CHILD_INIT_TIMEOUT = 3.0
 CHILD_QUERY_TIMEOUT = 3.0
 CHILD_PROBE_TIMEOUT = 1.5
@@ -1083,7 +1085,21 @@ class Router:
                 self._on_target_event(method, params)
             except Exception as exc:
                 failures.append(exc)
-        for action in (*attaches, *ax_pumps, *dialogs, *downloads):
+        if len(attaches) > 1:
+            with ThreadPoolExecutor(max_workers=min(OOPIF_WORKERS, len(attaches)), thread_name_prefix="pi-router-attach") as pool:
+                futures = [pool.submit(action) for action in attaches]
+                for fut in futures:
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        failures.append(exc)
+        else:
+            for action in attaches:
+                try:
+                    action()
+                except Exception as exc:
+                    failures.append(exc)
+        for action in (*ax_pumps, *dialogs, *downloads):
             try:
                 action()
             except Exception as exc:
@@ -1962,6 +1978,26 @@ class _TabAxHelpers(ax.AxHelpers):
         self._pool.shutdown(wait=True, cancel_futures=True)
 
 
+def _collect_frame_tree_ids(frame_tree):
+    root_id = (frame_tree.get("frame") or {}).get("id")
+    session_ids = {root_id} if isinstance(root_id, str) and root_id else set()
+    descendants = []
+    seen = set()
+
+    def walk(node):
+        for child in node.get("childFrames") or []:
+            frame = child.get("frame") or {}
+            fid = frame.get("id")
+            if isinstance(fid, str) and fid and fid not in seen:
+                seen.add(fid)
+                session_ids.add(fid)
+                descendants.append((fid, frame.get("url") or ""))
+            walk(child)
+
+    walk(frame_tree)
+    return session_ids, descendants
+
+
 class Tab:
     """One owned tab: its namespace, its event record and the guarded CDP handle its cells use."""
 
@@ -1979,6 +2015,9 @@ class Tab:
         self._child_sessions = {}
         self._child_seq = 0
         self._needs_oopif_scan = False
+        self._attaching_targets = set()
+        self._oopif_pool = None
+        self._closed = False
         self.ax_queue = deque(maxlen=ax.EVENT_BUFFER)
         self.network_entries = {}
         self.download_entries = {}
@@ -2096,30 +2135,201 @@ class Tab:
             removed.update(self.on_child_detached(sid))
         return removed
 
+    def _get_oopif_pool(self):
+        with self.lock:
+            if self._closed:
+                return None
+            if self._oopif_pool is None:
+                self._oopif_pool = ThreadPoolExecutor(max_workers=OOPIF_WORKERS, thread_name_prefix="pi-oopif")
+            return self._oopif_pool
+
+    def _run_oopif_batch(self, fn, items):
+        items = list(items)
+        if not items:
+            return []
+        pool = self._get_oopif_pool() if len(items) > 1 else None
+        if pool is None:
+            results = []
+            for item in items:
+                try:
+                    results.append((item, fn(item), None))
+                except Exception as error:
+                    results.append((item, None, error))
+            return results
+        futures = [(item, pool.submit(fn, item)) for item in items]
+        results = []
+        for item, fut in futures:
+            try:
+                results.append((item, fut.result(), None))
+            except Exception as error:
+                results.append((item, None, error))
+        return results
+
+    def _enable_child_domains_batch(self, child_sessions):
+        tasks = [(sid, domain) for sid in child_sessions for domain in CHILD_DOMAINS]
+        errors_by_session = {sid: [] for sid in child_sessions}
+
+        def enable_one(item):
+            sid, domain = item
+            return self.helpers.cdp(domain + ".enable", session_id=sid, _response_timeout=CHILD_INIT_TIMEOUT)
+
+        for (sid, _domain), _res, err in self._run_oopif_batch(enable_one, tasks):
+            if err is not None:
+                errors_by_session[sid].append(err)
+        return errors_by_session
+
     def _discover_child_oopifs(self, parent_session):
-        depth = self.child_depth(parent_session) + 1
-        if depth > MAX_IFRAME_DEPTH:
+        if self._closed or self.child_depth(parent_session) + 1 > MAX_IFRAME_DEPTH:
             return
         try:
             targets = self.helpers.cdp("Target.getTargets", _response_timeout=CHILD_INIT_TIMEOUT).get("targetInfos") or []
         except Exception:
             return
-        with self.lock:
-            known = {info.get("target_id") for info in self._child_sessions.values() if info.get("target_id")}
+        iframe_targets = {}
         for info in targets:
             if info.get("type") != "iframe":
                 continue
             tid = info.get("targetId")
-            if not isinstance(tid, str) or not tid or tid in known:
-                continue
+            if isinstance(tid, str) and tid and tid not in iframe_targets:
+                iframe_targets[tid] = {
+                    "url": info.get("url") or "",
+                    "parent_frame_id": info.get("parentFrameId") or "",
+                    "parent_id": info.get("parentId") or "",
+                }
+        if not iframe_targets:
+            return
+
+        frontier = [parent_session]
+        while frontier and not self._closed:
+            active_parents = []
+            for sid in frontier:
+                if self.is_owned_session(sid) and self.child_depth(sid) + 1 <= MAX_IFRAME_DEPTH:
+                    active_parents.append(sid)
+            if not active_parents:
+                break
+
+            with self.lock:
+                claimed = {info.get("target_id") for info in self._child_sessions.values() if info.get("target_id")}
+                claimed.update(self._attaching_targets)
+            if not any(tid not in claimed for tid in iframe_targets):
+                break
+
+            def fetch_tree(sid):
+                return self._raw("Page.getFrameTree", {"_response_timeout": CHILD_INIT_TIMEOUT}, session_id=sid)
+
+            tree_results = self._run_oopif_batch(fetch_tree, active_parents)
+
+            discovered = []
+            level_claimed = set(claimed)
+            fallback_parents = []
+            for parent_sid, resp, err in tree_results:
+                frame_tree = resp.get("frameTree") if (err is None and isinstance(resp, dict)) else None
+                if isinstance(frame_tree, dict) and frame_tree:
+                    session_ids, descendants = _collect_frame_tree_ids(frame_tree)
+                    parent_depth = self.child_depth(parent_sid) + 1
+                    for fid, frame_url in descendants:
+                        if fid in iframe_targets and fid not in level_claimed:
+                            level_claimed.add(fid)
+                            discovered.append((parent_sid, fid, iframe_targets[fid]["url"] or frame_url, parent_depth))
+                    for tid, meta in iframe_targets.items():
+                        if tid in level_claimed:
+                            continue
+                        if (meta["parent_frame_id"] and meta["parent_frame_id"] in session_ids) or (
+                            meta["parent_id"] and meta["parent_id"] in session_ids
+                        ):
+                            level_claimed.add(tid)
+                            discovered.append((parent_sid, tid, meta["url"], parent_depth))
+                elif err is not None and SESSION_ENDED in str(err):
+                    continue
+                else:
+                    fallback_parents.append(parent_sid)
+
+            if fallback_parents:
+                for parent_sid in fallback_parents:
+                    unclaimed = [tid for tid in iframe_targets if tid not in level_claimed]
+                    if not unclaimed:
+                        break
+                    parent_depth = self.child_depth(parent_sid) + 1
+
+                    def probe_owner(tid, psid=parent_sid):
+                        return self._raw(
+                            "DOM.getFrameOwner",
+                            {"frameId": tid, "_response_timeout": CHILD_INIT_TIMEOUT},
+                            session_id=psid,
+                        )
+
+                    for tid, owner, err in self._run_oopif_batch(probe_owner, unclaimed):
+                        if err is None and isinstance(owner, dict) and owner.get("backendNodeId"):
+                            level_claimed.add(tid)
+                            discovered.append((parent_sid, tid, iframe_targets[tid]["url"], parent_depth))
+
+            if not discovered:
+                break
+
+            to_attach = []
+            with self.lock:
+                if self._closed:
+                    break
+                known = {info.get("target_id") for info in self._child_sessions.values() if info.get("target_id")}
+                for parent_sid, tid, url, depth in discovered:
+                    if depth > MAX_IFRAME_DEPTH or tid in known or tid in self._attaching_targets:
+                        continue
+                    self._attaching_targets.add(tid)
+                    to_attach.append((parent_sid, tid, url, depth))
+
+            if not to_attach:
+                break
+
+            def attach_one(item):
+                _parent_sid, tid, _url, _depth = item
+                return self.helpers.cdp(
+                    "Target.attachToTarget",
+                    targetId=tid,
+                    flatten=True,
+                    _response_timeout=CHILD_INIT_TIMEOUT,
+                )
+
+            attached_entries = []
             try:
-                owner = self._raw("DOM.getFrameOwner", {"frameId": tid, "_response_timeout": CHILD_INIT_TIMEOUT}, session_id=parent_session)
-            except Exception:
-                continue
-            if not owner.get("backendNodeId"):
-                continue
-            known.add(tid)
-            self._attach_oopif_frame(parent_session, tid, url=info.get("url") or "")
+                attach_results = self._run_oopif_batch(attach_one, to_attach)
+            finally:
+                with self.lock:
+                    for _parent_sid, tid, _url, _depth in to_attach:
+                        self._attaching_targets.discard(tid)
+
+            for (parent_sid, tid, url, depth), attached, err in attach_results:
+                if err is not None or not isinstance(attached, dict):
+                    continue
+                child_session = attached.get("sessionId")
+                if not isinstance(child_session, str) or not child_session:
+                    continue
+                self.on_child_attached(child_session, parent_sid, tid, url, depth)
+                self.router.register_child(child_session, self)
+                attached_entries.append((child_session, depth))
+
+            if not attached_entries:
+                break
+
+            attached_sids = [sid for sid, _depth in attached_entries]
+            next_frontier = []
+            try:
+                errors_by_session = self._enable_child_domains_batch(attached_sids)
+                for child_session, depth in attached_entries:
+                    errs = errors_by_session.get(child_session) or []
+                    if any(SESSION_ENDED in str(e) for e in errs):
+                        removed = self.on_child_detached(child_session)
+                        for sid in removed:
+                            self.router.unregister_child(sid)
+                    elif not errs and depth < MAX_IFRAME_DEPTH:
+                        next_frontier.append(child_session)
+            finally:
+                with self.lock:
+                    for child_session, _depth in attached_entries:
+                        info = self._child_sessions.get(child_session)
+                        if info is not None:
+                            info["init_done"].set()
+
+            frontier = next_frontier
 
     def _init_child_session(self, child_session, depth):
         with self.lock:
@@ -2129,9 +2339,14 @@ class Tab:
         init_done = info["init_done"]
         try:
             # external: browser_harness 0.1.16 strips session_id on Target.* calls, so nested OOPIFs attach via
-            # Page.frameDetached(reason="swap") and DOM.getFrameOwner-verified discovery rather than session-level Target.setAutoAttach.
-            for domain in CHILD_DOMAINS:
-                self.helpers.cdp(domain + ".enable", session_id=child_session, _response_timeout=CHILD_INIT_TIMEOUT)
+            # Page.frameDetached(reason="swap") and Page.getFrameTree-scoped discovery rather than session-level Target.setAutoAttach.
+            errors = self._enable_child_domains_batch([child_session]).get(child_session) or []
+            if errors:
+                if any(SESSION_ENDED in str(error) for error in errors):
+                    removed = self.on_child_detached(child_session)
+                    for sid in removed:
+                        self.router.unregister_child(sid)
+                return
             if depth < MAX_IFRAME_DEPTH:
                 self._discover_child_oopifs(child_session)
         except Exception as error:
@@ -3777,10 +3992,13 @@ class Tab:
                 finally:
                     self.router.unregister(self.session)
                     with self.lock:
+                        self._closed = True
                         for info in self._child_sessions.values():
                             info["init_done"].set()
                         self._child_sessions.clear()
+                        self._attaching_targets.clear()
                         helpers, self._ax = self._ax, None
+                        oopif_pool, self._oopif_pool = self._oopif_pool, None
                         self.ax_queue.clear()
                     try:
                         if helpers is not None:
@@ -3794,7 +4012,11 @@ class Tab:
                                 if pool is not None:
                                     pool.shutdown(wait=True, cancel_futures=True)
                     finally:
-                        self.namespace.clear()
+                        try:
+                            if oopif_pool is not None:
+                                oopif_pool.shutdown(wait=True, cancel_futures=True)
+                        finally:
+                            self.namespace.clear()
 
 
 class _Writer(io.TextIOBase):

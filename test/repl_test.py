@@ -3001,6 +3001,274 @@ class OopifRouting(unittest.TestCase):
             router.pump()
             self.assertNotIn("child-req-1", tab.ax.inflight.get("child-1", {}))
 
+    def test_discover_child_oopifs_uses_frame_tree_once_with_zero_owner_probes_and_constant_scaling(self):
+        def run_discovery(owned_tree, other_count):
+            harness, router, tab = self._make_real_ax_tab()
+            all_targets = []
+            session_to_frame = {"owned-session": "owned-target"}
+            for parent, children in owned_tree.items():
+                for child in children:
+                    all_targets.append({"targetId": child, "type": "iframe", "url": f"https://{child}.test/"})
+            for i in range(other_count):
+                all_targets.append({"targetId": f"other-{i}", "type": "iframe", "url": f"https://other-{i}.test/"})
+
+            calls = []
+            calls_lock = threading.Lock()
+
+            def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+                with calls_lock:
+                    calls.append((method, session_id, params))
+                if method == "Target.getTargets":
+                    return {"targetInfos": list(all_targets)}
+                if method == "Page.getFrameTree":
+                    fid = session_to_frame.get(session_id or "owned-session", "owned-target")
+                    return {
+                        "frameTree": {
+                            "frame": {"id": fid, "url": f"https://{fid}.test/"},
+                            "childFrames": [
+                                {"frame": {"id": c, "url": f"https://{c}.test/"}, "childFrames": []}
+                                for c in owned_tree.get(fid, [])
+                            ],
+                        }
+                    }
+                if method == "Target.attachToTarget":
+                    tid = params["targetId"]
+                    sid = f"sess-{tid}"
+                    with calls_lock:
+                        session_to_frame[sid] = tid
+                    return {"sessionId": sid}
+                return {}
+
+            with patch.object(harness.helpers, "cdp", fake_cdp):
+                tab._discover_child_oopifs(tab.session)
+                snap = tab.child_sessions_snapshot()
+            return calls, snap
+
+        flat_owned = {"owned-target": [f"frame-{i}" for i in range(8)]}
+        calls_25, snap_25 = run_discovery(flat_owned, other_count=17)
+        calls_48, snap_48 = run_discovery(flat_owned, other_count=40)
+
+        for calls, snap in ((calls_25, snap_25), (calls_48, snap_48)):
+            methods = [m for m, _, _ in calls]
+            self.assertEqual(methods.count("Target.getTargets"), 1)
+            self.assertEqual(methods.count("DOM.getFrameOwner"), 0)
+            self.assertEqual(methods.count("Target.attachToTarget"), 8)
+            self.assertLessEqual(len(calls), 50)
+            self.assertEqual([c["target_id"] for c in snap], [f"frame-{i}" for i in range(8)])
+            for item in snap:
+                self.assertTrue(item["init_done"].is_set())
+                enabled = {m for m, s, _ in calls if s == item["session_id"]}
+                self.assertTrue({f"{d}.enable" for d in repl.CHILD_DOMAINS} <= enabled)
+
+        self.assertEqual(len(calls_25), len(calls_48), "discovery cost must not grow with unrelated-tab iframes")
+
+        # Nested chain K=7 across F=25 total iframes: single getTargets, zero getFrameOwner.
+        nested = {"owned-target": ["n1"]}
+        for i in range(1, 7):
+            nested[f"n{i}"] = [f"n{i + 1}"]
+        nested_calls, nested_snap = run_discovery(nested, other_count=18)
+        nested_methods = [m for m, _, _ in nested_calls]
+        self.assertEqual(nested_methods.count("Target.getTargets"), 1)
+        self.assertEqual(nested_methods.count("DOM.getFrameOwner"), 0)
+        self.assertEqual([c["target_id"] for c in nested_snap], [f"n{i}" for i in range(1, 8)])
+        self.assertEqual([c["depth"] for c in nested_snap], list(range(1, 8)))
+
+        # Real Chrome omits OOPIFs from Page.getFrameTree childFrames and reports parentFrameId/parentId in Target.getTargets.
+        harness_c, _router_c, tab_c = self._make_real_ax_tab()
+        chrome_targets = [
+            {"targetId": "pay-1", "type": "iframe", "url": "https://pay.test/", "parentFrameId": "same-origin-sub", "parentId": "owned-target"},
+            {"targetId": "nested-1", "type": "iframe", "url": "https://nested.test/", "parentFrameId": "pay-1", "parentId": "pay-1"},
+            {"targetId": "other-tab-1", "type": "iframe", "url": "https://other.test/", "parentFrameId": "other-page", "parentId": "other-page"},
+        ]
+        chrome_calls = []
+        chrome_s2f = {"owned-session": "owned-target"}
+
+        def chrome_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            chrome_calls.append((method, session_id, params))
+            if method == "Target.getTargets":
+                return {"targetInfos": chrome_targets}
+            if method == "Page.getFrameTree":
+                fid = chrome_s2f.get(session_id or "owned-session", "owned-target")
+                if fid == "owned-target":
+                    return {
+                        "frameTree": {
+                            "frame": {"id": "owned-target", "url": "https://host.test/"},
+                            "childFrames": [{"frame": {"id": "same-origin-sub", "url": "https://host.test/sub"}, "childFrames": []}],
+                        }
+                    }
+                return {"frameTree": {"frame": {"id": fid, "url": f"https://{fid}.test/"}}}
+            if method == "Target.attachToTarget":
+                tid = params["targetId"]
+                sid = f"chrome-{tid}"
+                chrome_s2f[sid] = tid
+                return {"sessionId": sid}
+            return {}
+
+        with patch.object(harness_c.helpers, "cdp", chrome_cdp):
+            tab_c._discover_child_oopifs(tab_c.session)
+            chrome_snap = tab_c.child_sessions_snapshot()
+        self.assertEqual([c["target_id"] for c in chrome_snap], ["pay-1", "nested-1"])
+        self.assertEqual([c["depth"] for c in chrome_snap], [1, 2])
+        self.assertEqual([m for m, _, _ in chrome_calls].count("DOM.getFrameOwner"), 0)
+        self.assertEqual([m for m, _, _ in chrome_calls].count("Target.getTargets"), 1)
+
+    def test_discover_child_oopifs_falls_back_to_get_frame_owner_when_frame_tree_unavailable(self):
+        for mode in ("empty", "error"):
+            with self.subTest(mode=mode):
+                harness, router, tab = self._make_real_ax_tab()
+                all_targets = [
+                    {"targetId": "frame-a", "type": "iframe", "url": "https://a.test/"},
+                    {"targetId": "frame-b", "type": "iframe", "url": "https://b.test/"},
+                    {"targetId": "other-1", "type": "iframe", "url": "https://other.test/"},
+                ]
+                calls = []
+                calls_lock = threading.Lock()
+
+                def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+                    with calls_lock:
+                        calls.append((method, session_id, params))
+                    if method == "Target.getTargets":
+                        return {"targetInfos": list(all_targets)}
+                    if method == "Page.getFrameTree":
+                        if mode == "error":
+                            raise RuntimeError("Page.getFrameTree unavailable")
+                        return {}
+                    if method == "DOM.getFrameOwner":
+                        if session_id == "owned-session" and params.get("frameId") in ("frame-a", "frame-b"):
+                            return {"backendNodeId": 42}
+                        return {}
+                    if method == "Target.attachToTarget":
+                        return {"sessionId": f"sess-{params['targetId']}"}
+                    return {}
+
+                with patch.object(harness.helpers, "cdp", fake_cdp):
+                    tab._discover_child_oopifs(tab.session)
+                    snap = tab.child_sessions_snapshot()
+
+                self.assertEqual([c["target_id"] for c in snap], ["frame-a", "frame-b"])
+                for item in snap:
+                    self.assertTrue(item["init_done"].is_set())
+                owner_probes = [c for c in calls if c[0] == "DOM.getFrameOwner"]
+                self.assertGreater(len(owner_probes), 0)
+                self.assertEqual([m for m, _, _ in calls].count("Target.getTargets"), 1)
+
+    def test_concurrent_domain_enables_depth_cap_session_ended_and_router_pump_concurrency(self):
+        # 1. Verify all 4 CHILD_DOMAINS run concurrently inside _init_child_session.
+        harness, router, tab = self._make_real_ax_tab()
+        domain_barrier = threading.Barrier(len(repl.CHILD_DOMAINS), timeout=2.0)
+
+        def barrier_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if session_id == "child-conc" and method.endswith(".enable"):
+                domain_barrier.wait()
+            return {}
+
+        tab.on_child_attached("child-conc", "owned-session", "frame-conc", "https://conc.test/", 1)
+        router.register_child("child-conc", tab)
+        with patch.object(harness.helpers, "cdp", barrier_cdp):
+            tab._init_child_session("child-conc", 1)
+        snap = tab.child_sessions_snapshot()
+        self.assertEqual(len(snap), 1)
+        self.assertTrue(snap[0]["init_done"].is_set())
+
+        # 2. Verify SESSION_ENDED during domain enable cleans up Tab & Router and still sets init_done.
+        tab.on_child_attached("child-dead", "owned-session", "frame-dead", "https://dead.test/", 1)
+        router.register_child("child-dead", tab)
+        dead_event = tab._child_sessions["child-dead"]["init_done"]
+
+        def session_ended_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if session_id == "child-dead" and method == "Network.enable":
+                raise RuntimeError(repl.SESSION_ENDED)
+            return {}
+
+        with patch.object(harness.helpers, "cdp", session_ended_cdp):
+            tab._init_child_session("child-dead", 1)
+        self.assertTrue(dead_event.is_set())
+        self.assertIsNone(router.get("child-dead"))
+        self.assertNotIn("child-dead", [c["session_id"] for c in tab.child_sessions_snapshot()])
+
+        # 3. Verify MAX_IFRAME_DEPTH capping during BFS discovery (chain of depth 10 stops at 8).
+        harness2, router2, tab2 = self._make_real_ax_tab()
+        deep_chain = {"owned-target": ["d1"]}
+        for i in range(1, 10):
+            deep_chain[f"d{i}"] = [f"d{i + 1}"]
+        deep_targets = [{"targetId": f"d{i}", "type": "iframe", "url": f"https://d{i}.test/"} for i in range(1, 11)]
+        s2f = {"owned-session": "owned-target"}
+
+        def deep_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Target.getTargets":
+                return {"targetInfos": deep_targets}
+            if method == "Page.getFrameTree":
+                fid = s2f.get(session_id or "owned-session", "owned-target")
+                return {
+                    "frameTree": {
+                        "frame": {"id": fid, "url": f"https://{fid}.test/"},
+                        "childFrames": [{"frame": {"id": c, "url": f"https://{c}.test/"}, "childFrames": []} for c in deep_chain.get(fid, [])],
+                    }
+                }
+            if method == "Target.attachToTarget":
+                tid = params["targetId"]
+                sid = f"s-{tid}"
+                s2f[sid] = tid
+                return {"sessionId": sid}
+            return {}
+
+        with patch.object(harness2.helpers, "cdp", deep_cdp):
+            tab2._discover_child_oopifs(tab2.session)
+        deep_snap = tab2.child_sessions_snapshot()
+        self.assertEqual(len(deep_snap), repl.MAX_IFRAME_DEPTH)
+        self.assertEqual(max(c["depth"] for c in deep_snap), repl.MAX_IFRAME_DEPTH)
+
+        # 4. Verify Router.pump() executes multiple independent attaches concurrently and collects failures.
+        harness3, router3, tab3 = self._make_real_ax_tab()
+        attach_barrier = threading.Barrier(2, timeout=2.0)
+
+        def pump_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Page.enable" and session_id in ("p-child-1", "p-child-2"):
+                attach_barrier.wait()
+            return {}
+
+        harness3.events.extend([
+            {
+                "method": "Target.attachedToTarget",
+                "session_id": "owned-session",
+                "params": {"sessionId": "p-child-1", "targetInfo": {"targetId": "pf-1", "type": "iframe", "url": "https://pf1.test/"}},
+            },
+            {
+                "method": "Target.attachedToTarget",
+                "session_id": "owned-session",
+                "params": {"sessionId": "p-child-2", "targetInfo": {"targetId": "pf-2", "type": "iframe", "url": "https://pf2.test/"}},
+            },
+        ])
+        with patch.object(harness3.helpers, "cdp", pump_cdp):
+            router3.pump()
+        self.assertIs(router3.get("p-child-1"), tab3)
+        self.assertIs(router3.get("p-child-2"), tab3)
+
+        # Verify Router.pump() collects exceptions from concurrent attaches without dropping sibling actions.
+        sibling_ran = threading.Event()
+
+        def failing_attach(parent_session, frame_id, url=""):
+            if frame_id == "swap-fail":
+                raise RuntimeError("boom-attach")
+            sibling_ran.set()
+            return None
+
+        harness3.events.extend([
+            {"method": "Page.frameDetached", "session_id": "owned-session", "params": {"frameId": "swap-fail", "reason": "swap"}},
+            {"method": "Page.frameDetached", "session_id": "owned-session", "params": {"frameId": "swap-ok", "reason": "swap"}},
+        ])
+        with patch.object(tab3, "_attach_oopif_frame", side_effect=failing_attach):
+            with self.assertRaisesRegex(RuntimeError, "boom-attach"):
+                router3.pump()
+        self.assertTrue(sibling_ran.is_set())
+
+        # Verify Tab.close() cleanly shuts down the OOPIF executor.
+        pool = tab3._oopif_pool
+        self.assertIsNotNone(pool)
+        tab3.close()
+        self.assertIsNone(tab3._oopif_pool)
+        self.assertTrue(pool._shutdown)
+
 
 if __name__ == "__main__":
     unittest.main()
