@@ -3001,6 +3001,174 @@ class OopifRouting(unittest.TestCase):
             router.pump()
             self.assertNotIn("child-req-1", tab.ax.inflight.get("child-1", {}))
 
+    def test_settle_multi_pumps_at_most_once_per_interval(self):
+        harness, router, tab = self._make_real_ax_tab()
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": "owned-session",
+            "params": {"sessionId": "child-1", "targetInfo": {"targetId": "frame-1", "type": "iframe", "url": "https://pay.test/"}},
+        })
+        router.pump()
+
+        def run_case(probe_fn, inflight_sleeps=0, context_loss_after_net=False):
+            now_ms = [1000.0]
+            pumps = [0]
+            pumps_since_sleep = [0]
+            max_pumps_between_sleeps = [0]
+            sleeps = [0]
+            net_cleared = [False]
+            lost_once = [False]
+            orig_pump = router.pump
+
+            def counting_pump():
+                pumps[0] += 1
+                pumps_since_sleep[0] += 1
+                max_pumps_between_sleeps[0] = max(max_pumps_between_sleeps[0], pumps_since_sleep[0])
+                return orig_pump()
+
+            if inflight_sleeps > 0:
+                tab.ax.inflight["owned-session"] = {"req-1": 1000.0}
+                tab.ax.last_net["owned-session"] = 0
+            else:
+                tab.ax.inflight.clear()
+                tab.ax.last_net.clear()
+
+            def fake_sleep(secs):
+                sleeps[0] += 1
+                pumps_since_sleep[0] = 0
+                now_ms[0] += secs * 1000
+                if inflight_sleeps > 0 and sleeps[0] >= inflight_sleeps:
+                    tab.ax.inflight.get("owned-session", {}).clear()
+                    tab.ax.last_net["owned-session"] = 0
+                    net_cleared[0] = True
+
+            def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+                if method == "Runtime.evaluate":
+                    if context_loss_after_net and net_cleared[0] and not lost_once[0] and session_id == "owned-session":
+                        lost_once[0] = True
+                        raise RuntimeError("Execution context was destroyed.")
+                    return {"result": {"value": probe_fn(session_id, sleeps[0])}}
+                return {}
+
+            with (
+                patch.object(router, "pump", side_effect=counting_pump),
+                patch.object(harness.helpers, "cdp", fake_cdp),
+                patch.object(repl.ax, "now", side_effect=lambda: now_ms[0]),
+                patch.object(repl.time, "sleep", side_effect=fake_sleep),
+            ):
+                settled = tab.ax._settle_multi(cap_ms=3000, quiet_ms=80, since=500.0)
+            if context_loss_after_net:
+                self.assertTrue(lost_once[0])
+            return settled, pumps[0], sleeps[0], max_pumps_between_sleeps[0]
+
+        # 1. Immediately quiet page: single pump, no redundant net_busy pump.
+        settled, pumps, sleeps, max_per_interval = run_case(
+            lambda sid, sl: {"idle": 500, "ready": "complete", "url": "http://127.0.0.1/", "title": "Host", "n": 0, "doc": 0.1 if sid is None else 0.2},
+        )
+        self.assertEqual(settled["why"], "quiet")
+        self.assertEqual(sleeps, 0)
+        self.assertEqual(pumps, 1)
+        self.assertEqual(max_per_interval, 1)
+
+        # 2. Multi-tick DOM settling: 4 busy ticks then quiet -> 1 pump per tick.
+        settled, pumps, sleeps, max_per_interval = run_case(
+            lambda sid, sl: {"idle": 10 if sl < 4 else 200, "ready": "complete", "url": "http://127.0.0.1/", "title": "Host", "n": sl, "doc": 0.1 if sid is None else 0.2},
+        )
+        self.assertEqual(settled["why"], "quiet")
+        self.assertEqual(sleeps, 4)
+        self.assertEqual(pumps, 5)
+        self.assertEqual(max_per_interval, 1)
+
+        # 3. Multi-tick network settling: net_busy(pump=True) drains on each sleep and skips back-to-back _probe pump.
+        settled, pumps, sleeps, max_per_interval = run_case(
+            lambda sid, sl: {"idle": 500, "ready": "complete", "url": "http://127.0.0.1/", "title": "Host", "n": 0, "doc": 0.1 if sid is None else 0.2},
+            inflight_sleeps=3,
+        )
+        self.assertEqual(settled["why"], "quiet")
+        self.assertEqual(sleeps, 3)
+        self.assertEqual(pumps, 4)
+        self.assertEqual(max_per_interval, 1)
+
+        # 4. Context loss right after network finishes resets need_pump=True for the recovery tick.
+        settled, pumps, sleeps, max_per_interval = run_case(
+            lambda sid, sl: {"idle": 500, "ready": "complete", "url": "http://127.0.0.1/", "title": "Host", "n": 0, "doc": 0.1 if sid is None else 0.2},
+            inflight_sleeps=2,
+            context_loss_after_net=True,
+        )
+        self.assertEqual(settled["why"], "quiet")
+        self.assertEqual(sleeps, 3)
+        self.assertEqual(pumps, 4)
+        self.assertEqual(max_per_interval, 1)
+
+    def test_probe_omits_file_input_scan_and_state_discovers_hidden_file_inputs(self):
+        harness, router, tab = self._make_real_ax_tab()
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": "owned-session",
+            "params": {"sessionId": "child-1", "targetInfo": {"targetId": "frame-1", "type": "iframe", "url": "https://pay.test/"}},
+        })
+        router.pump()
+
+        probe_exprs = []
+        file_query_sessions = []
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate":
+                expr = params.get("expression", "")
+                if "w.__buObs" in expr:
+                    probe_exprs.append((session_id, expr))
+                    if session_id == "child-1":
+                        return {"result": {"value": {"idle": 120, "ready": "complete", "url": "https://pay.test/", "title": "Pay", "n": 2, "doc": 0.2}}}
+                    return {"result": {"value": {"idle": 500, "ready": "complete", "url": "http://127.0.0.1/", "title": "Host", "n": 3, "doc": 0.1}}}
+                if "createTreeWalker" in expr:
+                    return {"result": {"value": "hostbtn"}}
+                return {"result": {"value": None}}
+            if method == "Accessibility.getFullAXTree":
+                if session_id == "child-1":
+                    return {"nodes": [{"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": []}]}
+                return {
+                    "nodes": [
+                        {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
+                        {"nodeId": "2", "role": {"value": "button"}, "name": {"value": "HostBtn"}, "backendDOMNodeId": 5},
+                    ]
+                }
+            if method == "Page.getFrameTree":
+                if session_id == "child-1":
+                    return {"frameTree": {"frame": {"id": "frame-1", "url": "https://pay.test/"}, "childFrames": []}}
+                return {"frameTree": {"frame": {"id": "owned-target", "url": "http://127.0.0.1/"}, "childFrames": []}}
+            if method == "DOM.getDocument":
+                return {"root": {"nodeId": 10 if session_id is None else 20}}
+            if method == "DOM.querySelectorAll":
+                file_query_sessions.append(session_id)
+                if session_id == "child-1":
+                    return {"nodeIds": [21]}
+                return {"nodeIds": []}
+            if method == "DOM.describeNode":
+                return {
+                    "node": {
+                        "backendNodeId": 42,
+                        "attributes": ["type", "file", "name", "receipt", "accept", ".pdf"],
+                    }
+                }
+            return {}
+
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            probed = tab.ax._probe()
+            self.assertEqual(len(probe_exprs), 2)
+            for _, expr in probe_exprs:
+                self.assertIn("w.__buObs", expr)
+                self.assertNotIn("input[type=file]", expr)
+            self.assertNotIn("files", probed)
+            self.assertEqual(probed["n"], 5)
+            self.assertEqual(probed["idle"], 120)
+            self.assertEqual(probed["ready"], "complete")
+            self.assertEqual(probed["_children"], {"child-1": 0.2})
+
+            st = str(tab.ax.state(max=5000))
+            self.assertIn('[5] button "HostBtn"', st)
+            self.assertIn('[1000042] file "receipt" (hidden)', st)
+            self.assertEqual(set(file_query_sessions), {"owned-session", "child-1"})
+
 
 if __name__ == "__main__":
     unittest.main()

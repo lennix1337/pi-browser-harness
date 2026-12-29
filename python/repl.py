@@ -1219,6 +1219,66 @@ class _VisibleTextMatcher:
         return False
 
 
+_SETTLE_PROBE_JS = r"""() => {
+  const w = window;
+  const watch = (win, counted) => {
+    const doc = win.document;
+    if (doc.__buWatched) return;
+    doc.__buWatched = true;
+    if (counted) {
+      w.__buLast = performance.now();
+      w.__buN++;
+    }
+    const styled = new WeakMap();
+    new MutationObserver((records) => {
+      const now = performance.now();
+      let real = false;
+      for (const r of records) {
+        if (r.attributeName && r.oldValue === r.target.getAttributeNS(r.attributeNamespace, r.attributeName)) continue;
+        if (r.attributeName !== 'style') real = true;
+        else if (now - (styled.get(r.target) ?? -1e9) > 200) real = true;
+        if (r.attributeName === 'style') styled.set(r.target, now);
+      }
+      if (real) {
+        w.__buLast = now;
+        w.__buN++;
+      }
+    }).observe(doc, {subtree: true, childList: true, attributes: true, attributeOldValue: true, characterData: true});
+    for (const type of ['input', 'change']) win.addEventListener(type, () => w.__buN++, true);
+  };
+  const first = !w.__buObs;
+  if (first) {
+    w.__buObs = true;
+    w.__buLast = performance.now();
+    w.__buN = 0;
+    w.__buDoc = Math.random();
+    watch(w, false);
+  }
+  const frames = (win) => {
+    for (let i = 0; i < win.frames.length; i++) {
+      let f;
+      try {
+        f = win.frames[i];
+        if (!f.document) continue;
+      } catch {
+        continue;
+      }
+      watch(f, !first);
+      frames(f);
+    }
+  };
+  frames(w);
+  return {
+    idle: performance.now() - w.__buLast,
+    ready: document.readyState,
+    url: location.href,
+    title: document.title,
+    n: w.__buN,
+    doc: w.__buDoc,
+  };
+}"""
+
+
 class _TabAxHelpers(ax.AxHelpers):
     """Tab-scoped AxHelpers: Router already polls events, so skip the per-tab watch loop, support OOPIF child sessions, and shut down the pool on close."""
 
@@ -1319,12 +1379,13 @@ class _TabAxHelpers(ax.AxHelpers):
             raw = self._evaluate(ax.VISIBLE_JS, session_id=session_id, timeout_s=timeout_s)
         return _VisibleTextMatcher(raw) if isinstance(raw, str) else raw
 
-    def _probe(self):
-        main_probe = self._evaluate(ax.PROBE_JS)
+    def _probe(self, pump=True):
+        main_probe = self._evaluate(_SETTLE_PROBE_JS)
         if self._tab is None:
             return main_probe
-        with contextlib.suppress(Exception):
-            self._tab.router.pump()
+        if pump:
+            with contextlib.suppress(Exception):
+                self._tab.router.pump()
         children = self._child_sessions()
         if not children:
             return main_probe
@@ -1337,7 +1398,7 @@ class _TabAxHelpers(ax.AxHelpers):
             if not self._tab.is_owned_session(sid):
                 return None
             try:
-                return sid, self._evaluate(ax.PROBE_JS, session_id=sid, timeout_s=CHILD_PROBE_TIMEOUT)
+                return sid, self._evaluate(_SETTLE_PROBE_JS, session_id=sid, timeout_s=CHILD_PROBE_TIMEOUT)
             except Exception:
                 return None
 
@@ -1345,6 +1406,7 @@ class _TabAxHelpers(ax.AxHelpers):
         ready = main_probe.get("ready")
         idle = main_probe.get("idle", 0)
         total_n = main_probe.get("n", 0)
+        files_known = "files" in main_probe
         has_files = bool(main_probe.get("files"))
         for item in self._pool.map(probe_child, children):
             if not item:
@@ -1357,15 +1419,25 @@ class _TabAxHelpers(ax.AxHelpers):
                 ready = "loading"
             idle = min(idle, cprobe.get("idle", idle))
             total_n += cprobe.get("n", 0)
-            has_files = has_files or bool(cprobe.get("files"))
-        return {
+            if "files" in cprobe:
+                if cprobe["files"]:
+                    has_files = True
+            else:
+                files_known = False
+        merged = {
             **main_probe,
             "ready": ready,
             "idle": idle,
             "n": total_n,
-            "files": has_files,
             "_children": child_docs,
         }
+        if has_files:
+            merged["files"] = True
+        elif files_known:
+            merged["files"] = False
+        else:
+            merged.pop("files", None)
+        return merged
 
     def _change(self, before, after=None):
         if after is None:
@@ -1399,9 +1471,9 @@ class _TabAxHelpers(ax.AxHelpers):
                     for t in self.inflight.get(sid, {}).values()
                 )
 
-        def net_busy():
+        def net_busy(pump=True):
             nonlocal pending
-            if self._tab is not None:
+            if pump and self._tab is not None:
                 with contextlib.suppress(Exception):
                     self._tab.router.pump()
             try:
@@ -1419,20 +1491,26 @@ class _TabAxHelpers(ax.AxHelpers):
                 recent = max((self.last_net.get(sid, 0) for sid in sessions), default=0)
             return (now_ms - recent) < quiet
 
+        need_pump = True
         while ax.now() - start < limit:
             try:
-                probe = self._probe()
+                probe = self._probe(pump=need_pump)
+                need_pump = True
                 if probe["ready"] == "loading":
                     limit = max(cap, 3000)
                 probe["idle"] = min(probe["idle"], ax.now() - (since or start))
-                if probe["ready"] != "loading" and probe["idle"] >= quiet and not net_busy():
+                if probe["ready"] != "loading" and probe["idle"] >= quiet and not net_busy(pump=False):
                     return {"why": "quiet", "pending": pending, "ms": ax.now() - start, "probe": probe}
             except Exception as e:
+                need_pump = True
                 if not ax.is_context_loss(e):
                     return {"why": "error", "pending": pending, "ms": ax.now() - start}
                 probe = None
             time.sleep((max(20, quiet - probe["idle"]) if probe and probe["ready"] != "loading" else 40) / 1000)
-            while probe and probe["idle"] >= quiet and net_busy() and ax.now() - start < limit:
+            while probe and probe["idle"] >= quiet and ax.now() - start < limit:
+                if not net_busy(pump=True):
+                    need_pump = False
+                    break
                 time.sleep(0.02)
         return {"why": "cap", "pending": inflight(), "ms": ax.now() - start}
 
