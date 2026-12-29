@@ -96,7 +96,10 @@ export function headlessExecutable(selected = process.env.PI_BROWSER_HARNESS_HEA
  * PI_BROWSER_HARNESS_DISABLE_GPU=1 keeps a headless run off the GPU, whose process crashes under load on shared runners.
  * PI_BROWSER_HARNESS_PROXY (for example socks5://127.0.0.1:1080) sends all browser traffic through that proxy.
  */
-export function browserArgs(profile, headless, env = process.env, major = null) {
+export function browserArgs(profile, headless, env = process.env, major = null, blood = false) {
+  // external: Blood takes Chrome's flag names after `serve --cdp`; only a shared browser keeps cookies in the profile.
+  if (blood) return ['serve', '--cdp', '--shared', '--remote-debugging-port=0', '--user-data-dir=' + profile,
+    ...(env.PI_BROWSER_HARNESS_PROXY ? ['--proxy-server=' + env.PI_BROWSER_HARNESS_PROXY] : [])];
   return ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check',
     // external: Google sign-in and Cloudflare refuse a browser whose navigator.webdriver is true.
     '--disable-blink-features=AutomationControlled',
@@ -122,9 +125,14 @@ export function majorVersion(exe, platform = process.platform, run = spawnSync, 
   return exe.replaceAll('\\', '/').match(/\/chrome-headless-shell\/[a-z0-9]+-(\d+)\.\d+\.\d+\.\d+\//)?.[1] ?? null;
 }
 
+/** Blood (github.com/context-dot-dev/blood-browser): a light headless browser that speaks CDP. */
+export const isBlood = exe => /(^|[\\/])blood-browser(\.exe)?$/.test(exe);
+
 function launchBrowser(profile, logFd, headless, env = process.env) {
-  const exe = (headless && headlessExecutable()) || executable();
-  return spawn(exe, browserArgs(profile, headless, env, headless ? majorVersion(exe) : null), { env, detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
+  const selected = env.PI_BROWSER_HARNESS_EXECUTABLE;
+  const blood = Boolean(selected && isBlood(selected));
+  const exe = (headless && !blood && headlessExecutable()) || executable(selected);
+  return spawn(exe, browserArgs(profile, headless, env, headless && !blood ? majorVersion(exe) : null, blood), { env, detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
 }
 
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
