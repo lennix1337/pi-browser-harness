@@ -99,7 +99,10 @@ async function cell(who: string, tab: string | undefined, code: string, timeout?
 }
 const nodeId = (listing: string, role: string, name: string) => Number(new RegExp(`\\[(\\d+)\\] ${role} "${name}"`).exec(listing)?.[1]);
 const fetchCapture = (path = '/capture?token=fixture-secret', method = 'POST') => `fetch(${JSON.stringify(path)},{method:${JSON.stringify(method)},headers:{'X-Remove':'old','Content-Type':'text/plain'},${method === 'GET' ? '' : "body:'original',"}}).then(r=>r.json())`;
-const rules = () => `[{"match": {"urlPattern": "${base}/capture*", "urlContains": "/capture", "method": "POST", "resourceType": "XHR"},
+// external: Chrome reports a page fetch() as XHR; Blood reports it as Fetch.
+const { isBlood } = await import('../scripts/browser.mjs');
+const fetchType = isBlood(process.env.PI_BROWSER_HARNESS_EXECUTABLE ?? '') ? 'Fetch' : 'XHR';
+const rules = () => `[{"match": {"urlPattern": "${base}/capture*", "urlContains": "/capture", "method": "POST", "resourceType": "${fetchType}"},
   "edit": {"url": "${base}/capture-edited", "method": "PUT", "headers": {"X-Edit": "changed", "x-remove": None}, "postData": "Edited á body"}, "maxMatches": 2}]`;
 const jsonOf = (expression: string) => `import json\nprint(json.dumps(js(${JSON.stringify(expression)})))`;
 let primary: unknown;

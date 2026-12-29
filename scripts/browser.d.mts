@@ -11,3 +11,4 @@ export function closeIdle(file: string | undefined, used: string | undefined, id
   close?: (ws: string) => Promise<void>;
   closed?: (endpoint: string) => Promise<void>;
 }): Promise<IdleResult>;
+export function isBlood(executable: string): boolean;
