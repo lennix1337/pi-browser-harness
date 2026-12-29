@@ -20,6 +20,7 @@ import threading
 import time
 import traceback
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -85,6 +86,7 @@ CHILD_QUERY_TIMEOUT = 3.0
 CHILD_PROBE_TIMEOUT = 1.5
 CHILD_ID_STRIDE = 1_000_000
 _PENDING_ATTACH_LIMIT = 64
+ATTACH_POOL_WORKERS = 4
 
 
 class Refused(Exception):
@@ -814,7 +816,7 @@ FREED = {"busy": "the page still answers: only this call took too long",
 class Router:
     """Drains the daemon's event buffer once and hands each event to the tab that owns its session."""
 
-    def __init__(self, min_interval=0.025, max_interval=1.0, on_target_event=None):
+    def __init__(self, min_interval=0.025, max_interval=1.0, on_target_event=None, async_attaches=False):
         from browser_harness import helpers
         helpers.cdp = _guard_helper(helpers.cdp, "browser_harness.helpers.cdp")
         helpers._send = _guard_helper(helpers._send, "browser_harness.helpers._send")
@@ -823,6 +825,7 @@ class Router:
         self._targets = {}
         self._child_sessions = {}
         self._pending_attaches = {}
+        self._inflight_frame_attaches = set()
         self._frames = {}
         self._download_owners = {}
         self._on_target_event = on_target_event
@@ -835,7 +838,36 @@ class Router:
         self._wake_seq = 0
         self.min_interval = min_interval
         self.max_interval = max_interval
+        self._async_attaches = bool(async_attaches)
+        self._attach_pool = None
         self.thread = None
+
+    def _use_async_attaches_locked(self):
+        return self._async_attaches or (self.thread is not None and self.thread.is_alive())
+
+    def submit_attach(self, fn):
+        pool = None
+        with self._cond:
+            if self._stop:
+                return False
+            if self._use_async_attaches_locked():
+                if self._attach_pool is None:
+                    self._attach_pool = ThreadPoolExecutor(
+                        max_workers=ATTACH_POOL_WORKERS,
+                        thread_name_prefix="pi-attach-worker",
+                    )
+                pool = self._attach_pool
+        if pool is not None:
+            def _run():
+                with contextlib.suppress(Exception):
+                    fn()
+            try:
+                pool.submit(_run)
+                return True
+            except RuntimeError:
+                return False
+        fn()
+        return True
 
     def register(self, tab):
         pending_actions = []
@@ -855,7 +887,7 @@ class Router:
             self._cond.notify_all()
         for action in pending_actions:
             with contextlib.suppress(Exception):
-                action()
+                self.submit_attach(action)
 
     def unregister(self, session):
         with self._cond:
@@ -863,6 +895,9 @@ class Router:
             self._resting.discard(session)
             self._pending_attaches.pop(session, None)
             if removed is not None:
+                removed_id = id(removed)
+                for key in [k for k in self._inflight_frame_attaches if k[0] == removed_id]:
+                    self._inflight_frame_attaches.discard(key)
                 if removed.target and self._targets.get(removed.target) is removed:
                     self._targets.pop(removed.target, None)
                 for sid in [k for k, v in self._child_sessions.items() if v is removed]:
@@ -999,7 +1034,7 @@ class Router:
                         if tab is not None:
                             action = self._attach_child_locked(tab, event_session, params)
                             if action is not None:
-                                attaches.append(action)
+                                attaches.append((action, None))
                         elif isinstance(event_session, str) and event_session and (params.get("targetInfo") or {}).get("type") == "iframe":
                             if len(self._pending_attaches) >= _PENDING_ATTACH_LIMIT and event_session not in self._pending_attaches:
                                 self._pending_attaches.pop(next(iter(self._pending_attaches)), None)
@@ -1035,8 +1070,19 @@ class Router:
                         tab = (self.tabs.get(event_session) or self._child_sessions.get(event_session)) if event_session else None
                         if tab is not None and isinstance(frame_id, str) and frame_id:
                             if reason == "swap":
-                                parent_sid = event_session
-                                attaches.append(lambda t=tab, p=parent_sid, fid=frame_id: t._attach_oopif_frame(p, fid))
+                                inflight_key = (id(tab), frame_id)
+                                if inflight_key not in self._inflight_frame_attaches:
+                                    self._inflight_frame_attaches.add(inflight_key)
+                                    parent_sid = event_session
+
+                                    def _attach_frame(t=tab, p=parent_sid, fid=frame_id, key=inflight_key):
+                                        try:
+                                            t._attach_oopif_frame(p, fid)
+                                        finally:
+                                            with self._tabs_lock:
+                                                self._inflight_frame_attaches.discard(key)
+
+                                    attaches.append((_attach_frame, inflight_key))
                             elif reason == "remove":
                                 removed_ids = tab.on_frame_removed(frame_id)
                                 for sid in removed_ids:
@@ -1078,14 +1124,21 @@ class Router:
                                 ax_pumps.append(action)
         # A download is marked in flight when its event is read, so one failed action must not drop the ones after it.
         failures = []
+        for action in (*ax_pumps, *dialogs, *downloads):
+            try:
+                action()
+            except Exception as exc:
+                failures.append(exc)
         for method, params in target_events:
             try:
                 self._on_target_event(method, params)
             except Exception as exc:
                 failures.append(exc)
-        for action in (*attaches, *ax_pumps, *dialogs, *downloads):
+        for action, inflight_key in attaches:
             try:
-                action()
+                if not self.submit_attach(action) and inflight_key is not None:
+                    with self._tabs_lock:
+                        self._inflight_frame_attaches.discard(inflight_key)
             except Exception as exc:
                 failures.append(exc)
         if failures:
@@ -1143,9 +1196,14 @@ class Router:
         with self._cond:
             self._stop = True
             thread = self.thread
+            pool = self._attach_pool
+            self._attach_pool = None
             self._cond.notify_all()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=timeout)
+        if pool is not None:
+            wait = threading.current_thread() not in getattr(pool, "_threads", ())
+            pool.shutdown(wait=wait, cancel_futures=True)
         with self._cond:
             if self.thread is thread and (thread is None or not thread.is_alive()):
                 self.thread = None

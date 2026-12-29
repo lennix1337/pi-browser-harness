@@ -1035,6 +1035,115 @@ class RouterLifecycleAndConcurrency(unittest.TestCase):
         self.assertEqual(threading.active_count(), baseline)
         self.assertIsNone(tab_ref())
 
+    def test_blocking_oopif_attach_on_one_tab_does_not_stall_sibling_tab_or_leak_threads(self):
+        harness = Harness(self)
+        baseline = threading.active_count()
+        init_entered = threading.Event()
+        init_release = threading.Event()
+        swap_entered = threading.Event()
+        swap_release = threading.Event()
+        swap_calls = []
+
+        router = repl.Router(min_interval=0.01)
+        tab1 = repl.Tab(router, ENDPOINT, "target-1", "session-1", ax_factory=FakeAx)
+        tab2 = repl.Tab(router, ENDPOINT, "target-2", "session-2", ax_factory=FakeAx)
+        self.addCleanup(router.stop)
+        self.addCleanup(tab1.close)
+        self.addCleanup(tab2.close)
+
+        orig_init = tab1._init_child_session
+        orig_attach = tab1._attach_oopif_frame
+
+        def blocking_init(child_session, depth):
+            if child_session == "child-1":
+                init_entered.set()
+                init_release.wait(timeout=5.0)
+            return orig_init(child_session, depth)
+
+        def blocking_attach(parent_session, frame_id, url=""):
+            swap_calls.append((parent_session, frame_id))
+            swap_entered.set()
+            swap_release.wait(timeout=5.0)
+            return orig_attach(parent_session, frame_id, url=url)
+
+        router.start()
+        self.assertTrue(self.wait_until(lambda: router.thread is not None and router.thread.is_alive()))
+
+        try:
+            with patch.object(tab1, "_init_child_session", blocking_init), \
+                    patch.object(tab1, "_attach_oopif_frame", blocking_attach):
+                harness.events.extend([
+                    {
+                        "method": "Target.attachedToTarget",
+                        "session_id": "session-1",
+                        "params": {
+                            "sessionId": "child-1",
+                            "targetInfo": {"targetId": "frame-1", "type": "iframe", "url": "https://a.test/"},
+                        },
+                    },
+                    {
+                        "method": "Page.frameDetached",
+                        "session_id": "session-1",
+                        "params": {"frameId": "swap-frame-1", "reason": "swap"},
+                    },
+                    {
+                        "method": "Page.frameDetached",
+                        "session_id": "session-1",
+                        "params": {"frameId": "swap-frame-1", "reason": "swap"},
+                    },
+                ])
+
+                self.assertTrue(init_entered.wait(timeout=1.0), "tab1 _init_child_session should start on attach pool")
+                self.assertTrue(swap_entered.wait(timeout=1.0), "tab1 _attach_oopif_frame should start on attach pool")
+                self.assertIs(router.get("child-1"), tab1)
+
+                # Another duplicate swap while in flight must also be deduplicated.
+                harness.events.extend([
+                    {
+                        "method": "Page.frameDetached",
+                        "session_id": "session-1",
+                        "params": {"frameId": "swap-frame-1", "reason": "swap"},
+                    },
+                    {
+                        "method": "Page.javascriptDialogOpening",
+                        "session_id": "session-2",
+                        "params": {"type": "confirm", "message": "fast?", "defaultPrompt": ""},
+                    },
+                    {
+                        "method": "Network.requestWillBeSent",
+                        "session_id": "session-2",
+                        "params": {"requestId": "r2", "type": "Fetch", "request": {"method": "GET", "url": "http://x/tab2"}},
+                    },
+                ])
+
+                t0 = time.monotonic()
+                net_items = tab2.namespace["network"]()
+                elapsed = time.monotonic() - t0
+
+                self.assertLess(elapsed, 0.5, "tab2 network() must not wait on tab1 OOPIF attaches")
+                self.assertEqual([item["url"] for item in net_items], ["http://x/tab2"])
+                self.assertTrue(
+                    self.wait_until(
+                        lambda: any(m == "Page.handleJavaScriptDialog" and s == "session-2" for m, s, _ in harness.calls),
+                        timeout=0.5,
+                    ),
+                    "tab2 dialog must be dismissed while tab1 remains blocked",
+                )
+                self.assertEqual(len(swap_calls), 1, "repeated swap events for the same (tab, frame_id) must be deduplicated")
+                pool_threads = [t for t in threading.enumerate() if t.name.startswith("pi-attach-worker")]
+                self.assertGreaterEqual(len(pool_threads), 1)
+                self.assertLessEqual(len(pool_threads), repl.ATTACH_POOL_WORKERS)
+        finally:
+            init_release.set()
+            swap_release.set()
+
+        tab1.close()
+        tab2.close()
+        router.stop()
+        self.assertIsNone(router.thread)
+        self.assertTrue(self.wait_until(lambda: threading.active_count() == baseline, timeout=2.0))
+        self.assertEqual(threading.active_count(), baseline)
+
 
 class Interception(unittest.TestCase):
     def _mock_socket(self, refuse_enable=False, error_code=None, error_message="secret cdp text"):
