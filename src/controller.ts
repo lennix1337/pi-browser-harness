@@ -4,7 +4,7 @@ import { OutOfReach, tunnel } from './tunnel.ts';
 
 export type Viewport = { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean };
 export type ColorScheme = 'light' | 'dark' | 'no-preference';
-export type Args = { action?: string; endpoint?: string; host?: string; tab?: string; url?: string; viewport?: Viewport; colorScheme?: ColorScheme; isolatedContext?: string;
+export type Args = { action?: string; endpoint?: string; host?: string; tab?: string; url?: string; viewport?: Viewport; colorScheme?: ColorScheme; ignoreHttpsErrors?: boolean; isolatedContext?: string;
   code?: string; timeout?: number; max?: number; full?: boolean; maxWidth?: number; receipt?: string; offset?: number; limit?: number };
 export type Progress = (text: string) => void;
 export type Transport = (request: Request, signal?: AbortSignal, progress?: Progress) => Promise<any>;
@@ -15,7 +15,7 @@ export type Link = (host: string) => Promise<string>;
 export type Outcome = { value: Record<string, any>; image?: string; mimeType?: string; isError: boolean };
 
 const fields: Record<string, string[]> = {
-  status: ['action'], open: ['action', 'endpoint', 'host', 'url', 'viewport', 'colorScheme', 'isolatedContext'], exec: ['action', 'tab', 'code', 'timeout'],
+  status: ['action'], open: ['action', 'endpoint', 'host', 'url', 'viewport', 'colorScheme', 'ignoreHttpsErrors', 'isolatedContext'], exec: ['action', 'tab', 'code', 'timeout'],
   state: ['action', 'tab', 'max'], screenshot: ['action', 'tab', 'full', 'maxWidth'], close: ['action', 'tab'],
   read: ['action', 'receipt', 'offset', 'limit'],
 };
@@ -73,6 +73,12 @@ function validateColorScheme(value: unknown): ColorScheme | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'string' || !COLOR_SCHEMES.has(value)) throw new Error('colorScheme must be "light", "dark", or "no-preference".');
   return value as ColorScheme;
+}
+
+function validateIgnoreHttpsErrors(value: unknown): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'boolean') throw new Error('ignoreHttpsErrors must be true or false.');
+  return value;
 }
 
 function validatePageArgs(action: string, args: Args) {
@@ -412,6 +418,7 @@ export class Controller {
     const { host } = args, url = pageUrl(args.url ?? 'about:blank');
     const viewport = validateViewport(args.viewport);
     const colorScheme = validateColorScheme(args.colorScheme);
+    const ignoreHttpsErrors = validateIgnoreHttpsErrors(args.ignoreHttpsErrors);
     const isolatedContext = validateIsolatedContext(args.isolatedContext);
     if (host !== undefined && args.endpoint !== undefined) throw new Error('Use host (another PC) or endpoint (this machine), not both.');
     let origin = host !== undefined ? await this.link(host) : endpoint(args.endpoint);
@@ -433,6 +440,7 @@ export class Controller {
       ...away,
       ...(viewport ? { viewport } : {}),
       ...(colorScheme ? { colorScheme } : {}),
+      ...(ignoreHttpsErrors !== undefined ? { ignoreHttpsErrors } : {}),
       ...(isolatedContext ? { isolatedContext } : {}),
       ...(existingContextId ? { browserContextId: existingContextId } : {}),
     }, signal);
@@ -445,7 +453,7 @@ export class Controller {
       session: result.session,
       ...away,
       ...(browserContextId ? { browserContextId } : {}),
-      overrides: [...(result.viewport ? ['viewport'] : []), ...(result.colorScheme ? ['emulation'] : [])],
+      overrides: [...(result.viewport ? ['viewport'] : []), ...(result.colorScheme || result.ignoreHttpsErrors ? ['emulation'] : [])],
     });
     const tab = result.target;
     this.awake.set(tab, Date.now());
@@ -456,6 +464,7 @@ export class Controller {
         : ` It is the everyday browser of ${host}, with the logins of that profile: check the account before acting.`;
     const appliedViewport = result.viewport ?? viewport;
     const appliedColorScheme = result.colorScheme ?? colorScheme;
+    const appliedIgnoreHttpsErrors = result.ignoreHttpsErrors ?? ignoreHttpsErrors;
     const opened = {
       endpoint: origin,
       ...away,
@@ -463,6 +472,7 @@ export class Controller {
       ...(isolatedContext ? { isolatedContext } : {}),
       ...(appliedViewport !== undefined ? { viewport: appliedViewport } : {}),
       ...(appliedColorScheme !== undefined ? { colorScheme: appliedColorScheme } : {}),
+      ...(appliedIgnoreHttpsErrors !== undefined ? { ignoreHttpsErrors: appliedIgnoreHttpsErrors } : {}),
       exec: 'allowed',
       ...(outdated ? { outdated } : {}),
       note: 'exec runs Python cells on this owned tab only (goto, state, click, type, js, network, ...); it never reaches other tabs.' + hostNote,

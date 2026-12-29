@@ -1427,7 +1427,11 @@ class EmulationHelpers(unittest.TestCase):
             "emulate(locale='en-US\\r')",
             "emulate(locale='en-US\\x00')",
             "emulate(locale='a' * 129)",
+            "emulate(ignore_https_errors='yes')",
+            "emulate(ignore_https_errors=1)",
             "emulate(reset=True, color_scheme='dark')",
+            "emulate(reset=True, ignore_https_errors=True)",
+            "emulate(reset=True, ignore_https_errors=False)",
             "emulate(reset=True, extra_headers={})",
             "emulate(reset=True, timezone='')",
             "emulate(reset=True, locale='')",
@@ -1460,6 +1464,40 @@ class EmulationHelpers(unittest.TestCase):
         self.assertNotIn("Emulation.setFocusEmulationEnabled", methods)
         self.assertIsNone(tab._viewport)
         self.assertEqual(tab._emulation, {})
+
+    def test_emulate_ignore_https_errors_toggle_reset_close_and_cdp_failure(self):
+        harness, _, tab = make_tab(self)
+        r_on = tab.run("emulate(ignore_https_errors=True)")
+        self.assertEqual(r_on["status"], "ok")
+        self.assertIn(("Security.setIgnoreCertificateErrors", "owned-session", {"ignore": True}), harness.calls)
+        self.assertEqual(tab.apply_emulation(), {"ignore_https_errors": True})
+        self.assertEqual(tab.overrides(), ["emulation"])
+
+        harness.calls.clear()
+        r_off = tab.run("emulate(ignore_https_errors=False)")
+        self.assertEqual(r_off["status"], "ok")
+        self.assertIn(("Security.setIgnoreCertificateErrors", "owned-session", {"ignore": False}), harness.calls)
+        self.assertEqual(tab.apply_emulation(), {})
+        self.assertEqual(tab.overrides(), [])
+
+        tab.run("emulate(ignore_https_errors=True)")
+        harness.calls.clear()
+        r_reset = tab.run("emulate(reset=True)")
+        self.assertEqual(r_reset["status"], "ok")
+        self.assertIn(("Security.setIgnoreCertificateErrors", "owned-session", {"ignore": False}), harness.calls)
+        self.assertEqual(tab.apply_emulation(), {})
+
+        tab.run("emulate(ignore_https_errors=True)")
+        harness.calls.clear()
+        tab.close()
+        self.assertIn(("Security.setIgnoreCertificateErrors", "owned-session", {"ignore": False}), harness.calls)
+
+        harness2, _, tab2 = make_tab(self)
+        harness2.fail["Security.setIgnoreCertificateErrors"] = "Security error"
+        failed = tab2.run("emulate(ignore_https_errors=True)")
+        self.assertEqual(failed["status"], "outcome_uncertain")
+        self.assertEqual(tab2._emulation, {})
+        self.assertEqual(tab2.overrides(), [])
 
     def test_join_resets_tracked_viewport_and_emulation_state(self):
         harness, _, tab = make_tab(self)

@@ -489,10 +489,36 @@ class OpenEmulation(Serve):
             for bad in [
                 {"id": 1, "action": "open", "endpoint": ENDPOINT, "viewport": {"width": 0, "height": 600}},
                 {"id": 2, "action": "open", "endpoint": ENDPOINT, "colorScheme": "sepia"},
+                {"id": 3, "action": "open", "endpoint": ENDPOINT, "ignoreHttpsErrors": "true"},
+                {"id": 4, "action": "open", "endpoint": ENDPOINT, "ignoreHttpsErrors": 1},
             ]:
                 _, outbox, calls, _ = self.run_worker([self.hello, bad], root)
                 self.assertFalse(outbox[1]["ok"])
                 self.assertEqual(calls, [])
+
+    def test_open_applies_ignore_https_errors_only_when_enabled(self):
+        answers = {**self.page, "Target.createTarget": {"targetId": "owned"}, "Target.attachToTarget": {"sessionId": "s"}}
+        with tempfile.TemporaryDirectory() as root:
+            req_default = {"id": 1, "action": "open", "endpoint": ENDPOINT}
+            _, outbox, calls, _ = self.run_worker([self.hello, req_default], root, answers)
+            self.assertTrue(outbox[1]["ok"])
+            self.assertNotIn("ignoreHttpsErrors", outbox[1]["result"])
+            self.assertFalse(any(m == "Security.setIgnoreCertificateErrors" for m, _, _ in calls))
+
+        with tempfile.TemporaryDirectory() as root:
+            req_false = {"id": 1, "action": "open", "endpoint": ENDPOINT, "ignoreHttpsErrors": False}
+            _, outbox, calls, _ = self.run_worker([self.hello, req_false], root, answers)
+            self.assertTrue(outbox[1]["ok"])
+            self.assertNotIn("ignoreHttpsErrors", outbox[1]["result"])
+            self.assertFalse(any(m == "Security.setIgnoreCertificateErrors" for m, _, _ in calls))
+
+        with tempfile.TemporaryDirectory() as root:
+            req_true = {"id": 1, "action": "open", "endpoint": ENDPOINT, "ignoreHttpsErrors": True}
+            _, outbox, calls, _ = self.run_worker([self.hello, req_true, self.cell(2, "emulate()")], root, answers)
+            self.assertTrue(outbox[1]["ok"])
+            self.assertIs(outbox[1]["result"]["ignoreHttpsErrors"], True)
+            self.assertIn(("Security.setIgnoreCertificateErrors", "s", {"ignore": True}), calls)
+            self.assertEqual(outbox[2]["result"]["output"].strip(), "{'ignore_https_errors': True}")
 
 
 class CloseAllTeardown(unittest.TestCase):

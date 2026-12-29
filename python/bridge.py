@@ -621,12 +621,14 @@ class Worker:
         cdp("Browser.setDownloadBehavior", **params)
         self._download_contexts.add(browser_context_id)
 
-    def open(self, host=None, viewport=None, color_scheme=None, isolated_context=None, browser_context_id=None):
+    def open(self, host=None, viewport=None, color_scheme=None, ignore_https_errors=None, isolated_context=None, browser_context_id=None):
         from browser_harness.helpers import cdp
         from repl import validate_emulate_args, validate_viewport_dict
         validated_viewport = validate_viewport_dict(viewport)
         if color_scheme is not None:
             validate_emulate_args(color_scheme=color_scheme)
+        if ignore_https_errors is not None:
+            validate_emulate_args(ignore_https_errors=ignore_https_errors)
         validated_context = validate_isolated_context(isolated_context)
         if browser_context_id is not None and (not isinstance(browser_context_id, str) or not browser_context_id):
             raise ValueError("browserContextId must be a non-empty string.")
@@ -649,6 +651,7 @@ class Worker:
         tab = None
         applied_viewport = None
         applied_color_scheme = None
+        applied_ignore_https_errors = None
         try:
             create_params = {"url": "about:blank", "background": True}
             if ctx_id is not None:
@@ -669,6 +672,9 @@ class Worker:
             if color_scheme is not None:
                 tab.apply_emulation(color_scheme=color_scheme)
                 applied_color_scheme = color_scheme
+            if ignore_https_errors:
+                tab.apply_emulation(ignore_https_errors=True)
+                applied_ignore_https_errors = True
         except Exception:
             if tab is not None:
                 with contextlib.suppress(Exception):
@@ -689,6 +695,7 @@ class Worker:
             **({"profile": profile} if profile else {}),
             **({"viewport": applied_viewport} if applied_viewport is not None else {}),
             **({"colorScheme": applied_color_scheme} if applied_color_scheme is not None else {}),
+            **({"ignoreHttpsErrors": applied_ignore_https_errors} if applied_ignore_https_errors is not None else {}),
             **({"isolatedContext": validated_context, "browserContextId": ctx_id} if validated_context and ctx_id else {}),
         }
 
@@ -704,6 +711,7 @@ class Worker:
                 request.get("host"),
                 viewport=request.get("viewport"),
                 color_scheme=request.get("colorScheme"),
+                ignore_https_errors=request.get("ignoreHttpsErrors"),
                 isolated_context=request.get("isolatedContext"),
                 browser_context_id=request.get("browserContextId"),
             )

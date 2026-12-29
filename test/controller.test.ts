@@ -479,6 +479,52 @@ test('reconnect attaches a note naming cleared overrides on screenshot, exec, an
   assert.match(st.value.note, /made again.*variables lost; cleared overrides: viewport, emulation\./);
 });
 
+test('open validates ignoreHttpsErrors before dispatch, forwards it before goto, and deduplicates emulation override with colorScheme', async () => {
+  const { controller, calls } = fixture();
+  for (const bad of ['true', 1, null, {}]) {
+    const res = await controller.execute({ action: 'open', ignoreHttpsErrors: bad as any });
+    assert.equal(res.isError, true, JSON.stringify(bad));
+    assert.equal(res.value.status, 'invalid_input', JSON.stringify(bad));
+    assert.match(res.value.message, /ignoreHttpsErrors must be true or false/);
+  }
+  assert.equal(calls.length, 0);
+
+  const defaultOff = fixture();
+  const plain = await defaultOff.controller.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444' });
+  assert.equal(plain.isError, false);
+  assert.equal('ignoreHttpsErrors' in defaultOff.calls[0], false);
+  assert.equal('ignoreHttpsErrors' in plain.value, false);
+
+  const combinedCalls: Request[] = [];
+  const combined = new Controller(async request => {
+    combinedCalls.push(request);
+    if (request.action === 'open') {
+      return { target: 'owned', session: 's0', colorScheme: 'dark', ignoreHttpsErrors: true };
+    }
+    if (request.action === 'state') {
+      return { ...ok('state'), session: 's1', kept: false, cleared: [] };
+    }
+    return ok('done');
+  });
+  const opened = await combined.execute({
+    action: 'open',
+    endpoint: 'http://127.0.0.1:9444',
+    url: 'https://127.0.0.1:8443/',
+    colorScheme: 'dark',
+    ignoreHttpsErrors: true,
+  });
+  assert.equal(opened.isError, false);
+  assert.equal(opened.value.ignoreHttpsErrors, true);
+  assert.equal(combinedCalls[0].action, 'open');
+  assert.equal(combinedCalls[0].ignoreHttpsErrors, true);
+  assert.equal(combinedCalls[1].action, 'exec');
+  assert.equal(combinedCalls[1].code, 'goto("https://127.0.0.1:8443/")');
+
+  const st = await combined.execute({ action: 'state', tab: 'owned' });
+  assert.equal(st.isError, false);
+  assert.match(st.value.note, /cleared overrides: emulation\.$/);
+});
+
 test('open validates isolatedContext before dispatch and treats default as default context', async () => {
   const { controller, calls } = fixture();
   const invalid: unknown[] = [

@@ -95,12 +95,14 @@ export function headlessExecutable(selected = process.env.PI_BROWSER_HARNESS_HEA
 /**
  * PI_BROWSER_HARNESS_DISABLE_GPU=1 keeps a headless run off the GPU, whose process crashes under load on shared runners.
  * PI_BROWSER_HARNESS_PROXY (for example socks5://127.0.0.1:1080) sends all browser traffic through that proxy.
+ * PI_BROWSER_HARNESS_IGNORE_HTTPS_ERRORS=1 (or --ignore-https-errors) bypasses TLS certificate errors for local self-signed HTTPS.
  */
-export function browserArgs(profile, headless, env = process.env, major = null) {
+export function browserArgs(profile, headless, env = process.env, major = null, ignoreHttpsErrors = false) {
   return ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check',
     // external: Google sign-in and Cloudflare refuse a browser whose navigator.webdriver is true.
     '--disable-blink-features=AutomationControlled',
     ...(env.PI_BROWSER_HARNESS_PROXY ? ['--proxy-server=' + env.PI_BROWSER_HARNESS_PROXY] : []),
+    ...(ignoreHttpsErrors || env.PI_BROWSER_HARNESS_IGNORE_HTTPS_ERRORS === '1' ? ['--ignore-certificate-errors'] : []),
     ...(headless ? ['--headless=new'] : []), ...(headless && env.PI_BROWSER_HARNESS_DISABLE_GPU === '1' ? ['--disable-gpu'] : []),
     // external: Cloudflare blocks the HeadlessChrome user agent; the normal one keeps the browser's own major version.
     ...(headless && major ? ['--user-agent=' + normalUserAgent(major)] : []), 'about:blank'];
@@ -122,9 +124,9 @@ export function majorVersion(exe, platform = process.platform, run = spawnSync, 
   return exe.replaceAll('\\', '/').match(/\/chrome-headless-shell\/[a-z0-9]+-(\d+)\.\d+\.\d+\.\d+\//)?.[1] ?? null;
 }
 
-function launchBrowser(profile, logFd, headless, env = process.env) {
+function launchBrowser(profile, logFd, headless, env = process.env, ignoreHttpsErrors = false) {
   const exe = (headless && headlessExecutable()) || executable();
-  return spawn(exe, browserArgs(profile, headless, env, headless ? majorVersion(exe) : null), { env, detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
+  return spawn(exe, browserArgs(profile, headless, env, headless ? majorVersion(exe) : null, ignoreHttpsErrors), { env, detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
 }
 
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
@@ -170,7 +172,7 @@ async function browserOn(active) {
 export async function start(headless, io = {}) {
   headless ||= noDisplay();
   // external: A cold Chromium launch can take over 15 seconds to write DevToolsActivePort.
-  const { dir = home, launch = launchBrowser, readyMs = 45000, kill = killTree, confirmMs = 2000, env = process.env } = io;
+  const { dir = home, launch = launchBrowser, readyMs = 45000, kill = killTree, confirmMs = 2000, env = process.env, ignoreHttpsErrors = false } = io;
   const file = join(dir, 'browser.json');
   const { saved, current, gone } = await recordedBrowser(file);
   if (saved && !gone) {
@@ -191,7 +193,7 @@ export async function start(headless, io = {}) {
   const log = join(profile, 'browser.log');
   const logFd = openSync(log, 'a');
   let child;
-  try { child = await launch(profile, logFd, headless, env); }
+  try { child = await launch(profile, logFd, headless, env, ignoreHttpsErrors); }
   finally { closeSync(logFd); }
   let failure;
   child.once('error', error => { failure = error; });
@@ -302,12 +304,28 @@ export async function status(file = record, probe = version) {
   return { status: 'running', ...saved };
 }
 
+/** Parses CLI arguments for `scripts/browser.mjs` (`start [--headless] [--ignore-https-errors] | status | stop`). */
+export function parseCliArgs(argv) {
+  const [action, ...flags] = argv;
+  const usage = 'Usage: npm run browser -- start [--headless] [--ignore-https-errors] | status | stop';
+  if (!['start', 'stop', 'status'].includes(action)) throw new Error(usage);
+  if (action !== 'start') {
+    if (flags.length > 0) throw new Error(usage);
+    return { action, headless: false, ignoreHttpsErrors: false };
+  }
+  const seen = new Set();
+  for (const flag of flags) {
+    if ((flag !== '--headless' && flag !== '--ignore-https-errors') || seen.has(flag)) throw new Error(usage);
+    seen.add(flag);
+  }
+  return { action, headless: seen.has('--headless'), ignoreHttpsErrors: seen.has('--ignore-https-errors') };
+}
+
 if (process.argv[1] && resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()) {
-const [action, flag] = process.argv.slice(2);
 let stream = process.stdout, code = 0, answer;
 try {
-  if (!['start', 'stop', 'status'].includes(action) || (flag && !(action === 'start' && flag === '--headless')) || process.argv.length > 4) throw new Error('Usage: npm run browser -- start [--headless] | status | stop');
-  answer = action === 'start' ? await start(flag === '--headless') : action === 'stop' ? await stop() : await status();
+  const { action, headless, ignoreHttpsErrors } = parseCliArgs(process.argv.slice(2));
+  answer = action === 'start' ? await start(headless, { ignoreHttpsErrors }) : action === 'stop' ? await stop() : await status();
 } catch (error) { stream = process.stderr; code = 1; answer = { status: 'error', message: error.message }; }
 // external: An open WebSocket can keep Node alive after a command has answered.
 

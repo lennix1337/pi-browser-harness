@@ -497,6 +497,7 @@ def validate_emulate_args(
     extra_headers=None,
     timezone=None,
     locale=None,
+    ignore_https_errors=None,
     reset=False,
 ):
     if not isinstance(reset, bool):
@@ -504,7 +505,7 @@ def validate_emulate_args(
     supplied = any(v is not None for v in (
         color_scheme, reduced_motion, forced_colors, contrast, media,
         network, cpu_throttling_rate, geolocation, user_agent, has_touch,
-        extra_headers, timezone, locale,
+        extra_headers, timezone, locale, ignore_https_errors,
     ))
     if reset:
         if supplied:
@@ -555,6 +556,10 @@ def validate_emulate_args(
         plan["timezone"] = _validate_bounded_emulation_str(timezone, "timezone", TIMEZONE_MAX)
     if locale is not None:
         plan["locale"] = _validate_bounded_emulation_str(locale, "locale", LOCALE_MAX)
+    if ignore_https_errors is not None:
+        if not isinstance(ignore_https_errors, bool):
+            raise ValueError("emulate(ignore_https_errors=...) must be a boolean")
+        plan["ignore_https_errors"] = ignore_https_errors
     return plan
 
 
@@ -2998,6 +3003,7 @@ class Tab:
             extra_headers=None,
             timezone=None,
             locale=None,
+            ignore_https_errors=None,
             reset=False,
         ):
             return tab.apply_emulation(
@@ -3014,6 +3020,7 @@ class Tab:
                 extra_headers=extra_headers,
                 timezone=timezone,
                 locale=locale,
+                ignore_https_errors=ignore_https_errors,
                 reset=reset,
             )
 
@@ -3601,6 +3608,7 @@ class Tab:
         extra_headers=None,
         timezone=None,
         locale=None,
+        ignore_https_errors=None,
         reset=False,
     ):
         plan = validate_emulate_args(
@@ -3617,6 +3625,7 @@ class Tab:
             extra_headers=extra_headers,
             timezone=timezone,
             locale=locale,
+            ignore_https_errors=ignore_https_errors,
             reset=reset,
         )
         if not plan:
@@ -3702,6 +3711,13 @@ class Tab:
                 self._emulation.pop("locale", None)
             else:
                 self._emulation["locale"] = loc
+        if "ignore_https_errors" in plan:
+            enabled = plan["ignore_https_errors"]
+            self.cdp("Security.setIgnoreCertificateErrors", ignore=enabled)
+            if enabled:
+                self._emulation["ignore_https_errors"] = True
+            else:
+                self._emulation.pop("ignore_https_errors", None)
         return self._emulation_summary()
 
     def _reset_emulation(self, via_cdp, suppress_errors=True, include_viewport=False, deadline=None):
@@ -3753,6 +3769,8 @@ class Tab:
             call("Emulation.setTimezoneOverride", timezoneId="")
         if "locale" in self._emulation:
             call("Emulation.setLocaleOverride", locale="")
+        if "ignore_https_errors" in self._emulation:
+            call("Security.setIgnoreCertificateErrors", ignore=False)
         self._emulation.clear()
 
     def clear_emulation(self, deadline=None):

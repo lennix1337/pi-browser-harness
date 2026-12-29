@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseCliArgs } from '../scripts/browser.mjs';
 
 
 const cli = fileURLToPath(new URL('../scripts/browser.mjs', import.meta.url));
@@ -98,9 +99,40 @@ test('the command prints one JSON line, probes status live, cleans stale records
     const usage = await runCli(home, 'restart');
     assert.equal(usage.status, 1);
     assert.equal(usage.stdout, '');
-    assert.match(JSON.parse(usage.stderr).message, /^Usage: npm run browser -- start \[--headless\] \| status \| stop$/);
+    assert.match(JSON.parse(usage.stderr).message, /^Usage: npm run browser -- start \[--headless\] \[--ignore-https-errors\] \| status \| stop$/);
   } finally {
     browser.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('CLI parser accepts --ignore-https-errors alone or with --headless and rejects unknown, duplicate, or misplaced flags', async () => {
+  assert.deepEqual(parseCliArgs(['start']), { action: 'start', headless: false, ignoreHttpsErrors: false });
+  assert.deepEqual(parseCliArgs(['start', '--headless']), { action: 'start', headless: true, ignoreHttpsErrors: false });
+  assert.deepEqual(parseCliArgs(['start', '--ignore-https-errors']), { action: 'start', headless: false, ignoreHttpsErrors: true });
+  assert.deepEqual(parseCliArgs(['start', '--headless', '--ignore-https-errors']), { action: 'start', headless: true, ignoreHttpsErrors: true });
+  assert.deepEqual(parseCliArgs(['start', '--ignore-https-errors', '--headless']), { action: 'start', headless: true, ignoreHttpsErrors: true });
+  assert.deepEqual(parseCliArgs(['status']), { action: 'status', headless: false, ignoreHttpsErrors: false });
+  assert.deepEqual(parseCliArgs(['stop']), { action: 'stop', headless: false, ignoreHttpsErrors: false });
+
+  for (const bad of [
+    ['start', '--unknown'],
+    ['start', '--headless', '--unknown'],
+    ['start', '--headless', '--headless'],
+    ['start', '--ignore-https-errors', '--ignore-https-errors'],
+    ['status', '--ignore-https-errors'],
+    ['stop', '--headless'],
+  ]) {
+    assert.throws(() => parseCliArgs(bad), /^Error: Usage: npm run browser -- start \[--headless\] \[--ignore-https-errors\] \| status \| stop$/);
+  }
+
+  const home = mkdtempSync(join(tmpdir(), 'browser-cli-flags-'));
+  try {
+    const unknown = await runCli(home, 'start', '--ignore-https-errors', '--bogus');
+    assert.equal(unknown.status, 1);
+    assert.equal(unknown.stdout, '');
+    assert.match(JSON.parse(unknown.stderr).message, /^Usage: npm run browser -- start \[--headless\] \[--ignore-https-errors\] \| status \| stop$/);
+  } finally {
     rmSync(home, { recursive: true, force: true, maxRetries: 5 });
   }
 });
