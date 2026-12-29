@@ -2023,6 +2023,18 @@ class _TabAxHelpers(ax.AxHelpers):
                 self.cdp("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y, _response_timeout=2)
         self._click_at(x, y)
 
+    def _click_at(self, x, y):
+        if not all(math.isfinite(v) for v in (x, y)):
+            raise ValueError("Coordinates must be finite.")
+        event = {"x": x, "y": y, "button": "left", "clickCount": 1}
+        self.cdp("Input.dispatchMouseEvent", type="mousePressed", **event)
+        try:
+            self.cdp("Input.dispatchMouseEvent", type="mouseReleased", **event)
+        except RuntimeError as error:
+            # A page that closes itself on this click can be gone before Chrome answers the release.
+            if SESSION_ENDED not in str(error):
+                raise
+
     def click(self, id):
         session_id, _ = self._resolve_target(id)
         is_child = session_id is not None and session_id != self._main_session()

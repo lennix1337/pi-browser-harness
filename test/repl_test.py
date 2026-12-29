@@ -3276,6 +3276,20 @@ class AttachPoolStop(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 0.5)
 
 
+class SelfClosingClick(unittest.TestCase):
+    def test_a_click_that_closes_its_own_page_is_not_an_error(self):
+        def helper(failing):
+            def cdp(method, session_id=None, **params):
+                if params.get("type") == failing:
+                    raise RuntimeError("CDP -32001: Session with given id not found.")
+                return {}
+
+            return repl._TabAxHelpers(cdp=cdp, log=lambda *a, **kw: None)
+
+        helper("mouseReleased")._click_at(1.0, 2.0)
+        self.assertRaises(RuntimeError, helper("mousePressed")._click_at, 1.0, 2.0)
+
+
 class PermissionsTest(unittest.TestCase):
     def test_grant_permissions_adds_each_permission_scoped_to_context_and_origin(self):
         # Browser.grantPermissions rejects every permission it does not list; setPermission only adds.
