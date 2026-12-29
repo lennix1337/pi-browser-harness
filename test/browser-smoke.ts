@@ -457,6 +457,48 @@ try {
   assert.equal((await crashController.execute({ action: 'close', tab: crashTab })).isError, false);
   crashTab = undefined;
 
+  const permOpen = await call('task-owner', { action: 'open', endpoint, url: base + '/form', isolatedContext: 'perms' });
+  const permTab = permOpen.details.tab;
+  try {
+    await cell('task-owner', permTab, 'emulate(geolocation={"latitude": 37.77, "longitude": -122.42})');
+    const geoJson = await cell(
+      'task-owner',
+      permTab,
+      'import json\nprint(json.dumps(js("new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(p => resolve({lat: p.coords.latitude, lon: p.coords.longitude}), e => reject(new Error(e.message))))")))',
+    );
+    const coords = JSON.parse(geoJson.output.trim().split('\n').at(-1)!);
+    assert.equal(coords.lat, 37.77);
+    assert.equal(coords.lon, -122.42);
+    const geoState = JSON.parse((await cell(
+      'task-owner',
+      permTab,
+      'import json\nprint(json.dumps(js("navigator.permissions.query({name:\'geolocation\'}).then(x => x.state)")))',
+    )).output.trim().split('\n').at(-1)!);
+    assert.equal(geoState, 'granted');
+    await cell('task-owner', permTab, `grant_permissions(["clipboard-read", "clipboard-write", "notifications"], origin=${JSON.stringify(base)})`);
+    const permStatesAfterGrant = JSON.parse((await cell(
+      'task-owner',
+      permTab,
+      'import json\nprint(json.dumps(js("Promise.all([navigator.permissions.query({name:\'clipboard-read\'}), navigator.permissions.query({name:\'notifications\'})]).then(r => r.map(x => x.state))")))',
+    )).output.trim().split('\n').at(-1)!);
+    assert.deepEqual(permStatesAfterGrant, ['granted', 'granted']);
+    const clipboardRoundtrip = JSON.parse((await cell(
+      'task-owner',
+      permTab,
+      'import json\nprint(json.dumps(js("navigator.clipboard.writeText(\'harness-clip\').then(() => navigator.clipboard.readText())")))',
+    )).output.trim().split('\n').at(-1)!);
+    assert.equal(clipboardRoundtrip, 'harness-clip');
+    await cell('task-owner', permTab, 'clear_permissions()');
+    const notifStateAfterClear = JSON.parse((await cell(
+      'task-owner',
+      permTab,
+      'import json\nprint(json.dumps(js("navigator.permissions.query({name:\'notifications\'}).then(x => x.state)")))',
+    )).output.trim().split('\n').at(-1)!);
+    assert.notEqual(notifStateAfterClear, 'granted');
+  } finally {
+    await call('task-owner', { action: 'close', tab: permTab });
+  }
+
   const image = await call('task-owner', { action: 'screenshot', tab: mainTab });
   const jpeg = image.content.find((block: any) => block.type === 'image');
   assert.ok(jpeg && jpeg.type === 'image');
