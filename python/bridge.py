@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from harness_paths import harness_home  # noqa: E402
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -60,8 +61,7 @@ def startup_lock(path):
 
 
 def runtime_for(endpoint):
-    home = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness"))
-    return home / hashlib.sha256(endpoint.encode()).hexdigest()[:16]
+    return harness_home() / hashlib.sha256(endpoint.encode()).hexdigest()[:16]
 
 
 def daemon_name():
@@ -87,9 +87,8 @@ def configure(value):
 
 def harness_browser(endpoint):
     """Whether `endpoint` is the browser this package started, the one recorded in browser.json."""
-    home = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness"))
     try:
-        return json.loads((home / "browser.json").read_text())["endpoint"] == endpoint
+        return json.loads((harness_home() / "browser.json").read_text())["endpoint"] == endpoint
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
