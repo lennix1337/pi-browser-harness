@@ -569,6 +569,266 @@ class StorageStateSnapshotTests(unittest.TestCase):
                 # Sequential 804+ round-trips at 2ms RTT would take >1.6s; batched + 8-way parallel finishes well under 0.5s.
                 self.assertLess(elapsed, 0.5)
 
+    def test_origin_mismatch_refuses_wipe_and_preserves_active_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": tmp}):
+                harness, tab = make_tab(self, url="http://127.0.0.1:3000/dashboard")
+                harness.cookies = [
+                    {"name": "active_sid", "value": "keep-me", "domain": "127.0.0.1", "path": "/"},
+                ]
+                harness.local_storage = {"active_key": "keep-val"}
+
+                snap_path = Path(tmp) / "storage-state" / "localhost-auth.json"
+                snap_path.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "cookies": [
+                        {"name": "sid", "value": "secret", "domain": "localhost", "path": "/"},
+                    ],
+                    "origins": [
+                        {
+                            "origin": "http://localhost:3000",
+                            "localStorage": [{"name": "token", "value": "abc"}],
+                        }
+                    ],
+                }
+                snap_path.write_text(json.dumps(payload), encoding="utf-8")
+
+                with self.assertRaises(ValueError) as ctx:
+                    storage.load_storage_state(tab, str(snap_path), clear=True)
+                err = str(ctx.exception)
+                self.assertIn("http://127.0.0.1:3000", err)
+                self.assertIn("http://localhost:3000", err)
+                self.assertFalse(tab.effect)
+                self.assertEqual([c["name"] for c in harness.cookies], ["active_sid"])
+                self.assertEqual(harness.local_storage, {"active_key": "keep-val"})
+
+                res = tab.run(f"storage_state_load({str(snap_path)!r})")
+                self.assertEqual(res["status"], "error")
+                self.assertIn("http://127.0.0.1:3000", res["error"])
+                self.assertIn("http://localhost:3000", res["error"])
+                self.assertFalse(tab.effect)
+                self.assertEqual([c["name"] for c in harness.cookies], ["active_sid"])
+                self.assertEqual(harness.local_storage, {"active_key": "keep-val"})
+
+                # Cookie-only snapshot for another domain is also guarded
+                cookie_only = Path(tmp) / "storage-state" / "cookie-only.json"
+                cookie_only.write_text(
+                    json.dumps({
+                        "cookies": [{"name": "other", "value": "1", "domain": "other.example.org", "path": "/"}],
+                        "origins": [],
+                    }),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError) as ctx2:
+                    storage.load_storage_state(tab, str(cookie_only), clear=True)
+                self.assertIn("http://127.0.0.1:3000", str(ctx2.exception))
+                self.assertIn("other.example.org", str(ctx2.exception))
+                self.assertFalse(tab.effect)
+                self.assertEqual([c["name"] for c in harness.cookies], ["active_sid"])
+                self.assertEqual(harness.local_storage, {"active_key": "keep-val"})
+
+    def test_origin_mismatch_allow_mismatch_clears_and_reports_origins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": tmp}):
+                harness, tab = make_tab(self, url="http://127.0.0.1:3000/dashboard")
+                harness.cookies = [
+                    {"name": "active_sid", "value": "wipe-me", "domain": "127.0.0.1", "path": "/"},
+                ]
+                harness.local_storage = {"active_key": "wipe-val"}
+
+                snap_path = Path(tmp) / "storage-state" / "localhost-auth.json"
+                snap_path.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "cookies": [
+                        {"name": "sid", "value": "secret", "domain": "localhost", "path": "/"},
+                    ],
+                    "origins": [
+                        {
+                            "origin": "http://localhost:3000",
+                            "localStorage": [{"name": "token", "value": "abc"}],
+                        }
+                    ],
+                }
+                snap_path.write_text(json.dumps(payload), encoding="utf-8")
+
+                res_bad = tab.run(f"storage_state_load({str(snap_path)!r}, allow_mismatch='yes')")
+                self.assertEqual(res_bad["status"], "error")
+                self.assertIn("allow_mismatch", res_bad["error"])
+
+                res = tab.run(f"loaded = storage_state_load({str(snap_path)!r}, clear=True, allow_mismatch=True)")
+                self.assertEqual(res["status"], "ok")
+                self.assertTrue(tab.effect)
+                loaded = tab.namespace["loaded"]
+                self.assertEqual(loaded["cookiesRestored"], 0)
+                self.assertEqual(loaded["cookiesSkipped"], 1)
+                self.assertEqual(loaded["cookiesDropped"], 0)
+                self.assertEqual(loaded["localStorageRestored"], 0)
+                self.assertEqual(loaded["localStorageDropped"], 0)
+                self.assertEqual(loaded["originsSkipped"], 1)
+                self.assertEqual(loaded["snapshotOrigins"], ["http://localhost:3000"])
+                self.assertFalse(loaded["truncated"])
+                self.assertTrue(loaded["cleared"])
+                self.assertEqual(harness.cookies, [])
+                self.assertEqual(harness.local_storage, {})
+
+    def test_cookies_truncation_warnings_value_fields_and_include_meta(self):
+        harness, tab = make_tab(self)
+        long_val = "x" * (storage.MAX_COOKIE_VALUE_LEN + 904)
+        harness.cookies = [
+            {"name": "big", "value": long_val, "domain": "app.example.com", "path": "/"},
+        ] + [
+            {"name": f"c{i}", "value": f"v{i}", "domain": "app.example.com", "path": "/"}
+            for i in range(storage.MAX_COOKIES + 4)
+        ]
+
+        res_default = tab.run("items = cookies()")
+        self.assertEqual(res_default["status"], "ok")
+        self.assertIsInstance(tab.namespace["items"], list)
+        self.assertEqual(len(tab.namespace["items"]), storage.MAX_COOKIES)
+        self.assertIn("returned=200, total=205, clipped=0", res_default["output"])
+        self.assertNotIn("valueTruncated", tab.namespace["items"][0])
+        self.assertNotIn("totalLength", tab.namespace["items"][0])
+
+        res_raw = tab.run("raw_items = cookies(redact=False)")
+        self.assertEqual(res_raw["status"], "ok")
+        self.assertIsInstance(tab.namespace["raw_items"], list)
+        self.assertEqual(len(tab.namespace["raw_items"]), storage.MAX_COOKIES)
+        self.assertIn("returned=200, total=205, clipped=1", res_raw["output"])
+        big_cookie = tab.namespace["raw_items"][0]
+        self.assertEqual(len(big_cookie["value"]), storage.MAX_COOKIE_VALUE_LEN)
+        self.assertTrue(big_cookie["valueTruncated"])
+        self.assertEqual(big_cookie["totalLength"], len(long_val))
+        self.assertNotIn("valueTruncated", tab.namespace["raw_items"][1])
+        self.assertNotIn("totalLength", tab.namespace["raw_items"][1])
+
+        res_meta = tab.run("meta = cookies(redact=False, include_meta=True)")
+        self.assertEqual(res_meta["status"], "ok")
+        meta = tab.namespace["meta"]
+        self.assertEqual(len(meta["items"]), storage.MAX_COOKIES)
+        self.assertTrue(meta["truncated"])
+        self.assertEqual(meta["totalCount"], storage.MAX_COOKIES + 5)
+        self.assertEqual(meta["clippedCount"], 1)
+
+        res_bad_meta = tab.run("cookies(include_meta='yes')")
+        self.assertEqual(res_bad_meta["status"], "error")
+        self.assertIn("include_meta", res_bad_meta["error"])
+
+    def test_web_storage_truncation_warnings_and_include_meta(self):
+        harness, tab = make_tab(self)
+        long_val = "y" * (storage.MAX_STORAGE_VALUE_LEN + 500)
+        harness.local_storage = {f"k_{i:03d}": f"v_{i}" for i in range(storage.MAX_STORAGE_ITEMS + 5)}
+        harness.local_storage["k_000"] = long_val
+
+        res_ls_default = tab.run("ls = local_storage()")
+        self.assertEqual(res_ls_default["status"], "ok")
+        self.assertIsInstance(tab.namespace["ls"], dict)
+        self.assertEqual(len(tab.namespace["ls"]), storage.MAX_STORAGE_ITEMS)
+        self.assertIn("returned=200, total=205, clipped=0", res_ls_default["output"])
+
+        res_ls_raw = tab.run("ls_raw = local_storage(redact=False)")
+        self.assertEqual(res_ls_raw["status"], "ok")
+        self.assertIsInstance(tab.namespace["ls_raw"], dict)
+        self.assertEqual(len(tab.namespace["ls_raw"]["k_000"]), storage.MAX_STORAGE_VALUE_LEN)
+        self.assertIn("returned=200, total=205, clipped=1", res_ls_raw["output"])
+
+        res_ls_meta = tab.run("ls_meta = local_storage(redact=False, include_meta=True)")
+        self.assertEqual(res_ls_meta["status"], "ok")
+        ls_meta = tab.namespace["ls_meta"]
+        self.assertEqual(len(ls_meta["items"]), storage.MAX_STORAGE_ITEMS)
+        self.assertTrue(ls_meta["truncated"])
+        self.assertEqual(ls_meta["totalCount"], storage.MAX_STORAGE_ITEMS + 5)
+        self.assertEqual(ls_meta["clippedCount"], 1)
+
+        # Session storage clipped value without exceeding item count
+        harness.session_storage = {"a": long_val, "b": "short"}
+        res_ss_raw = tab.run("ss_raw = session_storage(redact=False)")
+        self.assertEqual(res_ss_raw["status"], "ok")
+        self.assertIsInstance(tab.namespace["ss_raw"], dict)
+        self.assertEqual(len(tab.namespace["ss_raw"]["a"]), storage.MAX_STORAGE_VALUE_LEN)
+        self.assertIn("returned=2, total=2, clipped=1", res_ss_raw["output"])
+
+        res_ss_meta = tab.run("ss_meta = session_storage(redact=False, include_meta=True)")
+        self.assertEqual(res_ss_meta["status"], "ok")
+        ss_meta = tab.namespace["ss_meta"]
+        self.assertTrue(ss_meta["truncated"])
+        self.assertEqual(ss_meta["totalCount"], 2)
+        self.assertEqual(ss_meta["clippedCount"], 1)
+
+        res_bad_meta = tab.run("local_storage(include_meta=1)")
+        self.assertEqual(res_bad_meta["status"], "error")
+        self.assertIn("include_meta", res_bad_meta["error"])
+
+        # Verify V8 dict-shaped return from _eval_storage is handled directly
+        with patch.object(
+            storage,
+            "_eval_storage",
+            return_value={"entries": [["a", "x" * 4096]], "totalCount": 250, "clippedCount": 1},
+        ):
+            v8_meta = storage.read_storage(tab, "localStorage", redact=False, include_meta=True)
+            self.assertEqual(v8_meta["items"], {"a": "x" * 4096})
+            self.assertTrue(v8_meta["truncated"])
+            self.assertEqual(v8_meta["totalCount"], 250)
+            self.assertEqual(v8_meta["clippedCount"], 1)
+
+    def test_storage_state_save_and_load_report_truncation_counts_and_warnings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": tmp}):
+                harness, tab = make_tab(self)
+                harness.cookies = [
+                    {"name": f"c{i}", "value": f"v{i}", "domain": "app.example.com", "path": "/"}
+                    for i in range(storage.MAX_COOKIES + 7)
+                ]
+                harness.local_storage = {f"k{i:03d}": f"val{i}" for i in range(storage.MAX_STORAGE_ITEMS + 9)}
+
+                res_save = tab.run("saved = storage_state_save()")
+                self.assertEqual(res_save["status"], "ok")
+                saved = tab.namespace["saved"]
+                self.assertEqual(saved["cookies"], storage.MAX_COOKIES)
+                self.assertEqual(saved["cookiesTotal"], storage.MAX_COOKIES + 7)
+                self.assertEqual(saved["cookiesDropped"], 7)
+                self.assertEqual(saved["localStorage"], storage.MAX_STORAGE_ITEMS)
+                self.assertEqual(saved["localStorageTotal"], storage.MAX_STORAGE_ITEMS + 9)
+                self.assertEqual(saved["localStorageDropped"], 9)
+                self.assertTrue(saved["truncated"])
+                self.assertIn("warning: snapshot truncated", res_save["output"])
+
+                # Playwright-compatible top-level JSON keys remain unchanged
+                saved_payload = json.loads(Path(saved["path"]).read_text(encoding="utf-8"))
+                self.assertEqual(set(saved_payload.keys()), {"cookies", "origins"})
+
+                # Loading a snapshot with >200 cookies and >200 localStorage items reports dropped counts
+                oversized_path = Path(tmp) / "storage-state" / "oversized.json"
+                oversized_payload = {
+                    "cookies": [
+                        {"name": f"lc{i}", "value": f"v{i}", "domain": "app.example.com", "path": "/"}
+                        for i in range(storage.MAX_COOKIES + 5)
+                    ],
+                    "origins": [
+                        {
+                            "origin": "https://app.example.com",
+                            "localStorage": [{"name": f"lk{i}", "value": f"v{i}"} for i in range(storage.MAX_STORAGE_ITEMS + 6)],
+                        },
+                        {
+                            "origin": "https://other.example.com",
+                            "localStorage": [{"name": "other", "value": "1"}],
+                        },
+                    ],
+                }
+                oversized_path.write_text(json.dumps(oversized_payload), encoding="utf-8")
+
+                res_load = tab.run(f"loaded = storage_state_load({str(oversized_path)!r}, clear=True)")
+                self.assertEqual(res_load["status"], "ok")
+                loaded = tab.namespace["loaded"]
+                self.assertEqual(loaded["cookiesRestored"], storage.MAX_COOKIES)
+                self.assertEqual(loaded["cookiesSkipped"], 0)
+                self.assertEqual(loaded["cookiesDropped"], 5)
+                self.assertEqual(loaded["localStorageRestored"], storage.MAX_STORAGE_ITEMS)
+                self.assertEqual(loaded["localStorageDropped"], 6)
+                self.assertEqual(loaded["originsSkipped"], 1)
+                self.assertEqual(loaded["snapshotOrigins"], ["https://app.example.com", "https://other.example.com"])
+                self.assertTrue(loaded["truncated"])
+                self.assertIn("warning: load truncated", res_load["output"])
+
 
 if __name__ == "__main__":
     unittest.main()
