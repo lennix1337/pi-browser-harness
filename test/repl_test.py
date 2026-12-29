@@ -1035,6 +1035,115 @@ class RouterLifecycleAndConcurrency(unittest.TestCase):
         self.assertEqual(threading.active_count(), baseline)
         self.assertIsNone(tab_ref())
 
+    def test_blocking_oopif_attach_on_one_tab_does_not_stall_sibling_tab_or_leak_threads(self):
+        harness = Harness(self)
+        baseline = threading.active_count()
+        init_entered = threading.Event()
+        init_release = threading.Event()
+        swap_entered = threading.Event()
+        swap_release = threading.Event()
+        swap_calls = []
+
+        router = repl.Router(min_interval=0.01)
+        tab1 = repl.Tab(router, ENDPOINT, "target-1", "session-1", ax_factory=FakeAx)
+        tab2 = repl.Tab(router, ENDPOINT, "target-2", "session-2", ax_factory=FakeAx)
+        self.addCleanup(router.stop)
+        self.addCleanup(tab1.close)
+        self.addCleanup(tab2.close)
+
+        orig_init = tab1._init_child_session
+        orig_attach = tab1._attach_oopif_frame
+
+        def blocking_init(child_session, depth):
+            if child_session == "child-1":
+                init_entered.set()
+                init_release.wait(timeout=5.0)
+            return orig_init(child_session, depth)
+
+        def blocking_attach(parent_session, frame_id, url=""):
+            swap_calls.append((parent_session, frame_id))
+            swap_entered.set()
+            swap_release.wait(timeout=5.0)
+            return orig_attach(parent_session, frame_id, url=url)
+
+        router.start()
+        self.assertTrue(self.wait_until(lambda: router.thread is not None and router.thread.is_alive()))
+
+        try:
+            with patch.object(tab1, "_init_child_session", blocking_init), \
+                    patch.object(tab1, "_attach_oopif_frame", blocking_attach):
+                harness.events.extend([
+                    {
+                        "method": "Target.attachedToTarget",
+                        "session_id": "session-1",
+                        "params": {
+                            "sessionId": "child-1",
+                            "targetInfo": {"targetId": "frame-1", "type": "iframe", "url": "https://a.test/"},
+                        },
+                    },
+                    {
+                        "method": "Page.frameDetached",
+                        "session_id": "session-1",
+                        "params": {"frameId": "swap-frame-1", "reason": "swap"},
+                    },
+                    {
+                        "method": "Page.frameDetached",
+                        "session_id": "session-1",
+                        "params": {"frameId": "swap-frame-1", "reason": "swap"},
+                    },
+                ])
+
+                self.assertTrue(init_entered.wait(timeout=1.0), "tab1 _init_child_session should start on attach pool")
+                self.assertTrue(swap_entered.wait(timeout=1.0), "tab1 _attach_oopif_frame should start on attach pool")
+                self.assertIs(router.get("child-1"), tab1)
+
+                # Another duplicate swap while in flight must also be deduplicated.
+                harness.events.extend([
+                    {
+                        "method": "Page.frameDetached",
+                        "session_id": "session-1",
+                        "params": {"frameId": "swap-frame-1", "reason": "swap"},
+                    },
+                    {
+                        "method": "Page.javascriptDialogOpening",
+                        "session_id": "session-2",
+                        "params": {"type": "confirm", "message": "fast?", "defaultPrompt": ""},
+                    },
+                    {
+                        "method": "Network.requestWillBeSent",
+                        "session_id": "session-2",
+                        "params": {"requestId": "r2", "type": "Fetch", "request": {"method": "GET", "url": "http://x/tab2"}},
+                    },
+                ])
+
+                t0 = time.monotonic()
+                net_items = tab2.namespace["network"]()
+                elapsed = time.monotonic() - t0
+
+                self.assertLess(elapsed, 0.5, "tab2 network() must not wait on tab1 OOPIF attaches")
+                self.assertEqual([item["url"] for item in net_items], ["http://x/tab2"])
+                self.assertTrue(
+                    self.wait_until(
+                        lambda: any(m == "Page.handleJavaScriptDialog" and s == "session-2" for m, s, _ in harness.calls),
+                        timeout=0.5,
+                    ),
+                    "tab2 dialog must be dismissed while tab1 remains blocked",
+                )
+                self.assertEqual(len(swap_calls), 1, "repeated swap events for the same (tab, frame_id) must be deduplicated")
+                pool_threads = [t for t in threading.enumerate() if t.name.startswith("pi-attach-worker")]
+                self.assertGreaterEqual(len(pool_threads), 1)
+                self.assertLessEqual(len(pool_threads), repl.ATTACH_POOL_WORKERS)
+        finally:
+            init_release.set()
+            swap_release.set()
+
+        tab1.close()
+        tab2.close()
+        router.stop()
+        self.assertIsNone(router.thread)
+        self.assertTrue(self.wait_until(lambda: threading.active_count() == baseline, timeout=2.0))
+        self.assertEqual(threading.active_count(), baseline)
+
 
 class Interception(unittest.TestCase):
     def _mock_socket(self, refuse_enable=False, error_code=None, error_message="secret cdp text"):
@@ -3038,6 +3147,326 @@ class OopifRouting(unittest.TestCase):
             })
             router.pump()
             self.assertNotIn("child-req-1", tab.ax.inflight.get("child-1", {}))
+
+
+class WaitHelpers(unittest.TestCase):
+    def test_wait_for_clamps_to_tab_deadline_and_preserves_repl_state(self):
+        import time
+
+        harness, _, tab = make_tab(self)
+        tab.run("saved = 'still here'")
+        started = time.monotonic()
+        tab.deadline = started + 0.08
+        res = tab.run("wait_for(lambda: False, timeout=30.0)")
+        elapsed = time.monotonic() - started
+        self.assertEqual(res["status"], "error")
+        self.assertIn("TimeoutError", res["error"])
+        self.assertIn("cell deadline", res["error"])
+        self.assertLess(elapsed, 0.5, "wait_for must stop at tab.deadline instead of waiting 30s")
+        self.assertEqual(tab.run("saved")["output"], "'still here'\n")
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate":
+                return {"result": {"value": False}}
+            return {}
+
+        started = time.monotonic()
+        tab.deadline = started + 0.08
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            text_res = tab.run("wait_for('Never appears', timeout=30.0)")
+        text_elapsed = time.monotonic() - started
+        self.assertEqual(text_res["status"], "error")
+        self.assertIn("TimeoutError", text_res["error"])
+        self.assertIn("cell deadline", text_res["error"])
+        self.assertLess(text_elapsed, 0.5, "wait_for(text) must stop at tab.deadline instead of waiting 30s")
+        self.assertEqual(tab.run("saved")["output"], "'still here'\n")
+
+    def test_wait_for_times_out_at_own_timeout_and_returns_true_when_satisfied(self):
+        _, _, tab = make_tab(self)
+        res = tab.run("wait_for(lambda: False, timeout=0.04)")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("TimeoutError", res["error"])
+        self.assertIn("after 0.04s", res["error"])
+        self.assertNotIn("cell deadline", res["error"])
+
+        ok = tab.run("attempts = 0\ndef ready():\n    global attempts\n    attempts += 1\n    return attempts >= 2\nwait_for(ready)")
+        self.assertEqual(ok["status"], "ok")
+        self.assertEqual(ok["output"], "True\n")
+
+    def test_wait_for_network_idle_clamps_to_tab_deadline_and_preserves_repl_state(self):
+        import time
+
+        _, _, tab = make_tab(self)
+        tab.run("saved = 'still here'")
+        started = time.monotonic()
+        tab.inflight["req-1"] = started
+        tab.deadline = started + 0.08
+        res = tab.run("wait_for_network_idle(timeout=30.0)")
+        elapsed = time.monotonic() - started
+        self.assertEqual(res["status"], "error")
+        self.assertIn("TimeoutError", res["error"])
+        self.assertIn("cell deadline", res["error"])
+        self.assertLess(elapsed, 0.5, "wait_for_network_idle must stop at tab.deadline instead of waiting 30s")
+        self.assertEqual(tab.run("saved")["output"], "'still here'\n")
+
+    def test_wait_for_network_idle_times_out_at_own_timeout_and_accepts_zero_idle_ms(self):
+        import time
+
+        _, _, tab = make_tab(self)
+        tab.inflight["req-1"] = time.monotonic()
+        res = tab.run("wait_for_network_idle(timeout=0.04)")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("TimeoutError", res["error"])
+        self.assertIn("after 0.04s", res["error"])
+        self.assertNotIn("cell deadline", res["error"])
+
+        tab.inflight.clear()
+        tab.last_net = time.monotonic()
+        ok = tab.run("wait_for_network_idle(timeout=1.0, idle_ms=0)")
+        self.assertEqual(ok["status"], "ok")
+        self.assertEqual(ok["output"], "True\n")
+
+    def test_wait_helpers_reject_invalid_numeric_arguments_immediately(self):
+        import time
+
+        _, _, tab = make_tab(self)
+        tab.run("saved = 'intact'")
+        bad_timeouts = [
+            "True",
+            "False",
+            "float('nan')",
+            "float('inf')",
+            "float('-inf')",
+            "0",
+            "0.0",
+            "-1",
+            "'10'",
+            "None",
+        ]
+        for expr in bad_timeouts:
+            tab.run("calls = 0\ndef bump():\n    global calls\n    calls += 1\n    return False")
+            started = time.monotonic()
+            res = tab.run(f"wait_for(bump, timeout={expr})")
+            self.assertEqual(res["status"], "error", f"wait_for(timeout={expr}) should fail")
+            self.assertIn("ValueError", res["error"])
+            self.assertIn("timeout", res["error"])
+            self.assertLess(time.monotonic() - started, 0.1)
+            self.assertEqual(tab.namespace["calls"], 0, f"wait_for(timeout={expr}) must not poll")
+
+            net_res = tab.run(f"wait_for_network_idle(timeout={expr})")
+            self.assertEqual(net_res["status"], "error", f"wait_for_network_idle(timeout={expr}) should fail")
+            self.assertIn("ValueError", net_res["error"])
+            self.assertIn("timeout", net_res["error"])
+
+            dl_res = tab.run(f"wait_for_download(timeout={expr})")
+            self.assertEqual(dl_res["status"], "error", f"wait_for_download(timeout={expr}) should fail")
+            self.assertIn("ValueError", dl_res["error"])
+            self.assertIn("timeout", dl_res["error"])
+
+        bad_idle = [
+            "True",
+            "False",
+            "float('nan')",
+            "float('inf')",
+            "float('-inf')",
+            "-1",
+            "-0.5",
+            "'500'",
+            "None",
+        ]
+        for expr in bad_idle:
+            net_res = tab.run(f"wait_for_network_idle(timeout=1.0, idle_ms={expr})")
+            self.assertEqual(net_res["status"], "error", f"wait_for_network_idle(idle_ms={expr}) should fail")
+            self.assertIn("ValueError", net_res["error"])
+            self.assertIn("idle_ms", net_res["error"])
+
+        self.assertEqual(tab.run("saved")["output"], "'intact'\n")
+
+    def test_wait_helpers_cap_sleep_slice_to_remaining_time(self):
+        import time
+
+        _, _, tab = make_tab(self)
+        sleeps = []
+        real_sleep = time.sleep
+
+        def record_sleep(duration):
+            sleeps.append(duration)
+            real_sleep(duration)
+
+        tab.deadline = time.monotonic() + 0.03
+        with patch.object(repl.time, "sleep", side_effect=record_sleep):
+            res = tab.run("wait_for(lambda: False, timeout=10.0)")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("TimeoutError", res["error"])
+        self.assertIn("cell deadline", res["error"])
+        self.assertTrue(all(0 < s <= 0.035 for s in sleeps), f"expected capped sleep slices, got {sleeps}")
+
+
+class AttachPoolStop(unittest.TestCase):
+    def test_stop_does_not_wait_for_a_stuck_attach(self):
+        # The worker ends its daemon after stop(); the host kills it after a 3 s grace.
+        router = repl.Router(async_attaches=True)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.assertTrue(router.submit_attach(lambda: release.wait(2)))
+        started = time.monotonic()
+        router.stop(timeout=0.1)
+        self.assertLess(time.monotonic() - started, 0.5)
+
+
+class SelfClosingClick(unittest.TestCase):
+    def test_a_click_that_closes_its_own_page_is_not_an_error(self):
+        def helper(failing):
+            def cdp(method, session_id=None, **params):
+                if params.get("type") == failing:
+                    raise RuntimeError("CDP -32001: Session with given id not found.")
+                return {}
+
+            return repl._TabAxHelpers(cdp=cdp, log=lambda *a, **kw: None)
+
+        helper("mouseReleased")._click_at(1.0, 2.0)
+        self.assertRaises(RuntimeError, helper("mousePressed")._click_at, 1.0, 2.0)
+
+
+class PermissionsTest(unittest.TestCase):
+    def test_grant_permissions_adds_each_permission_scoped_to_context_and_origin(self):
+        # Browser.grantPermissions rejects every permission it does not list; setPermission only adds.
+        harness, _, tab = make_tab(self, browser_context_id="ctx-perm-1")
+        res = tab.run('grant_permissions(["geolocation", "midi-sysex", "camera", "camera"], origin="https://example.com/")')
+        self.assertEqual(res["status"], "ok")
+        sent = [params for method, _, params in harness.calls if method.startswith("Browser.")]
+        self.assertEqual(
+            sent,
+            [
+                {"permission": descriptor, "setting": "granted", "origin": "https://example.com", "browserContextId": "ctx-perm-1"}
+                for descriptor in ({"name": "geolocation"}, {"name": "midi", "sysex": True}, {"name": "camera"})
+            ],
+        )
+        self.assertNotIn("Browser.grantPermissions", [m for m, _, _ in harness.calls])
+
+    def test_grant_and_clear_permissions_in_harness_default_context_omit_browser_context_id(self):
+        harness, _, tab = make_tab(self, captures_downloads=True, browser_context_id=None)
+        res_grant = tab.run('grant_permissions(["clipboard-read", "clipboard-write"])')
+        self.assertEqual(res_grant["status"], "ok")
+        for name in ("clipboard-read", "clipboard-write"):
+            self.assertIn(("Browser.setPermission", None, {"permission": {"name": name}, "setting": "granted"}), harness.calls)
+        harness.calls.clear()
+        res_clear = tab.run("clear_permissions()")
+        self.assertEqual(res_clear["status"], "ok")
+        self.assertIn(("Browser.resetPermissions", None, {}), harness.calls)
+
+    def test_clear_permissions_scopes_to_browser_context_id(self):
+        harness, _, tab = make_tab(self, browser_context_id="ctx-reset-1")
+        res = tab.run("clear_permissions()")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn(("Browser.resetPermissions", None, {"browserContextId": "ctx-reset-1"}), harness.calls)
+
+    def test_permission_helpers_refused_on_external_personal_default_context(self):
+        for label, kwargs in (
+            ("external-local-default", {"captures_downloads": False, "browser_context_id": None}),
+            ("remote-host-default", {"host": "work-pc", "browser_context_id": None}),
+            ("away-default", {"away": True, "browser_context_id": None}),
+        ):
+            with self.subTest(case=label):
+                harness, _, tab = make_tab(self, **kwargs)
+                res_grant = tab.run('grant_permissions(["geolocation"])')
+                self.assertEqual(res_grant["status"], "error")
+                self.assertIn("refused", res_grant["error"])
+                self.assertIn("isolatedContext", res_grant["error"])
+                res_clear = tab.run("clear_permissions()")
+                self.assertEqual(res_clear["status"], "error")
+                self.assertIn("refused", res_clear["error"])
+                self.assertIn("isolatedContext", res_clear["error"])
+                browser_calls = [m for m, _, _ in harness.calls if m.startswith("Browser.")]
+                self.assertEqual(browser_calls, [])
+
+    def test_permission_helpers_allowed_on_external_or_remote_isolated_context(self):
+        for label, kwargs in (
+            ("external-isolated", {"captures_downloads": False, "browser_context_id": "ctx-ext"}),
+            ("remote-host-isolated", {"host": "work-pc", "browser_context_id": "ctx-remote"}),
+        ):
+            with self.subTest(case=label):
+                harness, _, tab = make_tab(self, **kwargs)
+                res_grant = tab.run('grant_permissions(["notifications"])')
+                self.assertEqual(res_grant["status"], "ok")
+                self.assertIn(
+                    (
+                        "Browser.setPermission",
+                        None,
+                        {"permission": {"name": "notifications"}, "setting": "granted", "browserContextId": kwargs["browser_context_id"]},
+                    ),
+                    harness.calls,
+                )
+                res_clear = tab.run("clear_permissions()")
+                self.assertEqual(res_clear["status"], "ok")
+                self.assertIn(
+                    ("Browser.resetPermissions", None, {"browserContextId": kwargs["browser_context_id"]}),
+                    harness.calls,
+                )
+
+    def test_permission_validation_errors_send_no_cdp(self):
+        harness, _, tab = make_tab(self, browser_context_id="ctx-val")
+        bad_calls = [
+            "grant_permissions([])",
+            'grant_permissions("geolocation")',
+            'grant_permissions([""])',
+            "grant_permissions([123])",
+            'grant_permissions(["unknown-perm"])',
+            'grant_permissions(["geolocation"], origin="")',
+            'grant_permissions(["geolocation"], origin="javascript:alert(1)")',
+            'grant_permissions(["geolocation"], origin="https://example.com/path")',
+            'grant_permissions(["geolocation"], origin="https://example.com?q=1")',
+            'grant_permissions(["geolocation"], origin="https://user:pass@example.com")',
+            'grant_permissions(["geolocation"], origin="https://example.com:badport")',
+            'grant_permissions(["geolocation"], origin=123)',
+        ]
+        for code in bad_calls:
+            with self.subTest(code=code):
+                harness.calls.clear()
+                res = tab.run(code)
+                self.assertEqual(res["status"], "error")
+                browser_calls = [m for m, _, _ in harness.calls if m.startswith("Browser.")]
+                self.assertEqual(browser_calls, [])
+
+    def test_direct_cdp_browser_permission_methods_still_refused(self):
+        harness, _, tab = make_tab(self, browser_context_id="ctx-guard")
+        for code in (
+            'cdp("Browser.grantPermissions", permissions=["geolocation"])',
+            'cdp("Browser.resetPermissions")',
+            'cdp("Browser.setPermission", permission={"name": "geolocation"}, setting="granted")',
+        ):
+            with self.subTest(code=code):
+                harness.calls.clear()
+                res = tab.run(code)
+                self.assertEqual(res["status"], "error")
+                self.assertIn("refused", res["error"])
+                browser_calls = [m for m, _, _ in harness.calls if m.startswith("Browser.")]
+                self.assertEqual(browser_calls, [])
+
+    def test_emulate_geolocation_auto_grants_in_allowed_context(self):
+        harness, _, tab = make_tab(self, browser_context_id="ctx-geo")
+        res = tab.run("emulate(geolocation={'latitude': 37.77, 'longitude': -122.42})")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn(
+            ("Emulation.setGeolocationOverride", "owned-session", {"latitude": 37.77, "longitude": -122.42, "accuracy": 1.0}),
+            harness.calls,
+        )
+        self.assertIn(
+            ("Browser.setPermission", None, {"permission": {"name": "geolocation"}, "setting": "granted", "browserContextId": "ctx-geo"}),
+            harness.calls,
+        )
+
+    def test_emulate_geolocation_on_personal_default_context_warns_without_mutating_permissions(self):
+        harness, _, tab = make_tab(self, captures_downloads=False, browser_context_id=None)
+        res = tab.run("emulate(geolocation={'latitude': 37.77, 'longitude': -122.42})")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn(
+            ("Emulation.setGeolocationOverride", "owned-session", {"latitude": 37.77, "longitude": -122.42, "accuracy": 1.0}),
+            harness.calls,
+        )
+        browser_calls = [m for m, _, _ in harness.calls if m.startswith("Browser.")]
+        self.assertEqual(browser_calls, [])
+        self.assertIn("isolatedContext", res["output"])
 
 
 if __name__ == "__main__":

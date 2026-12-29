@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from harness_paths import harness_home  # noqa: E402
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -60,8 +61,7 @@ def startup_lock(path):
 
 
 def runtime_for(endpoint):
-    home = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness"))
-    return home / hashlib.sha256(endpoint.encode()).hexdigest()[:16]
+    return harness_home() / hashlib.sha256(endpoint.encode()).hexdigest()[:16]
 
 
 def daemon_name():
@@ -87,9 +87,8 @@ def configure(value):
 
 def harness_browser(endpoint):
     """Whether `endpoint` is the browser this package started, the one recorded in browser.json."""
-    home = Path(os.environ.get("PI_BROWSER_HARNESS_HOME", Path.home() / ".cache" / "pi-browser-harness"))
     try:
-        return json.loads((home / "browser.json").read_text())["endpoint"] == endpoint
+        return json.loads((harness_home() / "browser.json").read_text())["endpoint"] == endpoint
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -311,6 +310,7 @@ class Worker:
         self._attaching = 0
         self._owned_targets = set()
         self._known_to_controller = set()
+        self._pending_attaches = {}
         self._pending_adopted = {}
         self._pending_destroyed = []
         self._pending_warnings = []
@@ -354,6 +354,17 @@ class Worker:
         elif method == "Target.targetDestroyed":
             self._on_target_destroyed(params.get("targetId"))
 
+    def _reparent_pending_locked(self, target_id, new_opener):
+        for record in self._pending_adopted.values():
+            if record["opener"] == target_id:
+                record["opener"] = new_opener
+        for child_id, meta in self._pending_attaches.items():
+            if meta["opener"] == target_id:
+                meta["opener"] = new_opener
+                child_tab = self.held(child_id)
+                if child_tab is not None:
+                    child_tab.opener_id = new_opener
+
     def _on_target_created(self, info):
         if info.get("type") != "page":
             return
@@ -361,12 +372,24 @@ class Worker:
         opener_id = info.get("openerId")
         if not isinstance(target_id, str) or not target_id or not isinstance(opener_id, str) or not opener_id:
             return
+        url = info.get("url") if isinstance(info.get("url"), str) else ""
         with self._target_lock:
             if target_id in self._owned_targets or opener_id not in self._owned_targets:
                 return
             parent = self.held(opener_id)
-            if parent is None:
-                return
+            if parent is not None:
+                host = parent.host
+                away = parent.away
+                browser_context_id = parent.browser_context_id
+                captures_downloads = parent.captures_downloads
+            else:
+                pending_parent = self._pending_attaches.get(opener_id)
+                if pending_parent is None:
+                    return
+                host = pending_parent["host"]
+                away = pending_parent["away"]
+                browser_context_id = pending_parent["browser_context_id"]
+                captures_downloads = pending_parent["captures_downloads"]
             if len(self._owned_targets) >= self._tab_limit:
                 warning = f"Skipped child tab {target_id} opened by {opener_id}: {self._tab_limit} owned tabs limit reached; close an unneeded owned tab first."
                 if warning not in self._pending_warnings:
@@ -374,68 +397,89 @@ class Worker:
                 return
             self._owned_targets.add(target_id)
             self._attaching += 1
-            host = parent.host
-            away = parent.away
-            browser_context_id = parent.browser_context_id
-            captures_downloads = parent.captures_downloads
-        tab_ref = [None]
-        url = info.get("url") if isinstance(info.get("url"), str) else ""
+            self._pending_attaches[target_id] = {
+                "opener": opener_id,
+                "host": host,
+                "away": away,
+                "browser_context_id": browser_context_id,
+                "captures_downloads": captures_downloads,
+                "url": url,
+            }
 
-        def register_tab(session):
-            from repl import Tab
-            router = self._router()
-            with self._target_lock:
-                if target_id not in self._owned_targets:
-                    return
-                tab = Tab(
-                    router,
-                    self.endpoint,
-                    target_id,
-                    session,
-                    ws_url=lambda: verify_endpoint(self.endpoint),
-                    away=away,
-                    browser_context_id=browser_context_id,
-                    captures_downloads=captures_downloads,
-                    host=host,
-                    opener_id=opener_id,
-                )
-                if url:
-                    tab.url = url
-                tab_ref[0] = tab
+        def complete_attach():
+            tab_ref = [None]
 
-        try:
-            try:
-                session = self.attach(target_id, on_session=register_tab)
-            except Exception as error:
+            def register_tab(session):
+                from repl import Tab
+                router = self._router()
                 with self._target_lock:
-                    self._owned_targets.discard(target_id)
-                if tab_ref[0] is not None:
-                    with contextlib.suppress(Exception):
-                        tab_ref[0].close()
-                if not MISSING_TARGET_RE.search(str(error)):
+                    pending = self._pending_attaches.get(target_id)
+                    if target_id not in self._owned_targets or pending is None:
+                        return
+                    current_opener = pending["opener"]
+                    current_url = pending["url"]
+                    tab = Tab(
+                        router,
+                        self.endpoint,
+                        target_id,
+                        session,
+                        ws_url=lambda: verify_endpoint(self.endpoint),
+                        away=away,
+                        browser_context_id=browser_context_id,
+                        captures_downloads=captures_downloads,
+                        host=host,
+                        opener_id=current_opener,
+                    )
+                    if current_url:
+                        tab.url = current_url
+                    tab_ref[0] = tab
+
+            try:
+                try:
+                    session = self.attach(target_id, on_session=register_tab)
+                except Exception as error:
                     with self._target_lock:
-                        self._pending_warnings.append(f"Could not adopt child tab {target_id} opened by {opener_id}: {str(error)[:200]}")
-                return
-            with self._target_lock:
-                if target_id not in self._owned_targets:
+                        self._owned_targets.discard(target_id)
+                        failed_meta = self._pending_attaches.pop(target_id, None)
+                        if failed_meta is not None:
+                            self._reparent_pending_locked(target_id, failed_meta["opener"])
                     if tab_ref[0] is not None:
                         with contextlib.suppress(Exception):
                             tab_ref[0].close()
+                    if not MISSING_TARGET_RE.search(str(error)):
+                        with self._target_lock:
+                            self._pending_warnings.append(f"Could not adopt child tab {target_id} opened by {opener_id}: {str(error)[:200]}")
                     return
-                current_url = tab_ref[0].url if tab_ref[0] is not None and tab_ref[0].url else url
-                record = {
-                    "target": target_id,
-                    "session": session,
-                    "opener": opener_id,
-                    "url": current_url,
-                }
-                if host:
-                    record["host"] = host
-                if browser_context_id:
-                    record["browserContextId"] = browser_context_id
-                self._pending_adopted[target_id] = record
-        finally:
+                with self._target_lock:
+                    pending = self._pending_attaches.pop(target_id, None)
+                    if target_id not in self._owned_targets or pending is None:
+                        if tab_ref[0] is not None:
+                            with contextlib.suppress(Exception):
+                                tab_ref[0].close()
+                        return
+                    current_url = (tab_ref[0].url if tab_ref[0] is not None and tab_ref[0].url else "") or pending["url"]
+                    record = {
+                        "target": target_id,
+                        "session": session,
+                        "opener": pending["opener"],
+                        "url": current_url,
+                    }
+                    if host:
+                        record["host"] = host
+                    if browser_context_id:
+                        record["browserContextId"] = browser_context_id
+                    self._pending_adopted[target_id] = record
+            finally:
+                with self._target_cond:
+                    self._attaching = max(0, self._attaching - 1)
+                    self._target_cond.notify_all()
+
+        if not self._router().submit_attach(complete_attach):
             with self._target_cond:
+                self._owned_targets.discard(target_id)
+                dropped = self._pending_attaches.pop(target_id, None)
+                if dropped is not None:
+                    self._reparent_pending_locked(target_id, dropped["opener"])
                 self._attaching = max(0, self._attaching - 1)
                 self._target_cond.notify_all()
 
@@ -450,6 +494,8 @@ class Worker:
             tab = self.held(target_id)
             if tab is not None:
                 tab.url = url
+            if target_id in self._pending_attaches:
+                self._pending_attaches[target_id]["url"] = url
             if target_id in self._pending_adopted:
                 self._pending_adopted[target_id]["url"] = url
 
@@ -461,13 +507,17 @@ class Worker:
                 return
             self._owned_targets.discard(target_id)
             tab = self.held(target_id)
-            pending = self._pending_adopted.pop(target_id, None)
-            was_pending = pending is not None
-            if pending is not None:
+            pending_attach = self._pending_attaches.pop(target_id, None)
+            pending_adopted = self._pending_adopted.pop(target_id, None)
+            was_pending = pending_attach is not None or pending_adopted is not None
+            reparent_opener = (
+                pending_adopted["opener"]
+                if pending_adopted is not None
+                else (pending_attach["opener"] if pending_attach is not None else None)
+            )
+            if reparent_opener is not None:
                 # The host never hears of this popup: its own popups are reported under the tab that opened it.
-                for record in self._pending_adopted.values():
-                    if record["opener"] == target_id:
-                        record["opener"] = pending["opener"]
+                self._reparent_pending_locked(target_id, reparent_opener)
             was_known = target_id in self._known_to_controller
             self._known_to_controller.discard(target_id)
             if was_known and not was_pending and target_id not in self._pending_destroyed:
@@ -499,10 +549,13 @@ class Worker:
                 if remaining <= 0:
                     break
                 self._target_cond.wait(timeout=remaining)
-            adopted = list(self._pending_adopted.values())
+            # A popup waits until its opener is reported: the host drops one whose opener it does not know.
+            adopted = []
+            waiting = self._pending_adopted
+            while ready := [t for t, r in waiting.items() if r["opener"] not in self._pending_attaches and r["opener"] not in waiting]:
+                adopted.extend(waiting.pop(t) for t in ready)
             for record in adopted:
                 self._known_to_controller.add(record["target"])
-            self._pending_adopted.clear()
             destroyed = list(self._pending_destroyed)
             self._pending_destroyed.clear()
             warnings = list(self._pending_warnings)
@@ -771,6 +824,7 @@ class Worker:
         with self._target_lock:
             self._owned_targets.discard(target)
             self._known_to_controller.discard(target)
+            self._pending_attaches.pop(target, None)
             self._pending_adopted.pop(target, None)
             if target in self._pending_destroyed:
                 self._pending_destroyed.remove(target)

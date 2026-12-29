@@ -7,6 +7,8 @@ import json
 import os
 import socket
 import sys
+import threading
+import time
 import types
 from unittest.mock import patch
 
@@ -320,6 +322,20 @@ class Serve(unittest.TestCase):
             self.assertEqual(outbox[1]["result"]["output"], "'int'\n")
             self.assertEqual(outbox[2]["result"]["status"], "ok")
             self.assertEqual(outbox[2]["result"]["output"], "7\n")
+
+
+class AdoptionOrder(unittest.TestCase):
+    def test_a_popup_is_reported_only_after_the_tab_that_opened_it(self):
+        # The host drops a popup whose opener it does not know yet, and the worker never reports it again.
+        worker = bridge.Worker(ENDPOINT, start_router=False)
+        worker._pending_attaches["child"] = {"opener": "parent"}
+        worker._pending_adopted["grand"] = {"target": "grand", "opener": "child"}
+        self.assertNotIn("adoptedTabs", worker._collect_target_deltas())
+
+        del worker._pending_attaches["child"]
+        worker._pending_adopted["child"] = {"target": "child", "opener": "parent"}
+        adopted = worker._collect_target_deltas()["adoptedTabs"]
+        self.assertEqual([tab["target"] for tab in adopted], ["child", "grand"])
 
 
 class RouterIntegration(unittest.TestCase):
@@ -1290,6 +1306,154 @@ class IsolatedContext(Serve):
             self.assertIn("16 owned tabs limit reached", capped["warnings"][0])
             self.assertIsNone(worker.held("child-16"))
             self.assertNotIn(("Target.attachToTarget", None, {"targetId": "child-16", "flatten": True}), calls)
+
+    def test_slow_popup_attach_runs_on_pool_without_stalling_sibling_tab_and_preserves_metadata(self):
+        baseline = threading.active_count()
+        events_lock = threading.Lock()
+        queued_events = []
+        calls = []
+        attach_seq = [0]
+        child_attach_entered = threading.Event()
+        middle_attach_entered = threading.Event()
+        release_attaches = threading.Event()
+        dialog_handled = threading.Event()
+
+        def cdp(method, session_id=None, _response_timeout=5.0, **params):
+            calls.append((method, session_id, params))
+            if method == "Target.createBrowserContext":
+                return {"browserContextId": "ctx-iso"}
+            if method == "Target.getBrowserContexts":
+                return {"browserContextIds": ["ctx-iso"]}
+            if method == "Target.createTarget":
+                tid = "parent-1" if not any(m == "Target.createTarget" for m, _, _ in calls[:-1]) else "sibling-2"
+                return {"targetId": tid}
+            if method == "Target.attachToTarget":
+                tid = params.get("targetId")
+                if tid == "child-1":
+                    child_attach_entered.set()
+                    release_attaches.wait(timeout=5.0)
+                elif tid == "middle-1":
+                    middle_attach_entered.set()
+                    release_attaches.wait(timeout=5.0)
+                attach_seq[0] += 1
+                return {"sessionId": f"s-{attach_seq[0]}"}
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"url": "http://127.0.0.1:8080/p"}}
+            if method == "Target.getTargets":
+                return {"targetInfos": [{"type": "page", "targetId": "parent-1", "browserContextId": "ctx-iso"}]}
+            if method == "Page.handleJavaScriptDialog" and session_id == "s-2":
+                dialog_handled.set()
+            return {}
+
+        def send(request, response_timeout=5.0):
+            if request == {"meta": "drain_events"}:
+                with events_lock:
+                    batch = list(queued_events)
+                    queued_events.clear()
+                return {"events": batch}
+            return {}
+
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": root}), \
+                patch("browser_harness.helpers.cdp", cdp), patch("browser_harness.helpers._send", send), \
+                patch.object(bridge, "verify_endpoint", side_effect=RuntimeError("no ws")):
+            worker = bridge.Worker(ENDPOINT, start_router=True)
+            try:
+                opened1 = worker.dispatch({"action": "open", "endpoint": ENDPOINT, "isolatedContext": "oauth"})
+                opened2 = worker.dispatch({"action": "open", "endpoint": ENDPOINT})
+                self.assertEqual(opened1["target"], "parent-1")
+                self.assertEqual(opened2["target"], "sibling-2")
+                self.assertEqual(opened2["session"], "s-2")
+
+                with events_lock:
+                    queued_events.extend([
+                        {
+                            "method": "Target.targetCreated",
+                            "params": {
+                                "targetInfo": {
+                                    "targetId": "child-1",
+                                    "type": "page",
+                                    "openerId": "parent-1",
+                                    "url": "about:blank",
+                                    "browserContextId": "ctx-iso",
+                                }
+                            },
+                        },
+                        {
+                            "method": "Target.targetCreated",
+                            "params": {
+                                "targetInfo": {
+                                    "targetId": "middle-1",
+                                    "type": "page",
+                                    "openerId": "parent-1",
+                                    "url": "about:blank",
+                                    "browserContextId": "ctx-iso",
+                                }
+                            },
+                        },
+                    ])
+
+                self.assertTrue(child_attach_entered.wait(timeout=1.0), "child-1 attach should start on attach pool")
+                self.assertTrue(middle_attach_entered.wait(timeout=1.0), "middle-1 attach should start on attach pool")
+
+                # While both popups remain blocked in Worker.attach:
+                # 1. sibling-2 gets a JS dialog and runs foreground router.pump()
+                # 2. child-1 receives Target.targetInfoChanged URL update and opens grandchild-1
+                # 3. middle-1 opens last-1 and is destroyed before finishing attach
+                with events_lock:
+                    queued_events.extend([
+                        {
+                            "method": "Page.javascriptDialogOpening",
+                            "session_id": "s-2",
+                            "params": {"type": "confirm", "message": "proceed?", "defaultPrompt": ""},
+                        },
+                        {
+                            "method": "Target.targetInfoChanged",
+                            "params": {"targetInfo": {"targetId": "child-1", "type": "page", "url": "http://127.0.0.1:8080/oauth"}},
+                        },
+                        {
+                            "method": "Target.targetCreated",
+                            "params": {"targetInfo": {"targetId": "grandchild-1", "type": "page", "openerId": "child-1", "url": "http://127.0.0.1:8080/mfa"}},
+                        },
+                        {
+                            "method": "Target.targetCreated",
+                            "params": {"targetInfo": {"targetId": "last-1", "type": "page", "openerId": "middle-1", "url": "http://127.0.0.1:8080/final"}},
+                        },
+                        {
+                            "method": "Target.targetDestroyed",
+                            "params": {"targetId": "middle-1"},
+                        },
+                    ])
+
+                t0 = time.monotonic()
+                worker.router.pump()
+                pump_elapsed = time.monotonic() - t0
+                self.assertLess(pump_elapsed, 0.5, "foreground router.pump() must not wait on blocked popup attaches")
+                self.assertTrue(dialog_handled.wait(timeout=0.5), "sibling tab dialog must be dismissed while popup attach is blocked")
+
+                release_attaches.set()
+                synced = worker.dispatch({"action": "sync", "endpoint": ENDPOINT})
+                adopted_by_target = {item["target"]: item for item in synced.get("adoptedTabs", [])}
+                self.assertEqual(set(adopted_by_target.keys()), {"child-1", "grandchild-1", "last-1"})
+                self.assertEqual(adopted_by_target["child-1"]["opener"], "parent-1")
+                self.assertEqual(adopted_by_target["child-1"]["url"], "http://127.0.0.1:8080/oauth")
+                self.assertEqual(adopted_by_target["child-1"]["browserContextId"], "ctx-iso")
+                self.assertEqual(adopted_by_target["grandchild-1"]["opener"], "child-1")
+                self.assertEqual(adopted_by_target["grandchild-1"]["url"], "http://127.0.0.1:8080/mfa")
+                self.assertEqual(adopted_by_target["grandchild-1"]["browserContextId"], "ctx-iso")
+                self.assertEqual(adopted_by_target["last-1"]["opener"], "parent-1")
+                self.assertEqual(adopted_by_target["last-1"]["url"], "http://127.0.0.1:8080/final")
+                self.assertNotIn("destroyedTabs", synced)
+                self.assertIsNone(worker.held("middle-1"))
+                self.assertIsNotNone(worker.held("grandchild-1"))
+                self.assertTrue(worker.held("grandchild-1").captures_downloads)
+            finally:
+                release_attaches.set()
+                worker.close_all(budget=1.0)
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and threading.active_count() != baseline:
+            time.sleep(0.01)
+        self.assertEqual(threading.active_count(), baseline)
 
 
 if __name__ == "__main__":
