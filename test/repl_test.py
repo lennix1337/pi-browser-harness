@@ -3002,5 +3002,163 @@ class OopifRouting(unittest.TestCase):
             self.assertNotIn("child-req-1", tab.ax.inflight.get("child-1", {}))
 
 
+class PermissionsTest(unittest.TestCase):
+    def test_grant_permissions_maps_names_deduplicates_and_scopes_to_context_and_origin(self):
+        harness, _, tab = make_tab(self, browser_context_id="ctx-perm-1")
+        res = tab.run(
+            'grant_permissions(["geolocation", "clipboard-read", "clipboard-write", "notifications", "camera", "microphone", "clipboardReadWrite"], origin="https://example.com/")'
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertIn(
+            (
+                "Browser.grantPermissions",
+                None,
+                {
+                    "permissions": [
+                        "geolocation",
+                        "clipboardReadWrite",
+                        "clipboardSanitizedWrite",
+                        "notifications",
+                        "videoCapture",
+                        "audioCapture",
+                    ],
+                    "origin": "https://example.com",
+                    "browserContextId": "ctx-perm-1",
+                },
+            ),
+            harness.calls,
+        )
+
+    def test_grant_and_clear_permissions_in_harness_default_context_omit_browser_context_id(self):
+        harness, _, tab = make_tab(self, captures_downloads=True, browser_context_id=None)
+        res_grant = tab.run('grant_permissions(["clipboard-read", "clipboard-write"])')
+        self.assertEqual(res_grant["status"], "ok")
+        self.assertIn(
+            (
+                "Browser.grantPermissions",
+                None,
+                {"permissions": ["clipboardReadWrite", "clipboardSanitizedWrite"]},
+            ),
+            harness.calls,
+        )
+        harness.calls.clear()
+        res_clear = tab.run("clear_permissions()")
+        self.assertEqual(res_clear["status"], "ok")
+        self.assertIn(("Browser.resetPermissions", None, {}), harness.calls)
+
+    def test_clear_permissions_scopes_to_browser_context_id(self):
+        harness, _, tab = make_tab(self, browser_context_id="ctx-reset-1")
+        res = tab.run("clear_permissions()")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn(("Browser.resetPermissions", None, {"browserContextId": "ctx-reset-1"}), harness.calls)
+
+    def test_permission_helpers_refused_on_external_personal_default_context(self):
+        for label, kwargs in (
+            ("external-local-default", {"captures_downloads": False, "browser_context_id": None}),
+            ("remote-host-default", {"host": "work-pc", "browser_context_id": None}),
+            ("away-default", {"away": True, "browser_context_id": None}),
+        ):
+            with self.subTest(case=label):
+                harness, _, tab = make_tab(self, **kwargs)
+                res_grant = tab.run('grant_permissions(["geolocation"])')
+                self.assertEqual(res_grant["status"], "error")
+                self.assertIn("refused", res_grant["error"])
+                self.assertIn("isolatedContext", res_grant["error"])
+                res_clear = tab.run("clear_permissions()")
+                self.assertEqual(res_clear["status"], "error")
+                self.assertIn("refused", res_clear["error"])
+                self.assertIn("isolatedContext", res_clear["error"])
+                browser_calls = [m for m, _, _ in harness.calls if m.startswith("Browser.")]
+                self.assertEqual(browser_calls, [])
+
+    def test_permission_helpers_allowed_on_external_or_remote_isolated_context(self):
+        for label, kwargs in (
+            ("external-isolated", {"captures_downloads": False, "browser_context_id": "ctx-ext"}),
+            ("remote-host-isolated", {"host": "work-pc", "browser_context_id": "ctx-remote"}),
+        ):
+            with self.subTest(case=label):
+                harness, _, tab = make_tab(self, **kwargs)
+                res_grant = tab.run('grant_permissions(["notifications"])')
+                self.assertEqual(res_grant["status"], "ok")
+                self.assertIn(
+                    (
+                        "Browser.grantPermissions",
+                        None,
+                        {"permissions": ["notifications"], "browserContextId": kwargs["browser_context_id"]},
+                    ),
+                    harness.calls,
+                )
+                res_clear = tab.run("clear_permissions()")
+                self.assertEqual(res_clear["status"], "ok")
+                self.assertIn(
+                    ("Browser.resetPermissions", None, {"browserContextId": kwargs["browser_context_id"]}),
+                    harness.calls,
+                )
+
+    def test_permission_validation_errors_send_no_cdp(self):
+        harness, _, tab = make_tab(self, browser_context_id="ctx-val")
+        bad_calls = [
+            "grant_permissions([])",
+            'grant_permissions("geolocation")',
+            'grant_permissions([""])',
+            "grant_permissions([123])",
+            'grant_permissions(["unknown-perm"])',
+            'grant_permissions(["geolocation"], origin="")',
+            'grant_permissions(["geolocation"], origin="javascript:alert(1)")',
+            'grant_permissions(["geolocation"], origin="https://example.com/path")',
+            'grant_permissions(["geolocation"], origin="https://example.com?q=1")',
+            'grant_permissions(["geolocation"], origin="https://user:pass@example.com")',
+            'grant_permissions(["geolocation"], origin="https://example.com:badport")',
+            'grant_permissions(["geolocation"], origin=123)',
+        ]
+        for code in bad_calls:
+            with self.subTest(code=code):
+                harness.calls.clear()
+                res = tab.run(code)
+                self.assertEqual(res["status"], "error")
+                browser_calls = [m for m, _, _ in harness.calls if m.startswith("Browser.")]
+                self.assertEqual(browser_calls, [])
+
+    def test_direct_cdp_browser_permission_methods_still_refused(self):
+        harness, _, tab = make_tab(self, browser_context_id="ctx-guard")
+        for code in (
+            'cdp("Browser.grantPermissions", permissions=["geolocation"])',
+            'cdp("Browser.resetPermissions")',
+            'cdp("Browser.setPermission", permission={"name": "geolocation"}, setting="granted")',
+        ):
+            with self.subTest(code=code):
+                harness.calls.clear()
+                res = tab.run(code)
+                self.assertEqual(res["status"], "error")
+                self.assertIn("refused", res["error"])
+                browser_calls = [m for m, _, _ in harness.calls if m.startswith("Browser.")]
+                self.assertEqual(browser_calls, [])
+
+    def test_emulate_geolocation_auto_grants_in_allowed_context(self):
+        harness, _, tab = make_tab(self, browser_context_id="ctx-geo")
+        res = tab.run("emulate(geolocation={'latitude': 37.77, 'longitude': -122.42})")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn(
+            ("Emulation.setGeolocationOverride", "owned-session", {"latitude": 37.77, "longitude": -122.42, "accuracy": 1.0}),
+            harness.calls,
+        )
+        self.assertIn(
+            ("Browser.grantPermissions", None, {"permissions": ["geolocation"], "browserContextId": "ctx-geo"}),
+            harness.calls,
+        )
+
+    def test_emulate_geolocation_on_personal_default_context_warns_without_mutating_permissions(self):
+        harness, _, tab = make_tab(self, captures_downloads=False, browser_context_id=None)
+        res = tab.run("emulate(geolocation={'latitude': 37.77, 'longitude': -122.42})")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn(
+            ("Emulation.setGeolocationOverride", "owned-session", {"latitude": 37.77, "longitude": -122.42, "accuracy": 1.0}),
+            harness.calls,
+        )
+        browser_calls = [m for m, _, _ in harness.calls if m.startswith("Browser.")]
+        self.assertEqual(browser_calls, [])
+        self.assertIn("isolatedContext", res["output"])
+
+
 if __name__ == "__main__":
     unittest.main()

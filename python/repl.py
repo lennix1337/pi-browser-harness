@@ -663,6 +663,112 @@ def validate_pdf_args(
     return params
 
 
+PERMISSION_TYPES = {
+    "geolocation": "geolocation",
+    "clipboard-read": "clipboardReadWrite",
+    "clipboard-write": "clipboardSanitizedWrite",
+    "notifications": "notifications",
+    "camera": "videoCapture",
+    "microphone": "audioCapture",
+    "midi": "midi",
+    "midi-sysex": "midiSysex",
+    "background-sync": "backgroundSync",
+    "background-fetch": "backgroundFetch",
+    "periodic-background-sync": "periodicBackgroundSync",
+    "ambient-light-sensor": "sensors",
+    "accelerometer": "sensors",
+    "gyroscope": "sensors",
+    "magnetometer": "sensors",
+    "sensors": "sensors",
+    "payment-handler": "paymentHandler",
+    "storage-access": "storageAccess",
+    "top-level-storage-access": "topLevelStorageAccess",
+    "window-management": "windowManagement",
+    "local-fonts": "localFonts",
+    "idle-detection": "idleDetection",
+    "screen-wake-lock": "wakeLockScreen",
+    "system-wake-lock": "wakeLockSystem",
+    "durable-storage": "durableStorage",
+    "display-capture": "displayCapture",
+    "speaker-selection": "speakerSelection",
+    "nfc": "nfc",
+    "ar": "ar",
+    "vr": "vr",
+    "keyboard-lock": "keyboardLock",
+    "pointer-lock": "pointerLock",
+    "audioCapture": "audioCapture",
+    "videoCapture": "videoCapture",
+    "clipboardReadWrite": "clipboardReadWrite",
+    "clipboardSanitizedWrite": "clipboardSanitizedWrite",
+    "backgroundFetch": "backgroundFetch",
+    "backgroundSync": "backgroundSync",
+    "periodicBackgroundSync": "periodicBackgroundSync",
+    "midiSysex": "midiSysex",
+    "paymentHandler": "paymentHandler",
+    "storageAccess": "storageAccess",
+    "topLevelStorageAccess": "topLevelStorageAccess",
+    "windowManagement": "windowManagement",
+    "localFonts": "localFonts",
+    "idleDetection": "idleDetection",
+    "wakeLockScreen": "wakeLockScreen",
+    "wakeLockSystem": "wakeLockSystem",
+    "durableStorage": "durableStorage",
+    "displayCapture": "displayCapture",
+    "speakerSelection": "speakerSelection",
+    "keyboardLock": "keyboardLock",
+    "pointerLock": "pointerLock",
+}
+
+
+def validate_permissions(permissions):
+    if isinstance(permissions, str) or not isinstance(permissions, (list, tuple)) or not permissions:
+        raise ValueError(
+            "grant_permissions(permissions) requires a non-empty list of permission names, e.g. ['geolocation']"
+        )
+    mapped = []
+    seen = set()
+    for item in permissions:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("grant_permissions(permissions) entries must be non-empty strings")
+        key = item.strip()
+        cdp_name = PERMISSION_TYPES.get(key)
+        if cdp_name is None:
+            raise ValueError(
+                f"Unsupported permission {item!r}; supported names include geolocation, clipboard-read, clipboard-write, notifications, camera, and microphone"
+            )
+        if cdp_name not in seen:
+            seen.add(cdp_name)
+            mapped.append(cdp_name)
+    return mapped
+
+
+def validate_permission_origin(origin):
+    if origin is None:
+        return None
+    if not isinstance(origin, str) or not origin.strip() or any(ch in origin for ch in "\r\n\0"):
+        raise ValueError("grant_permissions(origin=...) must be a valid http(s) origin string")
+    raw = origin.strip()
+    parsed = urlparse(raw)
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise ValueError(f"grant_permissions(origin={origin!r}) has an invalid port") from None
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            f"grant_permissions(origin={origin!r}) must be an http(s) origin without path, query, fragment, or credentials"
+        )
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
 MODIFIERS = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
 KEYS = {"Enter": (13, "\r"), "Tab": (9, None), "Escape": (27, None), "Backspace": (8, None), "Delete": (46, None),
         "ArrowUp": (38, None), "ArrowDown": (40, None), "ArrowLeft": (37, None), "ArrowRight": (39, None),
@@ -2512,6 +2618,58 @@ class Tab:
         if method in BLOCKED_METHODS:
             raise Refused(f"refused: {method} reads profile-wide cookies outside the owned tab")
 
+    def _allows_permission_changes(self):
+        return bool(self.browser_context_id is not None or self.captures_downloads)
+
+    def _guard_permissions(self, helper_name):
+        if not self._allows_permission_changes():
+            raise Refused(
+                f"refused: {helper_name}() cannot change permissions in an external personal browser's default context; open a tab with isolatedContext first"
+            )
+
+    def _browser_cdp(self, method, **params):
+        timeout = min(PAGE_TIMEOUT, max(1.0, self.deadline - time.monotonic()))
+        try:
+            return self.helpers.cdp(method, _response_timeout=timeout, **params)
+        except RuntimeError as error:
+            formatted = _format_cdp_error(error)
+            if formatted != str(error):
+                raise RuntimeError(formatted) from None
+            raise
+        except (FileNotFoundError, ConnectionError):
+            self.ended = True
+            raise RuntimeError("the connection to the browser ended") from None
+
+    def grant_permissions(self, permissions, origin=None):
+        self._guard_permissions("grant_permissions")
+        mapped = validate_permissions(permissions)
+        normalized_origin = validate_permission_origin(origin)
+        params = {"permissions": mapped}
+        if normalized_origin is not None:
+            params["origin"] = normalized_origin
+        if self.browser_context_id is not None:
+            params["browserContextId"] = self.browser_context_id
+        self.effect = True
+        self._browser_cdp("Browser.grantPermissions", **params)
+        result = {"permissions": list(mapped)}
+        if normalized_origin is not None:
+            result["origin"] = normalized_origin
+        if self.browser_context_id is not None:
+            result["browserContextId"] = self.browser_context_id
+        return result
+
+    def clear_permissions(self):
+        self._guard_permissions("clear_permissions")
+        params = {}
+        if self.browser_context_id is not None:
+            params["browserContextId"] = self.browser_context_id
+        self.effect = True
+        self._browser_cdp("Browser.resetPermissions", **params)
+        result = {"cleared": True}
+        if self.browser_context_id is not None:
+            result["browserContextId"] = self.browser_context_id
+        return result
+
     def _ax_cdp(self, method, session_id=None, **params):
         self._guard(method)
         target_session = self.session
@@ -3144,6 +3302,12 @@ class Tab:
             import storage
             return storage.load_storage_state(tab, file_path, clear=clear, refused_cls=Refused)
 
+        def grant_permissions(permissions, origin=None):
+            return tab.grant_permissions(permissions, origin=origin)
+
+        def clear_permissions():
+            return tab.clear_permissions()
+
         def cdp(method, session_id=None, **params):
             return tab.cdp(method, session_id=session_id, **params)
 
@@ -3162,6 +3326,7 @@ class Tab:
                 "session_storage": session_storage, "session_storage_set": session_storage_set,
                 "session_storage_delete": session_storage_delete, "session_storage_clear": session_storage_clear,
                 "storage_state_save": storage_state_save, "storage_state_load": storage_state_load,
+                "grant_permissions": grant_permissions, "clear_permissions": clear_permissions,
                 "resize": resize, "emulate": emulate, "screenshot": screenshot, "pdf": pdf}
 
     def _read(self, method, session_id=None, **params):
@@ -3667,6 +3832,15 @@ class Tab:
             else:
                 self.cdp("Emulation.setGeolocationOverride", **geo)
                 self._emulation["geolocation"] = dict(geo)
+                if self._allows_permission_changes():
+                    perm_params = {"permissions": ["geolocation"]}
+                    if self.browser_context_id is not None:
+                        perm_params["browserContextId"] = self.browser_context_id
+                    self._browser_cdp("Browser.grantPermissions", **perm_params)
+                else:
+                    self._emit(
+                        "[warning] emulate(geolocation=...) did not auto-grant geolocation on an external personal browser's default context; open a tab with isolatedContext to auto-grant permissions"
+                    )
         if "user_agent" in plan:
             ua = plan["user_agent"]
             self.cdp("Emulation.setUserAgentOverride", userAgent=ua)
