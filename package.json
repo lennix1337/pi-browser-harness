@@ -1,6 +1,6 @@
 {
   "name": "@lennix1337/pi-browser-harness",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publishConfig": {
     "access": "public"
   },
@@ -9,13 +9,19 @@
     "url": "git+https://github.com/lennix1337/pi-browser-harness.git"
   },
   "type": "module",
-  "description": "Native Pi browser control backed by browser-use/browser-harness, with explicit owned tabs.",
+  "description": "Gives the Pi coding agent a real browser: open pages, click, type, read, screenshot and test web apps, in its own tabs.",
   "license": "MIT",
   "author": "lennix1337",
   "keywords": [
     "pi-package",
     "pi-extension",
-    "browser"
+    "pi",
+    "browser",
+    "browser-automation",
+    "ai-agent",
+    "cdp",
+    "chrome",
+    "web-testing"
   ],
   "files": [
     "src",
