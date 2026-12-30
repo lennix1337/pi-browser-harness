@@ -55,7 +55,7 @@ function run(testFile, change = () => {}) {
     symlinkSync(join(root, 'node_modules'), join(home, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
     change(home);
     const result = testFile.endsWith('.py')
-      ? spawnSync(join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'), [testFile], { cwd: home, encoding: 'utf8', timeout: 30000 })
+      ? spawnSync(join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'), [testFile, '--failfast'], { cwd: home, encoding: 'utf8', timeout: 30000 })
       : spawnSync(process.execPath, ['--import', 'tsx', '--test', testFile], { cwd: home, encoding: 'utf8', timeout: 30000 });
     return { status: result.status, output: result.error ? `${result.error.message}\n${result.stdout ?? ''}${result.stderr ?? ''}` : result.stdout + result.stderr };
   } finally { rmSync(home, { recursive: true, force: true }); }
