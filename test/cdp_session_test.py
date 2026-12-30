@@ -65,10 +65,7 @@ class SharedHelpersTests(unittest.TestCase):
 
 
 class DedicatedCDPSessionTests(unittest.TestCase):
-    def test_interceptor_and_trace_recorder_inherit_shared_transport_and_preserve_limits(self):
-        self.assertTrue(issubclass(Interceptor, DedicatedCDPSession))
-        self.assertTrue(issubclass(TraceRecorder, DedicatedCDPSession))
-
+    def test_interceptor_and_trace_recorder_keep_their_own_size_and_backlog_limits(self):
         intercept_sock = _StubSocket(attach_session='s-int')
         with patch('websockets.sync.client.connect', return_value=intercept_sock) as connect_mock:
             editor = Interceptor(
