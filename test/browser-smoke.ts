@@ -98,7 +98,6 @@ async function cell(who: string, tab: string | undefined, code: string, timeout?
   return { header: JSON.parse(header), output: body.join('\n') };
 }
 const pageCount = async () => (await (await fetch(endpoint + '/json/list')).json() as { type: string }[]).filter(target => target.type === 'page').length;
-/** Waits for a page to close by itself, up to 10 s; the caller asserts the count. */
 async function pagesDownTo(count: number) {
   for (const end = Date.now() + 10_000; await pageCount() > count && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 50));
 }
