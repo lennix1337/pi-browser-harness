@@ -2362,7 +2362,8 @@ class Tab:
                 owner = self._raw("DOM.getFrameOwner", {"frameId": frame_id}, session_id=parent_session)
                 owner_backend_id = owner.get("backendNodeId")
                 if owner_backend_id:
-                    before = self._frame_owner_quad_or_none(parent_session, frame_id)
+                    # Inside another frame the outer one can scroll later, in its own process, so an unmoved quad proves nothing.
+                    before = self._frame_owner_quad_or_none(parent_session, frame_id) if parent_session == self.session else None
                     self._raw("DOM.scrollIntoViewIfNeeded", {"backendNodeId": owner_backend_id}, session_id=parent_session)
                     # Only a scroll needs a new frame before the click lands, and a background tab draws about one a second.
                     if before is not None and self._frame_owner_quad_or_none(parent_session, frame_id) == before:
