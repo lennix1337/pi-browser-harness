@@ -2362,7 +2362,11 @@ class Tab:
                 owner = self._raw("DOM.getFrameOwner", {"frameId": frame_id}, session_id=parent_session)
                 owner_backend_id = owner.get("backendNodeId")
                 if owner_backend_id:
+                    before = self._frame_owner_quad_or_none(parent_session, frame_id)
                     self._raw("DOM.scrollIntoViewIfNeeded", {"backendNodeId": owner_backend_id}, session_id=parent_session)
+                    # Only a scroll needs a new frame before the click lands, and a background tab draws about one a second.
+                    if before is not None and self._frame_owner_quad_or_none(parent_session, frame_id) == before:
+                        continue
                     self._raw(
                         "Runtime.evaluate",
                         {
@@ -2389,6 +2393,11 @@ class Tab:
         if not quads:
             raise RuntimeError("Target frame is hidden or has zero size")
         return quads[0]
+
+    def _frame_owner_quad_or_none(self, parent_session, frame_id):
+        with contextlib.suppress(Exception):
+            return self._frame_owner_quad(parent_session, frame_id)
+        return None
 
     def _into_parent(self, session_id, quad, points):
         """Maps points of a frame's viewport onto its quad, so a scaled or rotated frame is hit where it is drawn."""

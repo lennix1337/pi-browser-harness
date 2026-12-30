@@ -97,6 +97,10 @@ async function cell(who: string, tab: string | undefined, code: string, timeout?
   assert.equal(JSON.parse(header).status, 'ok');
   return { header: JSON.parse(header), output: body.join('\n') };
 }
+const pageCount = async () => (await (await fetch(endpoint + '/json/list')).json() as { type: string }[]).filter(target => target.type === 'page').length;
+async function pagesDownTo(count: number) {
+  for (const end = Date.now() + 10_000; await pageCount() > count && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 50));
+}
 const nodeId = (listing: string, role: string, name: string) => Number(new RegExp(`\\[(\\d+)\\] ${role} "${name}"`).exec(listing)?.[1]);
 const fetchCapture = (path = '/capture?token=fixture-secret', method = 'POST') => `fetch(${JSON.stringify(path)},{method:${JSON.stringify(method)},headers:{'X-Remove':'old','Content-Type':'text/plain'},${method === 'GET' ? '' : "body:'original',"}}).then(r=>r.json())`;
 // external: Chrome reports a page fetch() as XHR; Blood reports it as Fetch.
@@ -374,8 +378,9 @@ try {
   assert.ok(Array.isArray(blankReply.details.adoptedTabs) && blankReply.details.adoptedTabs.length === 1, JSON.stringify(blankReply.details));
   const blankTab = blankReply.details.adoptedTabs[0].tab as string;
   await cell('task-owner', blankTab, 'wait_for("Blank target")');
+  const withBlank = await pageCount();
   await cell('task-owner', blankTab, `js("setTimeout(() => window.close(), 300)")`);
-  await new Promise(resolve => setTimeout(resolve, 1500));
+  await pagesDownTo(withBlank - 1);
   assert.equal((await call('task-owner', { action: 'status' })).details.tabs.includes(blankTab), false, 'a popup that closed between calls leaves status');
 
   await cell('task-owner', popupHost, `js("document.cookie='iso=popup-check; path=/'")`);
@@ -441,12 +446,11 @@ try {
   };
   const sweptTab = crashTab!;
   await openPopup();
-  const pageCount = async () => (await (await fetch(endpoint + '/json/list')).json() as { type: string }[]).filter(target => target.type === 'page').length;
   const pagesBefore = await pageCount();
   await crashCell(`cdp('Runtime.evaluate', userGesture=True, expression="document.cookie='who=carol; path=/'; window.open('/form').eval('setTimeout(() => close(), 2000)')")`);
   assert.equal(await pageCount(), pagesBefore + 1, 'the pop-up opened');
   assert.equal((await crashController.execute({ action: 'close', tab: crashTab })).isError, false);
-  await new Promise(resolve => setTimeout(resolve, 4000));
+  await pagesDownTo(pagesBefore - 1);
   assert.equal(await pageCount(), pagesBefore - 1, 'the tab was closed and the pop-up closed itself');
   await openPopup();
   assert.equal(await crashCell('print(repr(js("document.cookie")))'), "''\n", 'a context left with no page is not reused');

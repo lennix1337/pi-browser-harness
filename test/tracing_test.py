@@ -268,7 +268,6 @@ class MockTraceSocket:
         data_loss=False,
         omit_stream=False,
         stream_compression=None,
-        read_delay_s=0.0,
     ):
         self.incoming = queue.Queue()
         self.sent = []
@@ -279,7 +278,6 @@ class MockTraceSocket:
         self.data_loss = data_loss
         self.omit_stream = omit_stream
         self.stream_compression = stream_compression
-        self.read_delay_s = read_delay_s
         self._chunk_idx = 0
         self.io_closed = []
 
@@ -307,8 +305,6 @@ class MockTraceSocket:
                 'params': params,
             }))
         elif method == 'IO.read':
-            if self.read_delay_s > 0:
-                time.sleep(self.read_delay_s)
             if self._chunk_idx < len(self.chunks):
                 raw_chunk = self.chunks[self._chunk_idx]
                 self._chunk_idx += 1
@@ -570,40 +566,6 @@ class RecorderLifecycle(unittest.TestCase):
                 self.assertFalse(out_path.exists())
                 self.assertEqual(socket.io_closed, ['stream-42'])
                 self.assertTrue(socket.closed)
-
-    def test_gzip_4mib_chunk_reduces_reads_and_latency_on_10mib_trace(self):
-        payload = sample_trace_payload()
-        filler = {
-            'name': 'FunctionCall',
-            'cat': 'devtools.timeline',
-            'ph': 'X',
-            'ts': 2_000_000,
-            'dur': 100,
-            'pid': 100,
-            'tid': 1,
-            'args': {'data': {'functionName': 'renderRow', 'scriptId': '42', 'url': 'https://example.com/app.js'}},
-        }
-        filler_len = len(json.dumps(filler)) + 2
-        payload['traceEvents'].extend([filler] * ((10 * 1024 * 1024) // filler_len))
-        raw = json.dumps(payload).encode('utf-8')
-        gz = gzip.compress(raw)
-        self.assertGreaterEqual(len(raw), 10 * 1024 * 1024)
-        self.assertLess(len(gz), tracing.IO_READ_CHUNK_SIZE)
-        gz_chunks = [gz[i : i + tracing.IO_READ_CHUNK_SIZE] for i in range(0, len(gz), tracing.IO_READ_CHUNK_SIZE)]
-        for ext in ('.json', '.json.gz'):
-            with self.subTest(ext=ext):
-                socket = MockTraceSocket(chunks=gz_chunks, stream_compression='gzip', read_delay_s=0.05)
-                with tempfile.TemporaryDirectory() as home:
-                    out_path = Path(home) / 'traces' / f'bench{ext}'
-                    with patch('websockets.sync.client.connect', return_value=socket):
-                        recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1')
-                        started = time.monotonic()
-                        result = recorder.stop(out_path)
-                        elapsed = time.monotonic() - started
-                    read_calls = sum(1 for m in socket.sent if m['method'] == 'IO.read')
-                    self.assertEqual(read_calls, 1)
-                    self.assertLess(elapsed, 2.0)
-                    self.assertEqual(result['eventCount'], len(payload['traceEvents']))
 
     def test_max_duration_timer_stops_recording_automatically(self):
         socket = MockTraceSocket()

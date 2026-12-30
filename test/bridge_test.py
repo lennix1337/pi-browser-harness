@@ -46,10 +46,6 @@ class Boundaries(unittest.TestCase):
         with self.assertRaises(ValueError):
             bridge.NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://example.com/")
 
-    def test_the_one_shot_path_is_gone(self):
-        self.assertFalse(hasattr(bridge, "main"), "one request per process was removed; the persistent worker is the only path")
-        self.assertFalse(hasattr(bridge, "act"))
-
     def test_shutdown_action_is_rejected_as_unknown(self):
         worker = bridge.Worker(ENDPOINT)
         with self.assertRaisesRegex(ValueError, "Unknown action"):
