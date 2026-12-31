@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -61,8 +61,8 @@ test('stop answers and ends even when the browser never drops its connection', a
   }
 });
 
-async function runCli(home, ...args) {
-  const command = spawn(process.execPath, [cli, ...args], { env: env(home), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+async function runCli(home, extraEnv, ...args) {
+  const command = spawn(process.execPath, [cli, ...args], { env: { ...env(home), ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let stdout = '', stderr = '';
   command.stdout.on('data', chunk => { stdout += chunk; });
   command.stderr.on('data', chunk => { stderr += chunk; });
@@ -75,30 +75,79 @@ test('the command prints one JSON line, probes status live, cleans stale records
   const recordFile = join(home, 'browser.json');
   const browser = await silentBrowser();
   try {
-    const none = await runCli(home, 'status');
+    const none = await runCli(home, {}, 'status');
     assert.deepEqual([none.status, JSON.parse(none.stdout), none.stderr], [0, { status: 'not_started' }, '']);
     const saved = { endpoint: browser.endpoint, ws: browser.ws, profile: 'p', pid: 1 };
     writeFileSync(recordFile, JSON.stringify(saved));
-    const running = await runCli(home, 'status');
+    const running = await runCli(home, {}, 'status');
     assert.deepEqual([running.status, JSON.parse(running.stdout), running.stderr], [0, { status: 'running', ...saved }, '']);
     assert.ok(running.stdout.endsWith('}\n'), 'the whole line reached the pipe before the exit');
     assert.equal(existsSync(recordFile), true, 'a live browser keeps its record');
     const wrong = { ...saved, ws: saved.ws + '-other' };
     writeFileSync(recordFile, JSON.stringify(wrong));
-    const mismatch = await runCli(home, 'status');
+    const mismatch = await runCli(home, {}, 'status');
     assert.equal(mismatch.status, 1);
     assert.equal(mismatch.stdout, '');
     assert.match(JSON.parse(mismatch.stderr).message, /identity mismatch/i);
     assert.equal(existsSync(recordFile), true, 'an identity mismatch keeps the record');
     writeFileSync(recordFile, JSON.stringify(saved));
     browser.close();
-    const stopped = await runCli(home, 'status');
+    const stopped = await runCli(home, {}, 'status');
     assert.deepEqual([stopped.status, JSON.parse(stopped.stdout), stopped.stderr], [0, { status: 'not_running', ...saved }, '']);
     assert.equal(existsSync(recordFile), false, 'a closed port removes the stale record');
-    const usage = await runCli(home, 'restart');
+    const usage = await runCli(home, {}, 'restart');
     assert.equal(usage.status, 1);
     assert.equal(usage.stdout, '');
     assert.match(JSON.parse(usage.stderr).message, /^Usage: npm run browser -- start \[--headless\] \| status \| stop$/);
+  } finally {
+    browser.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('CLI status reports launch metadata and CLI start fails fast with one JSON error line on browser mismatch', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'browser-cli-mismatch-'));
+  const binDir = join(home, 'bin');
+  const chromeExe = join(binDir, 'google-chrome');
+  const bloodExe = join(binDir, 'blood-browser');
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(chromeExe, '');
+  writeFileSync(bloodExe, '');
+  const recordFile = join(home, 'browser.json');
+  const browser = await silentBrowser();
+  try {
+    const saved = {
+      endpoint: browser.endpoint,
+      ws: browser.ws,
+      profile: join(home, 'profile-chrome'),
+      pid: 99,
+      executable: chromeExe,
+      engine: 'chromium',
+      headless: false,
+    };
+    const rawSaved = JSON.stringify(saved);
+    writeFileSync(recordFile, rawSaved);
+
+    const statusOut = await runCli(home, {}, 'status');
+    assert.equal(statusOut.status, 0);
+    assert.equal(statusOut.stderr, '');
+    assert.deepEqual(JSON.parse(statusOut.stdout), { status: 'running', ...saved });
+
+    const mismatch = await runCli(home, {
+      PATH: binDir,
+      PI_BROWSER_HARNESS_EXECUTABLE: 'blood-browser',
+      PI_BROWSER_HARNESS_PROFILE: join(home, 'profile-blood'),
+    }, 'start');
+    assert.equal(mismatch.status, 1);
+    assert.equal(mismatch.stdout, '');
+    assert.ok(mismatch.stderr.endsWith('}\n'));
+    const parsed = JSON.parse(mismatch.stderr);
+    assert.equal(parsed.status, 'error');
+    assert.match(parsed.message, /engine=chromium/);
+    assert.match(parsed.message, /engine=blood/);
+    assert.match(parsed.message, /npm run browser -- stop/);
+    assert.match(parsed.message, /PI_BROWSER_HARNESS_HOME/);
+    assert.equal(readFileSync(recordFile, 'utf8'), rawSaved, 'CLI mismatch keeps browser.json intact');
   } finally {
     browser.close();
     rmSync(home, { recursive: true, force: true, maxRetries: 5 });

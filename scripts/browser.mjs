@@ -1,10 +1,9 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync, openSync, closeSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync, unlinkSync, openSync, closeSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix, resolve, win32 } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
 
 const home = process.env.PI_BROWSER_HARNESS_HOME ?? join(homedir(), '.cache', 'pi-browser-harness');
 export const record = join(home, 'browser.json');
@@ -24,13 +23,52 @@ export function playwrightChromium(root = join(homedir(), '.cache', 'ms-playwrig
   builds.sort((a, b) => Number(b.slice(9)) - Number(a.slice(9)));
   return builds.flatMap(build => ['chrome-linux-arm64', 'chrome-linux'].map(dir => join(root, build, dir, 'chrome')));
 }
-export function executable(selected = process.env.PI_BROWSER_HARNESS_EXECUTABLE, available = existsSync, extra = playwrightChromium()) {
+function envValue(env, name) {
+  if (!env) return '';
+  if (env[name] !== undefined) return env[name];
+  const lower = name.toLowerCase();
+  const key = Object.keys(env).find(k => k.toLowerCase() === lower);
+  return key ? env[key] : '';
+}
+function isFile(path) {
+  try { return statSync(path).isFile(); } catch { return false; }
+}
+function resolveFromPath(name, available, env = process.env, platform = process.platform) {
+  if (!name || /[\\/]/.test(name)) return null;
+  const pathImpl = platform === 'win32' ? win32 : posix;
+  const sep = platform === 'win32' ? ';' : ':';
+  const dirs = envValue(env, 'PATH').split(sep).map(d => d.trim().replace(/^"|"$/g, '')).filter(Boolean);
+  let names = [name];
+  if (platform === 'win32') {
+    const rawExts = (envValue(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD')
+      .split(';').map(e => e.trim()).filter(Boolean).map(e => e.startsWith('.') ? e : '.' + e);
+    const hasExt = rawExts.some(ext => name.toLowerCase().endsWith(ext.toLowerCase()));
+    if (!hasExt) {
+      const exts = [...new Set(rawExts.flatMap(ext => [ext, ext.toLowerCase()]))];
+      names = [...exts.map(ext => name + ext), name];
+    }
+  }
+  const check = available === existsSync ? isFile : available;
+  for (const dir of dirs) {
+    for (const candidate of names) {
+      const full = pathImpl.join(dir, candidate);
+      if (check(full)) return full;
+    }
+  }
+  return null;
+}
+function resolveExplicitExecutable(selected, available, env, platform, missingMessage) {
+  if (available(selected)) return selected;
+  const onPath = resolveFromPath(selected, available, env, platform);
+  if (onPath) return onPath;
+  throw new Error(missingMessage + selected);
+}
+export function executable(selected = process.env.PI_BROWSER_HARNESS_EXECUTABLE, available = existsSync, extra = playwrightChromium(), env = process.env, platform = process.platform) {
   if (selected) {
-    if (!available(selected)) throw new Error('Configured browser executable does not exist: ' + selected);
-    return selected;
+    return resolveExplicitExecutable(selected, available, env, platform, 'Configured browser executable does not exist: ');
   }
   const candidates = [
-    process.platform === 'win32' ? 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' : undefined,
+    platform === 'win32' ? 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' : undefined,
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', ...extra];
   const found = candidates.find(p => p && available(p));
@@ -76,13 +114,12 @@ export function readActivePort(file, read = readFileSync) {
 
 
 
-export function headlessExecutable(selected = process.env.PI_BROWSER_HARNESS_HEADLESS_EXECUTABLE, cache = join(homedir(), '.cache', 'headless-shell'), available = existsSync) {
+export function headlessExecutable(selected = process.env.PI_BROWSER_HARNESS_HEADLESS_EXECUTABLE, cache = join(homedir(), '.cache', 'headless-shell'), available = existsSync, env = process.env, platform = process.platform) {
   if (selected) {
-    if (!available(selected)) throw new Error('Configured headless browser executable does not exist: ' + selected);
-    return selected;
+    return resolveExplicitExecutable(selected, available, env, platform, 'Configured headless browser executable does not exist: ');
   }
   const root = join(cache, 'chrome-headless-shell');
-  const exe = process.platform === 'win32' ? 'chrome-headless-shell.exe' : 'chrome-headless-shell';
+  const exe = platform === 'win32' ? 'chrome-headless-shell.exe' : 'chrome-headless-shell';
   const dirs = path => readdirSync(path, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name);
   const builds = existsSync(root) ? dirs(root).flatMap(build => dirs(join(root, build))
     .map(dir => join(root, build, dir, exe)).filter(p => existsSync(p))
@@ -126,13 +163,32 @@ export function majorVersion(exe, platform = process.platform, run = spawnSync, 
 }
 
 /** Blood (github.com/context-dot-dev/blood-browser): a light headless browser that speaks CDP. */
-export const isBlood = exe => /(^|[\\/])blood-browser(\.exe)?$/.test(exe);
+export const isBlood = exe => typeof exe === 'string' && /(^|[\\/])blood-browser(\.exe)?$/i.test(exe);
 
-function launchBrowser(profile, logFd, headless, env = process.env) {
+/** Normalized browser engine label for persisted launch metadata. */
+export function browserEngine(exe) {
+  if (isBlood(exe)) return 'blood';
+  if (typeof exe === 'string' && /(^|[\\/])chrome-headless-shell(\.exe)?$/i.test(exe)) return 'chrome-headless-shell';
+  return 'chromium';
+}
+
+/** Resolves the browser executable, engine label, and effective headless state for a launch request. */
+export function resolveLaunch(headless, env = process.env, platform = process.platform, io = {}) {
+  const { available = existsSync, extra = playwrightChromium(), headlessCache } = io;
   const selected = env.PI_BROWSER_HARNESS_EXECUTABLE;
-  const blood = Boolean(selected && isBlood(selected));
-  const exe = (headless && !blood && headlessExecutable()) || executable(selected);
-  return spawn(exe, browserArgs(profile, headless, env, headless && !blood ? majorVersion(exe) : null, blood), { env, detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: headless });
+  const selectedHeadless = env.PI_BROWSER_HARNESS_HEADLESS_EXECUTABLE;
+  const selectedBlood = Boolean(selected && isBlood(selected));
+  const requestedHeadless = Boolean(headless || noDisplay(platform, env) || selectedBlood);
+  const exe = (requestedHeadless && !selectedBlood && headlessExecutable(selectedHeadless, headlessCache, available, env, platform))
+    || executable(selected, available, extra, env, platform);
+  const blood = selectedBlood || isBlood(exe);
+  return { executable: exe, engine: browserEngine(exe), headless: requestedHeadless || blood, blood };
+}
+
+export function launchBrowser(profile, logFd, headless, env = process.env, spawnProcess = spawn, platform = process.platform, io = {}) {
+  const target = resolveLaunch(headless, env, platform, io);
+  const args = browserArgs(profile, target.headless, env, target.headless && !target.blood ? majorVersion(target.executable, platform) : null, target.blood);
+  return spawnProcess(target.executable, args, { env, detached: true, stdio: ['ignore', 'ignore', logFd], windowsHide: target.headless || target.blood });
 }
 
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
@@ -170,20 +226,79 @@ async function browserOn(active) {
   return info?.webSocketDebuggerUrl?.endsWith(port.path) ? { endpoint, ws: info.webSocketDebuggerUrl } : null;
 }
 
+function canonicalPath(path, platform = process.platform) {
+  if (!path) return '';
+  let normalized = path;
+  if (platform === process.platform) {
+    try { normalized = realpathSync.native(path); } catch { normalized = resolve(path); }
+  } else {
+    normalized = (platform === 'win32' ? win32 : posix).resolve(path);
+  }
+  return platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function assertCompatibleRunning(saved, target, env, platform) {
+  const mismatches = [];
+  const requestedProfile = env.PI_BROWSER_HARNESS_PROFILE || undefined;
+  const explicitExecutable = Boolean(env.PI_BROWSER_HARNESS_EXECUTABLE || (target.headless && env.PI_BROWSER_HARNESS_HEADLESS_EXECUTABLE));
+  if (saved.executable) {
+    if (target.executable && canonicalPath(saved.executable, platform) !== canonicalPath(target.executable, platform)) {
+      mismatches.push('executable');
+    } else if (saved.engine && target.engine && saved.engine !== target.engine) {
+      mismatches.push('engine');
+    }
+  } else if (explicitExecutable) {
+    mismatches.push('executable');
+  }
+  if (requestedProfile && saved.profile && canonicalPath(requestedProfile, platform) !== canonicalPath(saved.profile, platform)) {
+    mismatches.push('profile');
+  }
+  if (saved.headless !== undefined && saved.headless !== target.headless) {
+    mismatches.push('headless');
+  }
+  if (!mismatches.length) return;
+  const runningSummary = `engine=${saved.engine ?? 'unknown'}, executable=${saved.executable ?? 'unknown'}, profile=${saved.profile ?? 'unknown'}, headless=${saved.headless ?? 'unknown'}`;
+  const requestedSummary = `engine=${target.engine ?? 'unknown'}, executable=${target.executable ?? 'unknown'}, profile=${requestedProfile ?? saved.profile ?? '(auto)'}, headless=${target.headless}`;
+  throw new Error(`Browser launch mismatch (${mismatches.join(', ')}): running (${runningSummary}) differs from requested (${requestedSummary}). Run "npm run browser -- stop" first, or set a separate PI_BROWSER_HARNESS_HOME.`);
+}
+
+function targetForStart(headless, env, platform, launch, resolveTarget) {
+  if (resolveTarget) return resolveTarget(headless, env, platform);
+  const explicit = Boolean(env.PI_BROWSER_HARNESS_EXECUTABLE || env.PI_BROWSER_HARNESS_HEADLESS_EXECUTABLE);
+  try {
+    return resolveLaunch(headless, env, platform);
+  } catch (error) {
+    if (launch !== launchBrowser && !explicit) {
+      return { executable: null, engine: 'chromium', headless: Boolean(headless || noDisplay(platform, env)), blood: false };
+    }
+    throw error;
+  }
+}
+
 /**
  * `io` is the test seam: `dir` holds the record and the profile, `launch` starts the process (it may be async),
  * `readyMs` bounds the wait for its debugging port, `kill` ends the launched tree when that wait fails and
  * `confirmMs` bounds the wait for that tree to be gone.
  */
 export async function start(headless, io = {}) {
-  headless ||= noDisplay();
   // external: A cold Chromium launch can take over 15 seconds to write DevToolsActivePort.
-  const { dir = home, launch = launchBrowser, readyMs = 45000, kill = killTree, confirmMs = 2000, env = process.env } = io;
+  const { dir = home, launch = launchBrowser, readyMs = 45000, kill = killTree, confirmMs = 2000, env = process.env, platform = process.platform, resolveTarget } = io;
+  const effectiveHeadless = Boolean(headless || noDisplay(platform, env));
+  const target = targetForStart(effectiveHeadless, env, platform, launch, resolveTarget);
+  const metadata = { executable: target.executable, engine: target.engine, headless: target.headless };
   const file = join(dir, 'browser.json');
   const { saved, current, gone } = await recordedBrowser(file);
   if (saved && !gone) {
     if (current.webSocketDebuggerUrl !== saved.ws) throw new Error('Browser identity mismatch; refused to reuse. Inspect browser.json without killing other processes.');
-    return { status: 'running', endpoint: saved.endpoint, profile: saved.profile };
+    assertCompatibleRunning(saved, target, env, platform);
+    return {
+      status: 'running',
+      endpoint: saved.endpoint,
+      profile: saved.profile,
+      ...(saved.executable !== undefined ? { executable: saved.executable } : {}),
+      ...(saved.engine !== undefined ? { engine: saved.engine } : {}),
+      ...(saved.headless !== undefined ? { headless: saved.headless } : {}),
+    };
   }
   mkdirSync(dir, { recursive: true });
   const { mkdtempSync, rmSync } = await import('node:fs');
@@ -192,14 +307,14 @@ export async function start(headless, io = {}) {
   const active = join(profile, 'DevToolsActivePort');
   const live = await browserOn(active);
   if (live) {
-    writeFileSync(file, JSON.stringify({ ...live, profile }, null, 2));
-    return { status: 'running', endpoint: live.endpoint, profile };
+    writeFileSync(file, JSON.stringify({ ...live, profile, ...metadata }, null, 2));
+    return { status: 'running', endpoint: live.endpoint, profile, ...metadata };
   }
   rmSync(active, { force: true });
   const log = join(profile, 'browser.log');
   const logFd = openSync(log, 'a');
   let child;
-  try { child = await launch(profile, logFd, headless, env); }
+  try { child = await launch(profile, logFd, target.headless, env); }
   finally { closeSync(logFd); }
   let failure;
   child.once('error', error => { failure = error; });
@@ -216,8 +331,8 @@ export async function start(headless, io = {}) {
         let info;
         try { info = await waitForVersion(endpoint, path, version, delay, deadline); }
         catch (error) { throw new Error(error.message + '; own browser log: ' + log); }
-        writeFileSync(file, JSON.stringify({ endpoint, ws: info.webSocketDebuggerUrl, profile, pid: child.pid }, null, 2));
-        return { status: 'started', endpoint, profile, configure: 'browser_harness open uses this recorded endpoint by default; pass endpoint or set PI_BROWSER_HARNESS_CDP_URL only to override.' };
+        writeFileSync(file, JSON.stringify({ endpoint, ws: info.webSocketDebuggerUrl, profile, pid: child.pid, ...metadata }, null, 2));
+        return { status: 'started', endpoint, profile, ...metadata, configure: 'browser_harness open uses this recorded endpoint by default; pass endpoint or set PI_BROWSER_HARNESS_CDP_URL only to override.' };
       }
       await delay(150);
     }
@@ -229,7 +344,7 @@ export async function start(headless, io = {}) {
   }
 }
 // external: A child process inherits every token in the Pi environment, and this one renders untrusted pages: it gets only what Chromium reads.
-const BROWSER_ENV = /^(PATH|HOME|TMPDIR|LANG|LANGUAGE|LC_\w+|TZ|LD_LIBRARY_PATH|DISPLAY|XAUTHORITY|WAYLAND_DISPLAY|XDG_\w+|DBUS_SESSION_BUS_ADDRESS|DESKTOP_SESSION|GNOME_\w+|KDE_\w+|\w+_PROXY|PI_BROWSER_HARNESS_\w+)$/i;
+const BROWSER_ENV = /^(PATH|PATHEXT|HOME|TMPDIR|LANG|LANGUAGE|LC_\w+|TZ|LD_LIBRARY_PATH|DISPLAY|XAUTHORITY|WAYLAND_DISPLAY|XDG_\w+|DBUS_SESSION_BUS_ADDRESS|DESKTOP_SESSION|GNOME_\w+|KDE_\w+|\w+_PROXY|PI_BROWSER_HARNESS_\w+)$/i;
 let starting;
 /** The start of a browser_harness `open`: all sessions of this process that open at the same time wait for one start. */
 export function startShared() {
