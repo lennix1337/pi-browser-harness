@@ -3,11 +3,17 @@ dialog policy and event routing. No browser: browser_harness.helpers is replaced
 import contextlib
 import gc
 import importlib.util
+import json
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
 import unittest
+import urllib.request
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1926,13 +1932,20 @@ class VisibleTextMatcher(unittest.TestCase):
     def test_tab_ax_helpers_visible_text_wraps_strings_only(self):
         helper = repl._TabAxHelpers(cdp=lambda *a, **kw: {})
         self.addCleanup(helper.close)
-        with patch.object(repl.ax.AxHelpers, "_visible_text", return_value="hello world"):
+        with patch.object(helper, "_evaluate", return_value="hello world") as mock_eval:
             wrapped = helper._visible_text()
             self.assertIsInstance(wrapped, repl._VisibleTextMatcher)
             self.assertTrue("hello" in wrapped)
             self.assertFalse("missing" in wrapped)
-        with patch.object(repl.ax.AxHelpers, "_visible_text", return_value=None):
+            mock_eval.assert_called_once_with(repl._VISIBLE_JS)
+        with patch.object(helper, "_evaluate", return_value="frame text") as mock_eval:
+            wrapped = helper._visible_text(session_id="sid-1", timeout_s=2.5)
+            self.assertIsInstance(wrapped, repl._VisibleTextMatcher)
+            self.assertTrue("frame text" in wrapped)
+            mock_eval.assert_called_once_with(repl._VISIBLE_JS, session_id="sid-1", timeout_s=2.5)
+        with patch.object(helper, "_evaluate", return_value=None) as mock_eval:
             self.assertIsNone(helper._visible_text())
+            mock_eval.assert_called_once_with(repl._VISIBLE_JS)
 
     def _make_state_helper(self, nodes, visible_text, use_matcher=True):
         helper = repl._TabAxHelpers(cdp=lambda *a, **kw: {}, log=lambda *a, **kw: None)
@@ -2005,6 +2018,310 @@ class VisibleTextMatcher(unittest.TestCase):
                 t_large = measure(large_helper)
                 # 8x node count: O(N) grows ~8x while O(N^2) grows ~64x.
                 self.assertLess(t_large, max(t_small * 24, 0.25))
+
+
+def _find_chrome_executable():
+    candidates = [
+        os.environ.get("PI_BROWSER_HARNESS_EXECUTABLE"),
+        shutil.which("google-chrome"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+class VisibleJsBrowserTests(unittest.TestCase):
+    """Browser equivalence and pruning regression tests for repl._VISIBLE_JS vs ax.VISIBLE_JS."""
+
+    @classmethod
+    def setUpClass(cls):
+        chrome = _find_chrome_executable()
+        if not chrome:
+            raise unittest.SkipTest("Chrome executable not found")
+        from websockets.sync.client import connect
+
+        cls._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        args = [
+            chrome,
+            "--headless=new",
+            "--disable-gpu",
+            "--remote-debugging-port=0",
+            f"--user-data-dir={cls._tmpdir.name}",
+            "about:blank",
+        ]
+        if os.name != "nt":
+            args.insert(2, "--no-sandbox")
+        cls._proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        port = None
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            line = cls._proc.stderr.readline()
+            if not line:
+                break
+            if "DevTools listening on" in line:
+                ws_url = line.split("DevTools listening on ", 1)[1].strip()
+                port = ws_url.split(":", 2)[2].split("/", 1)[0]
+                break
+        if not port:
+            cls._proc.terminate()
+            cls._proc.wait(timeout=5)
+            cls._tmpdir.cleanup()
+            raise RuntimeError("Failed to start headless Chrome for VisibleJsBrowserTests")
+
+        targets = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=5).read())
+        page = next(t for t in targets if t.get("type") == "page")
+        cls._ws = connect(page["webSocketDebuggerUrl"])
+        cls._msg_id = 0
+        cls._cdp("Page.enable")
+        cls._frame_id = cls._cdp("Page.getFrameTree")["frameTree"]["frame"]["id"]
+
+    @classmethod
+    def tearDownClass(cls):
+        ws = getattr(cls, "_ws", None)
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                ws.close()
+        proc = getattr(cls, "_proc", None)
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+                proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(Exception):
+                        stream.close()
+        tmpdir = getattr(cls, "_tmpdir", None)
+        if tmpdir is not None:
+            tmpdir.cleanup()
+
+    @classmethod
+    def _cdp(cls, method, **params):
+        cls._msg_id += 1
+        mid = cls._msg_id
+        cls._ws.send(json.dumps({"id": mid, "method": method, "params": params}))
+        while True:
+            msg = json.loads(cls._ws.recv())
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP error for {method}: {msg['error']}")
+                return msg.get("result", {})
+
+    @classmethod
+    def _eval(cls, expression):
+        res = cls._cdp("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True)
+        if res.get("exceptionDetails"):
+            raise RuntimeError(str(res["exceptionDetails"]))
+        return (res.get("result") or {}).get("value")
+
+    @classmethod
+    def _set_html(cls, html):
+        cls._cdp("Page.setDocumentContent", frameId=cls._frame_id, html=html)
+        # Wait for any srcdoc iframes to finish loading.
+        for _ in range(50):
+            ready = cls._eval(
+                "(() => Array.from(document.querySelectorAll('iframe'))"
+                ".every(f => f.contentDocument && f.contentDocument.readyState === 'complete'))()"
+            )
+            if ready:
+                break
+            time.sleep(0.02)
+
+    def test_visible_js_matches_upstream_across_visibility_edge_cases(self):
+        html = """<!doctype html>
+<html>
+<head>
+  <title>Page Title Hidden</title>
+  <style>.hidden { content: "hidden style payload"; }</style>
+</head>
+<body>
+  <p>  Hello   WORLD  </p>
+  <script>window.__ignored = "hidden script payload";</script>
+  <noscript>hidden noscript payload</noscript>
+  <template><p>hidden template payload</p></template>
+
+  <div style="display:none">
+    <p>display none hidden</p>
+    <div><span>nested display none</span></div>
+  </div>
+
+  <div style="opacity:0">
+    <p>opacity zero hidden</p>
+    <span style="opacity:1">nested opacity one still hidden</span>
+  </div>
+
+  <div style="content-visibility:hidden">
+    <p>content visibility hidden child</p>
+  </div>
+
+  <div style="display:contents">
+    <span>display contents visible</span>
+    <div style="display:contents"><em>nested contents visible</em></div>
+  </div>
+
+  <div style="visibility:hidden">
+    visibility hidden parent
+    <span style="visibility:visible">visibility visible child</span>
+    <span style="display:contents">contents under hidden</span>
+  </div>
+
+  <div id="shadow-host"></div>
+  <div id="contents-shadow-host" style="display:contents"></div>
+
+  <iframe id="same-origin-frame" srcdoc='
+    <!doctype html><html><body>
+      <script>window.__f = "iframe hidden script";</script>
+      <p>iframe visible text</p>
+      <p style="display:none">iframe hidden none</p>
+      <p style="opacity:0">iframe hidden opacity</p>
+      <div style="display:contents"><span>iframe contents visible</span></div>
+      <div style="visibility:hidden">
+        iframe vh parent
+        <span style="visibility:visible">iframe vv child</span>
+      </div>
+    </body></html>
+  '></iframe>
+
+  <script>
+    const sr = document.getElementById('shadow-host').attachShadow({mode: 'open'});
+    sr.innerHTML = `
+      <style>.s { color: red; }</style>
+      <p>shadow visible text</p>
+      <p style="display:none">shadow hidden none</p>
+      <p style="opacity:0">shadow hidden opacity</p>
+      <div style="display:contents"><span>shadow contents visible</span></div>
+      <div style="visibility:hidden">
+        shadow vh parent
+        <span style="visibility:visible">shadow vv child</span>
+      </div>
+    `;
+    const csr = document.getElementById('contents-shadow-host').attachShadow({mode: 'open'});
+    csr.innerHTML = '<p>contents host shadow visible</p>';
+  </script>
+</body>
+</html>"""
+        self._set_html(html)
+        expected = self._eval(f"({repl.ax.VISIBLE_JS})()")
+        actual = self._eval(f"({repl._VISIBLE_JS})()")
+        self.assertEqual(actual, expected)
+
+        for visible in (
+            "hello world",
+            "display contents visible",
+            "nested contents visible",
+            "visibility visible child",
+            "shadow visible text",
+            "shadow contents visible",
+            "shadow vv child",
+            "contents host shadow visible",
+            "iframe visible text",
+            "iframe contents visible",
+            "iframe vv child",
+        ):
+            self.assertIn(visible, actual)
+
+        for hidden in (
+            "hidden style payload",
+            "hidden script payload",
+            "hidden noscript payload",
+            "hidden template payload",
+            "display none hidden",
+            "nested display none",
+            "opacity zero hidden",
+            "nested opacity one still hidden",
+            "content visibility hidden child",
+            "visibility hidden parent",
+            "contents under hidden",
+            "shadow hidden none",
+            "shadow hidden opacity",
+            "shadow vh parent",
+            "iframe hidden script",
+            "iframe hidden none",
+            "iframe hidden opacity",
+            "iframe vh parent",
+        ):
+            self.assertNotIn(hidden, actual)
+
+    def test_visible_js_prunes_hidden_subtrees_and_skips_get_computed_style(self):
+        big_script = "const s = '" + ("x" * 60_000) + "';"
+        big_style = ".unused { content: '" + ("y" * 60_000) + "'; }"
+        html = f"""<!doctype html>
+<html>
+<head><style>{big_style}</style></head>
+<body>
+  <script>{big_script}</script>
+  <div id="hidden-none" style="display:none"></div>
+  <div id="hidden-op0" style="opacity:0"></div>
+  <div id="contents-wrap" style="display:contents"><span class="vis">contents visible</span></div>
+  <div id="vh-wrap" style="visibility:hidden">vh hidden<span class="vis" style="visibility:visible">vh visible</span></div>
+  <div id="visible-list"></div>
+  <script>
+    const hiddenNone = document.getElementById('hidden-none');
+    const hiddenOp0 = document.getElementById('hidden-op0');
+    const visibleList = document.getElementById('visible-list');
+    let fragNone = document.createDocumentFragment();
+    let fragOp0 = document.createDocumentFragment();
+    let fragVis = document.createDocumentFragment();
+    for (let i = 0; i < 2500; i++) {{
+      const a = document.createElement('div');
+      a.className = 'pruned-none';
+      a.textContent = 'hidden none item ' + i;
+      fragNone.appendChild(a);
+      const b = document.createElement('div');
+      b.className = 'pruned-op0';
+      b.textContent = 'hidden op0 item ' + i;
+      fragOp0.appendChild(b);
+    }}
+    for (let i = 0; i < 500; i++) {{
+      const p = document.createElement('p');
+      p.className = 'vis';
+      p.textContent = 'visible item ' + i;
+      fragVis.appendChild(p);
+    }}
+    hiddenNone.appendChild(fragNone);
+    hiddenOp0.appendChild(fragOp0);
+    visibleList.appendChild(fragVis);
+  </script>
+</body>
+</html>"""
+        self._set_html(html)
+
+        measure_js = """(fn) => {
+          const orig = window.getComputedStyle;
+          let totalCalls = 0;
+          let visibleCalls = 0;
+          let prunedDescendantCalls = 0;
+          window.getComputedStyle = function(el, pseudo) {
+            totalCalls++;
+            if (el && el.classList) {
+              if (el.classList.contains('vis')) visibleCalls++;
+              if (el.classList.contains('pruned-none') || el.classList.contains('pruned-op0')) prunedDescendantCalls++;
+            }
+            return orig.call(this, el, pseudo);
+          };
+          try {
+            const t0 = performance.now();
+            const text = fn();
+            const ms = performance.now() - t0;
+            return {text, ms, totalCalls, visibleCalls, prunedDescendantCalls};
+          } finally {
+            window.getComputedStyle = orig;
+          }
+        }"""
+
+        old = self._eval(f"({measure_js})({repl.ax.VISIBLE_JS})")
+        new = self._eval(f"({measure_js})({repl._VISIBLE_JS})")
+
+        self.assertEqual(new["text"], old["text"])
+        self.assertEqual(new["visibleCalls"], 0)
+        self.assertEqual(new["prunedDescendantCalls"], 0)
+        self.assertGreaterEqual(old["totalCalls"], 5000)
+        self.assertLess(new["totalCalls"], 10)
 
 
 class EffectTracking(unittest.TestCase):
