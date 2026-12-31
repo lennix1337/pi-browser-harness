@@ -372,17 +372,6 @@ def _read_raw_storage_entries_with_meta(
     return entries, total_count, clipped_count
 
 
-def _read_raw_storage_entries(tab, storage_name, max_items=MAX_STORAGE_ITEMS, value_limit=MAX_STORAGE_VALUE_LEN, total_limit=MAX_STORAGE_TOTAL_CHARS):
-    entries, _, _ = _read_raw_storage_entries_with_meta(
-        tab,
-        storage_name,
-        max_items=max_items,
-        value_limit=value_limit,
-        total_limit=total_limit,
-    )
-    return entries
-
-
 def read_storage(tab, storage_name, key=None, redact=None, include_meta=False):
     """Read web storage (localStorage or sessionStorage) for the active origin."""
     helper_name = "local_storage" if storage_name == "localStorage" else "session_storage"
