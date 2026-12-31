@@ -623,6 +623,33 @@ def validate_screenshot_args(
     }
 
 
+def validate_scroll_args(dy=0, dx=0, id=None, selector=None, x=None, y=None):
+    for name, value in (("dy", dy), ("dx", dx)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"scroll({name}=...) must be a finite number")
+    if id is not None and (isinstance(id, bool) or not isinstance(id, int) or id < 1):
+        raise ValueError("scroll(id=...) must be a positive integer")
+    if selector is not None and (not isinstance(selector, str) or not selector.strip() or len(selector) > SELECTOR_MAX):
+        raise ValueError(f"scroll(selector=...) must be a non-empty string up to {SELECTOR_MAX} characters")
+    if (x is None) != (y is None):
+        raise ValueError("scroll() requires both x and y when scrolling at coordinates")
+    if x is not None:
+        for name, value in (("x", x), ("y", y)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"scroll({name}=...) must be a finite number")
+    targets = sum(bool(flag) for flag in (id is not None, selector is not None, x is not None))
+    if targets > 1:
+        raise ValueError("scroll() accepts at most one of id, selector, or (x, y)")
+    return {
+        "dy": float(dy),
+        "dx": float(dx),
+        "id": id,
+        "selector": selector,
+        "x": float(x) if x is not None else None,
+        "y": float(y) if y is not None else None,
+    }
+
+
 def validate_pdf_args(
     landscape=False,
     display_header_footer=False,
@@ -3106,10 +3133,55 @@ class Tab:
             print(f"[ok] press {key}")
             return ax.Printed(key)
 
-        def scroll(dy=0, dx=0):
-            tab.cdp("Runtime.evaluate", expression=f"window.scrollBy({float(dx)},{float(dy)})", returnByValue=True)
+        def scroll(dy=0, dx=0, id=None, selector=None, x=None, y=None):
+            opts = validate_scroll_args(dy=dy, dx=dx, id=id, selector=selector, x=x, y=y)
+            fdy, fdx = opts["dy"], opts["dx"]
+            if id is not None or selector is not None:
+                if fdx == 0.0 and fdy == 0.0:
+                    tab._scroll_into_view(id=id, selector=selector)
+                    tab._acted()
+                    label = f"[{id}]" if id is not None else f"selector={selector!r}"
+                    print(f"[ok] scroll into view {label}")
+                    return ax.Printed("scroll")
+                is_child = id is not None and tab._resolve_node(id)[0] != tab.session
+                vx, vy, vw, vh = tab._element_box(id=id, selector=selector, viewport=True, helper_name="scroll")
+                px, py = vx + vw / 2.0, vy + vh / 2.0
+                if is_child:
+                    with contextlib.suppress(Exception):
+                        tab.cdp("Input.dispatchMouseEvent", type="mouseMoved", x=px, y=py, _response_timeout=2)
+                tab.cdp("Input.dispatchMouseEvent", type="mouseWheel", x=px, y=py, deltaX=fdx, deltaY=fdy)
+                tab._acted()
+                label = f"[{id}]" if id is not None else f"selector={selector!r}"
+                print(f"[ok] scroll {label} at ({px:g}, {py:g}) dx={dx} dy={dy}")
+                return ax.Printed("scroll")
+            if opts["x"] is not None:
+                px, py = opts["x"], opts["y"]
+                tab.cdp("Input.dispatchMouseEvent", type="mouseWheel", x=px, y=py, deltaX=fdx, deltaY=fdy)
+                tab._acted()
+                print(f"[ok] scroll at ({px:g}, {py:g}) dx={dx} dy={dy}")
+                return ax.Printed("scroll")
+            expr = f"(() => {{ const bx = window.scrollX, by = window.scrollY; window.scrollBy({fdx},{fdy}); return [bx, by, window.scrollX, window.scrollY]; }})()"
+            result = tab.cdp("Runtime.evaluate", expression=expr, returnByValue=True)
+            details = result.get("exceptionDetails") if isinstance(result, dict) else None
+            if details:
+                raise RuntimeError((details.get("exception") or {}).get("description") or details.get("text", "exception"))
             tab._acted()
-            print(f"[ok] scroll dx={dx} dy={dy}")
+            pos = ((result or {}).get("result") or {}).get("value") if isinstance(result, dict) else None
+            if isinstance(pos, list) and len(pos) == 4 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in pos):
+                bx, by, ax_, ay_ = pos
+                moved_x, moved_y = ax_ - bx, ay_ - by
+                if (fdx != 0.0 or fdy != 0.0) and moved_x == 0 and moved_y == 0:
+                    print(
+                        f"[ok] scroll dx={dx} dy={dy} (window did not move; scroll=({ax_:g}, {ay_:g}); "
+                        "page may be at its scroll boundary or inside a scrollable container — "
+                        "try scroll(dy, id=...) or scroll(dy, selector=...))"
+                    )
+                elif fdx == 0.0 and fdy == 0.0:
+                    print(f"[ok] scroll dx={dx} dy={dy} (scroll=({ax_:g}, {ay_:g}))")
+                else:
+                    print(f"[ok] scroll dx={dx} dy={dy} (moved dx={moved_x:g} dy={moved_y:g}, scroll=({ax_:g}, {ay_:g}))")
+            else:
+                print(f"[ok] scroll dx={dx} dy={dy}")
             return ax.Printed("scroll")
 
         def upload(id, *paths):
@@ -3854,14 +3926,27 @@ class Tab:
                 failure = error
         return self._finish("error", self._describe(failure)) if failure else self._finish("ok", state_url=state_url)
 
-    def _element_box(self, id=None, selector=None):
-        """The page rectangle the screen shows for the element: its content quads, limited to the visible area."""
-        detached_msg = (
-            f"Element [{id}] is detached or could not be resolved; run state() for a fresh ID, or use screenshot(full=True)"
-            if id is not None
-            else f"Element matching selector: {selector} is detached; retry or run state() to inspect the page"
-        )
-        hidden_msg = "Target is hidden or has zero size"
+    def _resolve_element_object(self, id=None, selector=None, *, helper_name="screenshot"):
+        if helper_name == "screenshot":
+            detached_msg = (
+                f"Element [{id}] is detached or could not be resolved; run state() for a fresh ID, or use screenshot(full=True)"
+                if id is not None
+                else f"Element matching selector: {selector} is detached; retry or run state() to inspect the page"
+            )
+            missing_selector_msg = (
+                f"No element matches selector: {selector} (selector searches only the top document; "
+                "run state() and use screenshot(id=...) for elements inside iframes, or screenshot(full=True))"
+            )
+        else:
+            detached_msg = (
+                f"Element [{id}] is detached or could not be resolved; run state() for a fresh ID"
+                if id is not None
+                else f"Element matching selector: {selector} is detached; retry or run state() to inspect the page"
+            )
+            missing_selector_msg = (
+                f"No element matches selector: {selector} (selector searches only the top document; "
+                f"run state() and use {helper_name}(id=...) for elements inside iframes)"
+            )
         target_session = self.session
         if id is not None:
             target_session, backend_id = self._resolve_node(id)
@@ -3883,10 +3968,34 @@ class Tab:
                 raise RuntimeError((details.get("exception") or {}).get("description") or details.get("text", "exception"))
             object_id = (result.get("result") or {}).get("objectId")
             if not object_id:
-                raise RuntimeError(
-                    f"No element matches selector: {selector} (selector searches only the top document; "
-                    "run state() and use screenshot(id=...) for elements inside iframes, or screenshot(full=True))"
-                )
+                raise RuntimeError(missing_selector_msg)
+        return target_session, object_id, detached_msg
+
+    def _scroll_into_view(self, id=None, selector=None):
+        hidden_msg = "Target is hidden or has zero size"
+        target_session, object_id, detached_msg = self._resolve_element_object(id=id, selector=selector, helper_name="scroll")
+        try:
+            self._read("DOM.scrollIntoViewIfNeeded", session_id=target_session, objectId=object_id)
+        except RuntimeError as error:
+            message = str(error)
+            if _CDP_NO_LAYOUT.search(message):
+                raise RuntimeError(hidden_msg) from None
+            if _CDP_DETACHED_NODE.search(message):
+                raise RuntimeError(detached_msg) from None
+            self.effect = True
+            raise
+        except BaseException:
+            self.effect = True
+            raise
+        finally:
+            with contextlib.suppress(Exception):
+                self._read("Runtime.releaseObject", session_id=target_session, objectId=object_id)
+        self._wait_again()
+
+    def _element_box(self, id=None, selector=None, *, viewport=False, helper_name="screenshot"):
+        """The page or viewport rectangle the screen shows for the element: its content quads, limited to the visible area."""
+        hidden_msg = "Target is hidden or has zero size"
+        target_session, object_id, detached_msg = self._resolve_element_object(id=id, selector=selector, helper_name=helper_name)
         try:
             self._read("DOM.scrollIntoViewIfNeeded", session_id=target_session, objectId=object_id)
             quads = self._read("DOM.getContentQuads", session_id=target_session, objectId=object_id).get("quads")
@@ -3909,12 +4018,18 @@ class Tab:
         if target_session != self.session:
             box_left, box_top, box_right, box_bottom = self._translate_box(target_session, box_left, box_top, box_right, box_bottom)
         view = self._read("Page.getLayoutMetrics")["cssVisualViewport"]
-        left, top = max(box_left, view["offsetX"]), max(box_top, view["offsetY"])
-        width = min(box_right, view["offsetX"] + view["clientWidth"]) - left
-        height = min(box_bottom, view["offsetY"] + view["clientHeight"]) - top
+        offset_x = view.get("offsetX") or 0
+        offset_y = view.get("offsetY") or 0
+        left, top = max(box_left, offset_x), max(box_top, offset_y)
+        width = min(box_right, offset_x + view["clientWidth"]) - left
+        height = min(box_bottom, offset_y + view["clientHeight"]) - top
         if width <= 0 or height <= 0:
             raise RuntimeError("Target is outside the visible page")
-        return left - view["offsetX"] + view["pageX"], top - view["offsetY"] + view["pageY"], width, height
+        if viewport:
+            return left - offset_x, top - offset_y, width, height
+        page_x = view.get("pageX") or 0
+        page_y = view.get("pageY") or 0
+        return left - offset_x + page_x, top - offset_y + page_y, width, height
 
     def screenshot(
         self,
