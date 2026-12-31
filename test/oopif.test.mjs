@@ -64,6 +64,18 @@ describe('Transparent OOPIF auto-attach and unified frame routing', () => {
 
     childServer = createServer((req, res) => {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      if (req.url === '/async-wait') {
+        res.end(`<!doctype html>
+<html>
+<body style="margin:10px;font-family:sans-serif;background:#eff6ff">
+  <h2>Async Frame</h2>
+  <p id="async-banner">Iframe initial</p>
+  <button id="show-spinner" onclick="setTimeout(() => { document.getElementById('async-banner').textContent = 'Iframe loading...'; }, 250)">Show Spinner</button>
+  <button id="clear-spinner" onclick="setTimeout(() => { document.getElementById('async-banner').textContent = 'Iframe complete'; }, 250)">Clear Spinner</button>
+</body>
+</html>`);
+        return;
+      }
       res.end(`<!doctype html>
 <html>
 <body style="margin:10px;font-family:sans-serif;background:#f0fdf4">
@@ -86,6 +98,17 @@ describe('Transparent OOPIF auto-attach and unified frame routing', () => {
 
     mainServer = createServer((req, res) => {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      if (req.url === '/async-host') {
+        res.end(`<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Async Wait Host</title></head>
+<body style="margin:16px;font-family:sans-serif">
+  <h1>Async Wait Host</h1>
+  <iframe id="async-frame" src="${childBase}/async-wait" style="width:420px;height:220px;border:2px solid #2563eb"></iframe>
+</body>
+</html>`);
+        return;
+      }
       res.end(`<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>Checkout Host</title></head>
@@ -192,5 +215,35 @@ print(js("(async () => { const i = new Image(); i.src = 'data:image/png;base64,"
     assert.doesNotMatch(afterRemove, /Direct iframe visible copy/);
     assert.doesNotMatch(afterRemove, /Nested visible note/);
     assert.match(afterRemove, /button "Host Action"/);
+  });
+
+  test('visible and wait_for detect text appearing and disappearing inside a cross-origin iframe', async () => {
+    const opened = await controller.execute({ action: 'open', endpoint, url: `${mainBase}/async-host` });
+    assert.equal(opened.isError, false, JSON.stringify(opened.value));
+    const tab = opened.value.tab;
+    tabs.push(tab);
+
+    const listing = await execCell(tab, 'print(state(max=12000))');
+    const showBtnId = nodeId(listing, 'button', 'Show Spinner');
+    const clearBtnId = nodeId(listing, 'button', 'Clear Spinner');
+    assert.ok(showBtnId && clearBtnId, listing);
+
+    const initialCheck = await execCell(
+      tab,
+      'assert visible("Iframe initial") is True\nassert visible("Iframe loading...") is False\nassert visible("Iframe complete") is False\n"ok"',
+    );
+    assert.match(initialCheck, /'ok'/);
+
+    const appearCheck = await execCell(
+      tab,
+      `click(${showBtnId})\nassert wait_for("Iframe loading...", timeout=5) is True\nassert visible("Iframe loading...") is True\n"appeared"`,
+    );
+    assert.match(appearCheck, /'appeared'/);
+
+    const disappearCheck = await execCell(
+      tab,
+      `click(${clearBtnId})\nassert wait_for("Iframe loading...", timeout=5, gone=True) is True\nassert wait_for("Iframe complete", timeout=5) is True\nassert visible("Iframe loading...") is False\nassert visible("Iframe complete") is True\n"gone"`,
+    );
+    assert.match(disappearCheck, /'gone'/);
   });
 });
