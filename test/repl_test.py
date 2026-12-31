@@ -3431,5 +3431,226 @@ class PermissionsTest(unittest.TestCase):
         self.assertIn("isolatedContext", res["output"])
 
 
+class ScrollHelper(unittest.TestCase):
+    def _make_real_ax_tab(self):
+        harness = Harness(self)
+        router = repl.Router(min_interval=0)
+        tab = repl.Tab(router, ENDPOINT, "owned-target", "owned-session")
+        self.addCleanup(tab.close)
+        return harness, router, tab
+
+    def test_window_scroll_reports_actual_movement_and_preserves_positional_api(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["Runtime.evaluate"] = {"result": {"value": [0, 100, 100, 600]}}
+        res = tab.run("out = scroll(500, 100)\nprint(type(out).__name__, str(out))")
+        self.assertEqual(res["status"], "ok", res)
+        self.assertTrue(tab.effect)
+        self.assertIn("[ok] scroll dx=100 dy=500 (moved dx=100 dy=500, scroll=(100, 600))", res["output"])
+        self.assertIn("Printed scroll", res["output"])
+        eval_calls = [p for m, s, p in harness.calls if m == "Runtime.evaluate" and s == "owned-session"]
+        self.assertTrue(any("window.scrollBy(100.0,500.0)" in p["expression"] for p in eval_calls))
+
+    def test_window_scroll_reports_zero_movement_non_fatally_with_hint(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["Runtime.evaluate"] = {"result": {"value": [0, 0, 0, 0]}}
+        res = tab.run("scroll(500)")
+        self.assertEqual(res["status"], "ok", res)
+        self.assertTrue(tab.effect)
+        self.assertIn("window did not move", res["output"])
+        self.assertIn("scroll(dy, id=...)", res["output"])
+        self.assertIn("scroll(dy, selector=...)", res["output"])
+
+    def test_scroll_into_view_by_id_and_selector_on_main_frame(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-42"}}
+        res = tab.run("scroll(id=42)")
+        self.assertEqual(res["status"], "ok", res)
+        self.assertIn("[ok] scroll into view [42]", res["output"])
+        self.assertIn(("DOM.resolveNode", "owned-session", {"backendNodeId": 42}), harness.calls)
+        self.assertIn(("DOM.scrollIntoViewIfNeeded", "owned-session", {"objectId": "obj-42"}), harness.calls)
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-42"}), harness.calls)
+        self.assertFalse(any(m == "Input.dispatchMouseEvent" for m, _, _ in harness.calls))
+
+        harness.calls.clear()
+        harness.answers["Runtime.evaluate"] = {"result": {"objectId": "obj-sel"}}
+        res = tab.run('scroll(selector="#footer")')
+        self.assertEqual(res["status"], "ok", res)
+        self.assertIn("[ok] scroll into view selector='#footer'", res["output"])
+        self.assertIn(("DOM.scrollIntoViewIfNeeded", "owned-session", {"objectId": "obj-sel"}), harness.calls)
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-sel"}), harness.calls)
+        self.assertFalse(any(m == "Input.dispatchMouseEvent" for m, _, _ in harness.calls))
+
+    def test_scroll_into_view_across_cross_origin_iframe(self):
+        harness, router, tab = self._make_real_ax_tab()
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": "owned-session",
+            "params": {"sessionId": "child-1", "targetInfo": {"targetId": "frame-1", "type": "iframe", "url": "https://pay.test/"}},
+        })
+        router.pump()
+        tab.ax._node_map[1_000_005] = ("child-1", 5)
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            harness.calls.append((method, session_id, params))
+            if method == "DOM.getFrameOwner":
+                return {"backendNodeId": 77}
+            if method == "DOM.getBoxModel":
+                return {"model": {"content": [100, 200, 400, 200, 400, 500, 100, 500]}}
+            if method == "DOM.resolveNode":
+                return {"object": {"objectId": f"obj-{session_id}-{params.get('backendNodeId')}"}}
+            return {}
+
+        harness.cdp = fake_cdp
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            tab._scroll_into_view(id=1_000_005)
+        self.assertIn(("DOM.scrollIntoViewIfNeeded", "owned-session", {"backendNodeId": 77}), harness.calls)
+        self.assertIn(("DOM.resolveNode", "child-1", {"backendNodeId": 5}), harness.calls)
+        self.assertIn(("DOM.scrollIntoViewIfNeeded", "child-1", {"objectId": "obj-child-1-5"}), harness.calls)
+        self.assertIn(("Runtime.releaseObject", "child-1", {"objectId": "obj-child-1-5"}), harness.calls)
+
+    def test_scroll_wheel_dispatches_native_mouse_wheel_at_viewport_coordinates(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-10"}}
+        harness.answers["DOM.getContentQuads"] = {"quads": [[100, 500, 400, 500, 400, 900, 100, 900]]}
+        harness.answers["Page.getLayoutMetrics"] = {
+            "cssVisualViewport": {"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 1000, "clientWidth": 800, "clientHeight": 600}
+        }
+        res = tab.run("scroll(300, 50, id=10)")
+        self.assertEqual(res["status"], "ok", res)
+        wheel_calls = [p for m, s, p in harness.calls if m == "Input.dispatchMouseEvent" and s == "owned-session"]
+        self.assertEqual(
+            wheel_calls,
+            [{"type": "mouseWheel", "x": 250.0, "y": 550.0, "deltaX": 50.0, "deltaY": 300.0}],
+        )
+
+        harness.calls.clear()
+        harness.answers["Runtime.evaluate"] = {"result": {"objectId": "obj-box"}}
+        harness.answers["DOM.getContentQuads"] = {"quads": [[20, 40, 220, 40, 220, 240, 20, 240]]}
+        res = tab.run('scroll(240, selector=".scroller")')
+        self.assertEqual(res["status"], "ok", res)
+        wheel_calls = [p for m, s, p in harness.calls if m == "Input.dispatchMouseEvent" and s == "owned-session"]
+        self.assertEqual(
+            wheel_calls,
+            [{"type": "mouseWheel", "x": 120.0, "y": 140.0, "deltaX": 0.0, "deltaY": 240.0}],
+        )
+
+        harness.calls.clear()
+        res = tab.run("scroll(180, -30, x=320, y=240)")
+        self.assertEqual(res["status"], "ok", res)
+        wheel_calls = [p for m, s, p in harness.calls if m == "Input.dispatchMouseEvent" and s == "owned-session"]
+        self.assertEqual(
+            wheel_calls,
+            [{"type": "mouseWheel", "x": 320.0, "y": 240.0, "deltaX": -30.0, "deltaY": 180.0}],
+        )
+
+    def test_scroll_wheel_on_child_frame_moves_pointer_then_dispatches_wheel_on_main_session(self):
+        harness, router, tab = self._make_real_ax_tab()
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": "owned-session",
+            "params": {"sessionId": "child-1", "targetInfo": {"targetId": "frame-1", "type": "iframe", "url": "https://pay.test/"}},
+        })
+        router.pump()
+        tab.ax._node_map[1_000_005] = ("child-1", 5)
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            harness.calls.append((method, session_id, params))
+            if method == "DOM.getFrameOwner":
+                return {"backendNodeId": 77}
+            if method == "DOM.getBoxModel":
+                return {"model": {"content": [100, 200, 400, 200, 400, 500, 100, 500]}}
+            if method == "Runtime.evaluate":
+                if params.get("expression") == "[innerWidth, innerHeight]":
+                    return {"result": {"value": [300, 300]}}
+                return {"result": {"value": None}}
+            if method == "DOM.resolveNode":
+                return {"object": {"objectId": f"obj-{session_id}-{params.get('backendNodeId')}"}}
+            if method == "DOM.getContentQuads":
+                return {"quads": [[10, 20, 60, 20, 60, 50, 10, 50]]}
+            if method == "Page.getLayoutMetrics":
+                return {"cssVisualViewport": {"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 500, "clientWidth": 800, "clientHeight": 600}}
+            return {}
+
+        harness.cdp = fake_cdp
+        tab.ax.state = lambda max=3000: ""
+        tab.ax.settle = lambda *a, **k: None
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            res = tab.run("scroll(200, id=1000005)")
+        self.assertEqual(res["status"], "ok", res)
+        mouse_calls = [(s, p) for m, s, p in harness.calls if m == "Input.dispatchMouseEvent"]
+        self.assertEqual(
+            mouse_calls,
+            [
+                ("owned-session", {"type": "mouseMoved", "x": 135.0, "y": 235.0}),
+                ("owned-session", {"type": "mouseWheel", "x": 135.0, "y": 235.0, "deltaX": 0.0, "deltaY": 200.0}),
+            ],
+        )
+
+    def test_scroll_reports_detached_hidden_and_missing_elements(self):
+        harness, _, tab = make_tab(self)
+        harness.answers["DOM.resolveNode"] = {"object": {}}
+        res = tab.run("scroll(id=99)")
+        self.assertEqual(res["status"], "error")
+        self.assertRegex(res["error"], r"Element \[99\].*detached.*state\(\)")
+
+        harness.fail["DOM.resolveNode"] = "{'code': -32000, 'message': 'No node with given id found'}"
+        res = tab.run("scroll(id=99)")
+        self.assertEqual(res["status"], "error")
+        self.assertRegex(res["error"], r"Element \[99\].*detached.*state\(\)")
+        harness.fail.pop("DOM.resolveNode")
+
+        harness.answers["DOM.resolveNode"] = {"object": {"objectId": "obj-h"}}
+        harness.fail["DOM.scrollIntoViewIfNeeded"] = "{'code': -32000, 'message': 'Node does not have a layout object'}"
+        harness.calls.clear()
+        res = tab.run("scroll(id=99)")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("hidden or has zero size", res["error"])
+        self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-h"}), harness.calls)
+
+        harness.fail["DOM.scrollIntoViewIfNeeded"] = "{'code': -32000, 'message': 'Node is detached from document'}"
+        res = tab.run("scroll(id=99)")
+        self.assertEqual(res["status"], "error")
+        self.assertRegex(res["error"], r"Element \[99\].*detached.*state\(\)")
+        harness.fail.clear()
+
+        harness.answers["Runtime.evaluate"] = {"result": {"type": "object", "subtype": "null", "value": None}}
+        res = tab.run('scroll(selector=".missing")')
+        self.assertEqual(res["status"], "error")
+        self.assertIn("No element matches selector: .missing", res["error"])
+        self.assertIn("scroll(id=...)", res["error"])
+
+    def test_scroll_rejects_invalid_and_conflicting_arguments(self):
+        harness, _, tab = make_tab(self)
+        bad_calls = [
+            "scroll(id=5, selector='#app')",
+            "scroll(id=5, x=10, y=20)",
+            "scroll(selector='#app', x=10, y=20)",
+            "scroll(id=5, selector='#app', x=10, y=20)",
+            "scroll(100, x=10)",
+            "scroll(100, y=20)",
+            "scroll(float('nan'))",
+            "scroll(float('inf'))",
+            "scroll(0, float('-inf'))",
+            "scroll(100, x=float('nan'), y=20)",
+            "scroll(100, x=10, y=float('inf'))",
+            "scroll(True)",
+            "scroll(0, False)",
+            "scroll(100, x=True, y=20)",
+            "scroll(id=0)",
+            "scroll(id=-1)",
+            "scroll(id=True)",
+            "scroll(selector='   ')",
+            "scroll(selector=123)",
+        ]
+        for code in bad_calls:
+            with self.subTest(code=code):
+                harness.calls.clear()
+                res = tab.run(code)
+                self.assertEqual(res["status"], "error")
+                self.assertIn("ValueError", res["error"])
+                non_info = [call for call in harness.calls if call[0] != "Target.getTargetInfo"]
+                self.assertEqual(non_info, [])
+
+
 if __name__ == "__main__":
     unittest.main()
