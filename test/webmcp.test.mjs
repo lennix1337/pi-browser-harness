@@ -145,7 +145,9 @@ describe('WebMCP helpers and state output', () => {
     try { await bridge?.close(); } catch {}
     try { execFileSync(process.execPath, ['scripts/browser.mjs', 'stop'], { encoding: 'utf8', env }); } catch {}
     if (server) await new Promise(resolve => server.close(() => resolve()));
-    if (home) rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+    if (home) {
+      try { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+    }
   });
 
   test('registerTool page: lists both tools, calls them to mutate DOM, errors on unknown name, and reports webmcp line in state()', async () => {

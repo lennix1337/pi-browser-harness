@@ -4492,6 +4492,110 @@ class ScrollHelper(unittest.TestCase):
                 non_info = [call for call in harness.calls if call[0] != "Target.getTargetInfo"]
                 self.assertEqual(non_info, [])
 
+    def test_heap_snapshot_and_memory_metrics_helpers(self):
+        import json
+        import os
+        import queue
+        import tempfile
+
+        _, _, no_ws_tab = make_tab(self, ws_url=None)
+        self.addCleanup(no_ws_tab.close)
+        err = no_ws_tab.run("heap_snapshot()")
+        self.assertEqual(err["status"], "error")
+        self.assertIn("WebSocket", err["error"])
+
+        harness, _, tab = make_tab(self, ws_url=lambda: "ws://127.0.0.1:9333/devtools/browser/id")
+        self.addCleanup(tab.close)
+
+        harness.answers["Performance.getMetrics"] = {
+            "metrics": [
+                {"name": "JSHeapUsedSize", "value": 4_194_304},
+                {"name": "JSHeapTotalSize", "value": 8_388_608},
+            ]
+        }
+        harness.answers["Memory.getDOMCounters"] = {
+            "nodes": 120,
+            "documents": 2,
+            "jsEventListeners": 14,
+        }
+        metrics_res = tab.run("import json\nprint('METRICS:' + json.dumps(memory_metrics(collect_gc=True)))")
+        self.assertEqual(metrics_res["status"], "ok", metrics_res)
+        self.assertFalse(tab.effect)
+        metrics_line = [line for line in metrics_res["output"].splitlines() if line.startswith("METRICS:")][0][8:]
+        self.assertEqual(
+            json.loads(metrics_line),
+            {
+                "jsHeapUsedSize": 4_194_304,
+                "jsHeapTotalSize": 8_388_608,
+                "nodes": 120,
+                "documents": 2,
+                "jsEventListeners": 14,
+                "gcCollected": True,
+            },
+        )
+        methods = [call[0] for call in harness.calls]
+        self.assertIn("HeapProfiler.collectGarbage", methods)
+        self.assertIn("Performance.getMetrics", methods)
+        self.assertIn("Memory.getDOMCounters", methods)
+
+        class _HeapSocket:
+            def __init__(self):
+                self.incoming = queue.Queue()
+                self.sent = []
+                self.closed = False
+
+            def send(self, raw):
+                msg = json.loads(raw)
+                self.sent.append(msg)
+                method = msg["method"]
+                if method == "Target.attachToTarget":
+                    self.incoming.put(json.dumps({"id": msg["id"], "result": {"sessionId": "heap-sess"}}))
+                elif method == "HeapProfiler.takeHeapSnapshot":
+                    self.incoming.put(
+                        json.dumps(
+                            {
+                                "method": "HeapProfiler.addHeapSnapshotChunk",
+                                "sessionId": "heap-sess",
+                                "params": {"chunk": '{"snapshot":{"node_count":0},"nodes":[],"edges":[]}'},
+                            }
+                        )
+                    )
+                    self.incoming.put(json.dumps({"id": msg["id"], "result": {}}))
+                else:
+                    self.incoming.put(json.dumps({"id": msg["id"], "result": {}}))
+
+            def __iter__(self):
+                while True:
+                    item = self.incoming.get()
+                    if item is None:
+                        return
+                    yield item
+
+            def close(self):
+                self.closed = True
+                self.incoming.put(None)
+
+        sock = _HeapSocket()
+        with tempfile.TemporaryDirectory() as home:
+            with patch.dict(os.environ, {"PI_BROWSER_HARNESS_HOME": home}), patch(
+                "websockets.sync.client.connect", return_value=sock
+            ):
+                snap_res = tab.run(
+                    "import json\nsnap = heap_snapshot(collect_gc=True)\nprint('SNAP:' + json.dumps(snap))"
+                )
+            self.assertEqual(snap_res["status"], "ok", snap_res)
+            self.assertIn("[heap-snapshot] ", snap_res["output"])
+            snap_line = [line for line in snap_res["output"].splitlines() if line.startswith("SNAP:")][0][5:]
+            snap = json.loads(snap_line)
+            snap_path = Path(snap["path"])
+            self.assertTrue(snap_path.is_file())
+            self.assertEqual(snap_path.parent, (Path(home) / "heap-snapshots").resolve())
+            self.assertEqual(snap_path.suffix, ".heapsnapshot")
+            self.assertEqual(snap["chunkCount"], 1)
+            self.assertIs(snap["gcCollected"], True)
+            self.assertGreater(snap["sizeBytes"], 0)
+            self.assertTrue(sock.closed)
+
 
 if __name__ == "__main__":
     unittest.main()
