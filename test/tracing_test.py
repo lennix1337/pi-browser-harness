@@ -912,6 +912,238 @@ class StreamingTraceParserTests(unittest.TestCase):
             self.assertIsNotNone(stats['rss_mb'])
             self.assertLess(stats['rss_mb'], 45.0)
 
+    def _parse_chunks_prefiltered(self, chunks):
+        analyzer = tracing._TraceAnalyzer()
+        parser = tracing._TraceJsonStreamParser(
+            analyzer.feed_event,
+            relevant_names=tracing._RELEVANT_EVENT_NAMES,
+            on_skipped_event=analyzer.feed_skipped_event,
+        )
+        for chunk in chunks:
+            parser.feed(chunk)
+        parser.finish()
+        return analyzer.finalize()
+
+    def test_prefilter_escaped_quotes_backslashes_and_braces_in_strings(self):
+        events = list(sample_trace_payload()['traceEvents'])
+        events.extend([
+            {
+                'name': 'CustomEvent',
+                'ph': 'X',
+                'ts': 1_250_000,
+                'dur': 400,
+                'args': {
+                    'msg': 'escaped \\"quote\\" and {braces} and },{"fake":1} and trailing slash \\\\',
+                    'nested': {'text': 'still } inside "string" {'},
+                },
+            },
+            {
+                'name': 'AnotherSkipped',
+                'ph': 'I',
+                'ts': 2_500_000,
+                'args': {'pattern': '}}}]}}}', 'quote': '\\"ts\\": 999999999'},
+            },
+        ])
+        expected = analyze_trace_events(events)
+        raw = json.dumps({'traceEvents': events})
+
+        decoded = []
+        skipped = []
+        analyzer = tracing._TraceAnalyzer()
+
+        def on_event(ev):
+            decoded.append(ev)
+            analyzer.feed_event(ev)
+
+        def on_skipped(ts=None, dur=None):
+            skipped.append((ts, dur))
+            analyzer.feed_skipped_event(ts, dur)
+
+        parser = tracing._TraceJsonStreamParser(
+            on_event,
+            relevant_names=tracing._RELEVANT_EVENT_NAMES,
+            on_skipped_event=on_skipped,
+        )
+        parser.feed(raw)
+        parser.finish()
+        self.assertEqual(analyzer.finalize(), expected)
+        self.assertEqual(len(skipped), 2)
+        self.assertEqual(skipped[0], (1_250_000, 400))
+        self.assertEqual(skipped[1], (2_500_000, None))
+        self.assertEqual(len(decoded), len(events) - 2)
+
+    def test_prefilter_unicode_escaped_relevant_names_and_keys(self):
+        raw = (
+            '{"traceEvents":['
+            '{"name":"thread_name","ph":"M","pid":1,"tid":1,"args":{"name":"CrRendererMain"}},'
+            '{"name":"\\u0052unTask","ph":"X","ts":1000000,"dur":85000,"pid":1,"tid":1,"args":{}},'
+            '{"name":"\\u004cayoutShift","ph":"I","ts":1200000,"pid":1,"tid":1,'
+            '"args":{"data":{"score":0.25,"had_recent_input":false,"is_main_frame":true}}},'
+            '{"name":"Other","ph":"X","\\u0074s":1500000,"\\u0064ur":25000}'
+            ']}'
+        )
+        expected = analyze_trace_events(json.loads(raw)['traceEvents'])
+        summary = self._parse_chunks_prefiltered([raw])
+        self.assertEqual(summary, expected)
+        self.assertEqual(summary['longTasks']['count'], 1)
+        self.assertEqual(summary['longTasks']['maxDurationMs'], 85.0)
+        self.assertEqual(summary['webVitals']['cls'], 0.25)
+        self.assertEqual(summary['durationMs'], 525.0)
+
+    def test_prefilter_relevant_name_inside_nested_args(self):
+        events = list(sample_trace_payload()['traceEvents'])
+        events.append({
+            'name': 'HarmlessEvent',
+            'ph': 'X',
+            'ts': 1_600_000,
+            'dur': 100_000,
+            'pid': 100,
+            'tid': 1,
+            'args': {'name': 'RunTask', 'data': {'score': 0.9, 'label': 'LayoutShift'}},
+        })
+        expected = analyze_trace_events(events)
+        raw = json.dumps({'traceEvents': events})
+        summary = self._parse_chunks_prefiltered([raw])
+        self.assertEqual(summary, expected)
+        self.assertEqual(summary['longTasks']['count'], 2)
+        self.assertEqual(summary['webVitals']['cls'], 0.12)
+
+    def test_prefilter_duplicate_nested_and_non_numeric_ts_dur(self):
+        raw = (
+            '{"traceEvents":['
+            '{"name":"Base","ts":1000000,"dur":1000},'
+            '{"name":"DupKeys","ts":1000500,"ts":1100000,"dur":500,"dur":20000},'
+            '{"name":"NestedOnly","args":{"ts":99999999,"dur":88888888}},'
+            '{"name":"NestedAndTop","ts":1050000,"dur":5000,"args":{"ts":1,"dur":99999999}},'
+            '{"name":"FloatSci","ts":1020000.5,"dur":1.5e4},'
+            '{"name":"ZeroNeg","ts":0,"dur":5000000},'
+            '{"name":"NegTs","ts":-100,"dur":5000000},'
+            '{"name":"NullBoolStr","ts":null,"dur":true},'
+            '{"name":"BoolDur","ts":1150000,"dur":true},'
+            '{"name":"StrTs","ts":"1200000","dur":"500"}'
+            ']}'
+        )
+        expected = analyze_trace_events(json.loads(raw)['traceEvents'])
+        summary = self._parse_chunks_prefiltered([raw])
+        self.assertEqual(summary, expected)
+        self.assertEqual(summary['eventCount'], 10)
+        # Max ts must come from BoolDur (1150000 + True = 1150001) or DupKeys (1120000), never from NestedOnly (99999999)
+        self.assertLess(summary['durationMs'], 1000.0)
+
+    def test_prefilter_chunk_splits_at_every_byte_offset(self):
+        raw = (
+            '{"traceEvents":['
+            '{"name":"thread_name","ph":"M","pid":1,"tid":1,"args":{"name":"CrRendererMain"}},'
+            '{"name":"Skipped1","ts":1000000,"dur":500,"args":{"s":"a \\" { } b"}},'
+            '{"name":"\\u0052unTask","ph":"X","ts":1100000,"dur":60000,"pid":1,"tid":1},'
+            '{"name":"Skipped2","args":{"ts":99999999,"name":"RunTask"},"ts":1200000,"dur":250}'
+            ']}'
+        )
+        expected = analyze_trace_events(json.loads(raw)['traceEvents'])
+        for cut in range(len(raw) + 1):
+            with self.subTest(cut=cut):
+                self.assertEqual(self._parse_chunks_prefiltered([raw[:cut], raw[cut:]]), expected)
+
+    def test_prefilter_malformed_skipped_objects_raise_json_decode_error(self):
+        bad_docs = [
+            '{"traceEvents":[{"name":"Other","ts":100',
+            '{"traceEvents":[{"name":"Other","s":"unterminated}]}',
+            '{"traceEvents":[{"name":"Other","s":"raw\nnewline","ts":100}]}',
+            '{"traceEvents":[{"name":"Other","args":[1,2}}]}',
+            '{"traceEvents":[{"name":"Other","ts": }]}',
+            '{"traceEvents":[{"name":"Other","ts":100,"dur":nope}]}',
+            '{"traceEvents":[{"name":"Other","ts":1.2.3}]}',
+            '{"traceEvents":[{"name":"Other","ts":100,}]}',
+        ]
+        for doc in bad_docs:
+            with self.subTest(doc=doc):
+                with self.assertRaises(json.JSONDecodeError):
+                    self._parse_chunks_prefiltered([doc])
+
+    def test_prefilter_large_batch_fast_path_parity_compact_and_spaced(self):
+        base = list(sample_trace_payload()['traceEvents'])
+        for i in range(400):
+            if i % 50 == 0:
+                base.append({
+                    'name': 'RunTask',
+                    'ph': 'X',
+                    'ts': 999_900 + i * 500,
+                    'dur': 55_000,
+                    'pid': 100,
+                    'tid': 1,
+                    'args': {},
+                })
+            else:
+                base.append({
+                    'name': 'FunctionCall',
+                    'cat': 'devtools.timeline',
+                    'ph': 'X',
+                    'ts': 999_900 + i * 500,
+                    'dur': 120 + (i % 40),
+                    'pid': 100,
+                    'tid': 1,
+                    'args': {'data': {'functionName': 'renderRow', 'lineNumber': i}},
+                })
+        expected = analyze_trace_events(base)
+        for compact in (True, False):
+            with self.subTest(compact=compact):
+                raw = json.dumps(
+                    {'traceEvents': base},
+                    separators=(',', ':') if compact else None,
+                )
+                self.assertGreater(len(raw), 10_000)
+                mid = len(raw) // 2
+                self.assertEqual(self._parse_chunks_prefiltered([raw[:mid], raw[mid:]]), expected)
+
+    def test_multichunk_io_read_pipelining(self):
+        payload = sample_trace_payload()
+        expected = analyze_trace_events(payload['traceEvents'])
+        raw = json.dumps(payload)
+        third = max(1, len(raw) // 3)
+        chunks = [raw[:third], raw[third : third * 2], raw[third * 2 :]]
+        socket = MockTraceSocket(chunks=chunks)
+        io_reads_during_feed = []
+
+        orig_feed = tracing._TraceJsonStreamParser.feed
+
+        def spy_feed(parser_self, text):
+            io_reads_during_feed.append(sum(1 for m in socket.sent if m['method'] == 'IO.read'))
+            return orig_feed(parser_self, text)
+
+        with tempfile.TemporaryDirectory() as home:
+            out_path = Path(home) / 'traces' / 'pipelined.json'
+            with (
+                patch('websockets.sync.client.connect', return_value=socket),
+                patch.object(tracing._TraceJsonStreamParser, 'feed', spy_feed),
+            ):
+                recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1')
+                result = recorder.stop(out_path)
+
+            for key in ('eventCount', 'durationMs', 'webVitals', 'longTasks'):
+                self.assertEqual(result[key], expected[key])
+            # When chunk 1 is fed to the parser, IO.read #2 must already have been sent.
+            self.assertGreaterEqual(len(io_reads_during_feed), 3)
+            self.assertEqual(io_reads_during_feed[0], 2)
+            self.assertEqual(io_reads_during_feed[1], 3)
+            self.assertEqual(io_reads_during_feed[2], 3)
+            methods = [m['method'] for m in socket.sent]
+            self.assertEqual(methods.count('IO.read'), 3)
+            self.assertEqual(methods[-1], 'IO.close')
+            self.assertEqual(socket.io_closed, ['stream-42'])
+            self.assertTrue(socket.closed)
+
+        # Also verify max_bytes error on chunk 1 while chunk 2 IO.read is in flight cleans up cleanly.
+        oversize_socket = MockTraceSocket(chunks=['x' * 2048, 'y' * 2048])
+        with tempfile.TemporaryDirectory() as home:
+            out_path = Path(home) / 'traces' / 'pipelined_oversize.json'
+            with patch('websockets.sync.client.connect', return_value=oversize_socket):
+                recorder = TraceRecorder('ws://127.0.0.1:9222/devtools/browser/1', 'TARGET1', max_bytes=1024)
+                with self.assertRaisesRegex(RuntimeError, 'max_bytes'):
+                    recorder.stop(out_path)
+            self.assertFalse(out_path.exists())
+            self.assertEqual(oversize_socket.io_closed, ['stream-42'])
+            self.assertTrue(oversize_socket.closed)
+
 
 if __name__ == '__main__':
     unittest.main()
