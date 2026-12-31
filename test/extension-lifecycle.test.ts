@@ -222,3 +222,24 @@ rl.on('line', line => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('extension open fails preflight with status error and quoted setup command when configured runtime is missing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-browser-missing-runtime-'));
+  let shutdown: (() => Promise<unknown>) | undefined;
+  try {
+    const { handlers, tool } = loadExtension({
+      bridge: { command: { python: join(dir, '.venv', 'bin', 'python'), args: [] } },
+      idle: { minutes: 0, activity: join(dir, 'last-used'), record: join(dir, 'browser.json'), tabs: join(dir, 'tabs') },
+    });
+    shutdown = handlers.get('session_shutdown');
+    const ctx = { sessionManager: { getSessionId: () => 'missing-runtime-session' } };
+    const result = await tool.execute('open-1', { action: 'open' }, undefined, undefined, ctx) as { isError: boolean; details: Record<string, unknown> };
+    assert.equal(result.isError, true);
+    assert.equal(result.details.status, 'error');
+    assert.match(String(result.details.message), /Runtime missing\. Run cd ".*" && npm run setup/);
+    assert.equal(existsSync(join(dir, 'browser.json')), false, 'no browser should be started when runtime preflight fails');
+  } finally {
+    if (shutdown) await shutdown();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

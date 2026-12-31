@@ -107,7 +107,7 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
         if (sessions.size >= 32) throw new Error('32 browser session controllers retained; reload only after finishing/recording existing browser work.');
         const bridge = new BridgeSession(options.bridge);
         bridges.set(session, bridge);
-        sessions.set(session, controller = new Controller((request, signal, progress) => bridge.send(request, signal, progress), undefined, start));
+        sessions.set(session, controller = new Controller((request, signal, progress) => bridge.send(request, signal, progress), undefined, start, undefined, () => bridge.preflight()));
       }
       const busy = params.action !== undefined && !['status', 'read'].includes(params.action);
       if (busy) used();

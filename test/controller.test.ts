@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { assertRuntime, PreDispatchError } from '../src/bridge-worker.ts';
 import { Controller, render, type Args } from '../src/controller.ts';
-import { cdpAlive, endpoint, recordedEndpoint, type Request } from '../src/client.ts';
+import { cdpAlive, endpoint, installation, quotePath, recordedEndpoint, runtime, type Request } from '../src/client.ts';
 
 const ok = (output = '', url = 'https://example.com/') => ({ status: 'ok', output, url });
 
@@ -683,4 +685,94 @@ test('child tabs survive a full limit with a closure, a closed opener and an ope
   const twice = new Controller(async request => ({ ...(request.action === 'open' ? { target: 'p', session: 's' } : ok()), adoptedTabs: [child(`c-${++replies}`, 'p')] }));
   const opened = await twice.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444', url: 'https://example.com/' });
   assert.deepEqual((opened.value.adoptedTabs as { tab: string }[]).map(item => item.tab), ['c-1', 'c-2']);
+});
+
+test('open fails before start when the Python runtime is missing and returns status error with a quoted setup command', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pbh missing runtime '));
+  try {
+    let starts = 0, sends = 0;
+    const missing = join(dir, '.venv', 'bin', 'python');
+    const controller = new Controller(
+      async () => { sends++; return { target: 't', session: 's' }; },
+      async () => false,
+      async () => { starts++; return { endpoint: 'http://127.0.0.1:9444' }; },
+      undefined,
+      () => assertRuntime({ python: missing, args: [] }, dir),
+    );
+    const result = await controller.execute({ action: 'open' });
+    assert.equal(starts, 0, 'start must not launch a browser when runtime is missing');
+    assert.equal(sends, 0, 'transport must not be called when runtime preflight fails');
+    assert.equal(result.isError, true);
+    assert.equal(result.value.status, 'error');
+    assert.match(result.value.message, /Runtime missing\. Run cd ".*" && npm run setup/);
+    assert.ok(result.value.message.includes(quotePath(dir)));
+    assert.match(result.value.recovery, /Nothing reached a page/);
+    assert.doesNotMatch(result.value.recovery, /Read the owned tab state/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PreDispatchError during hello returns status error with pre-dispatch recovery instead of outcome_uncertain', async () => {
+  const onOpen = new Controller(
+    async () => { throw new PreDispatchError('endpoint refused'); },
+    async () => true,
+  );
+  const openFailed = await onOpen.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444' });
+  assert.equal(openFailed.isError, true);
+  assert.equal(openFailed.value.status, 'error');
+  assert.equal(openFailed.value.message, 'endpoint refused');
+  assert.match(openFailed.value.recovery, /Nothing reached a page; no tab was opened/);
+  assert.doesNotMatch(openFailed.value.recovery, /Read the owned tab state/);
+
+  let step = 0;
+  const onOwned = new Controller(
+    async request => {
+      step++;
+      if (request.action === 'open') return { target: 't1', session: 's1' };
+      if (step === 2) throw new PreDispatchError('Deadline exceeded');
+      throw new Error('Bridge worker exited during the request; outcome uncertain. Inspect before retrying.');
+    },
+    async () => true,
+  );
+  await onOwned.execute({ action: 'open', endpoint: 'http://127.0.0.1:9444' });
+  const preDispatch = await onOwned.execute({ action: 'exec', tab: 't1', code: 'click(1)' });
+  assert.equal(preDispatch.isError, true);
+  assert.equal(preDispatch.value.status, 'error');
+  assert.equal(preDispatch.value.tab, 't1');
+  assert.match(preDispatch.value.recovery, /Nothing reached the page; the bridge worker failed before dispatch/);
+
+  const postDispatch = await onOwned.execute({ action: 'exec', tab: 't1', code: 'click(1)' });
+  assert.equal(postDispatch.isError, true);
+  assert.equal(postDispatch.value.status, 'outcome_uncertain');
+  assert.match(postDispatch.value.recovery, /^Do not replay an effect/);
+});
+
+test('quotePath, runtime, and installation shell-quote paths containing spaces and special characters', () => {
+  assert.equal(quotePath('/tmp/my dir/pi-browser', 'linux'), '"/tmp/my dir/pi-browser"');
+  assert.equal(quotePath('/tmp/a$b`c"d\\e', 'linux'), '"/tmp/a\\$b\\`c\\"d\\\\e"');
+  assert.equal(quotePath('C:\\Users\\My User\\pi-browser', 'win32'), '"C:\\Users\\My User\\pi-browser"');
+
+  const dir = mkdtempSync(join(tmpdir(), 'pbh spaces path '));
+  try {
+    writeFileSync(join(dir, 'pyproject.toml'), 'dependencies = [\n  "browser-harness==0.2.0",\n]\n');
+    const site = join(dir, '.venv', process.platform === 'win32' ? 'Lib' : 'lib/python3.12', 'site-packages', 'browser_harness-0.1.0.dist-info');
+    mkdirSync(site, { recursive: true });
+
+    const rt = runtime(dir);
+    assert.equal(rt.version, 'browser-harness 0.1.0');
+    assert.equal(rt.outdated, `browser-harness 0.2.0 is pinned but 0.1.0 is installed: run cd ${quotePath(dir)} && npm run setup`);
+
+    const info = installation(dir);
+    assert.equal(info.setup, `cd ${quotePath(dir)} && npm run setup`);
+    assert.equal(info.start, `cd ${quotePath(dir)} && npm run browser -- start`);
+    assert.equal(info.outdated, rt.outdated);
+
+    if (process.platform !== 'win32') {
+      const resolved = execFileSync('/bin/sh', ['-c', `cd ${quotePath(dir)} && pwd`], { encoding: 'utf8' }).trim();
+      assert.equal(resolved, info.root);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

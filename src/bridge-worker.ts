@@ -2,7 +2,17 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { bridgeDeadline, python, root, type Request } from './client.ts';
+import { bridgeDeadline, python, quotePath, root, type Request } from './client.ts';
+
+/** A bridge runtime or startup failure that occurred before any request reached a browser tab. */
+export class PreDispatchError extends Error {
+  override name = 'PreDispatchError';
+}
+
+/** Verifies that the configured bridge runtime binary exists, throwing PreDispatchError with a quoted setup command if not. */
+export function assertRuntime(command: Command, home = root): void {
+  if (!existsSync(command.python)) throw new PreDispatchError(`Runtime missing. Run cd ${quotePath(home)} && npm run setup`);
+}
 
 
 /** `passEnv` names extra variables to hand the worker; tests use it for their protocol double's switches. */
@@ -59,16 +69,25 @@ class Worker {
   get alive() { return this.state === 'running'; }
 
   static async start(command: Command, endpoint: string, helloMs: number, daemon: string): Promise<Worker> {
-    if (!existsSync(command.python)) throw new Error(`Runtime missing. Run npm run setup in ${root}`);
-    const child = spawn(command.python, command.args, {
-      cwd: root, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...workerEnv(process.env, command.passEnv), PI_BROWSER_HARNESS_DAEMON: daemon },
-    });
+    assertRuntime(command);
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(command.python, command.args, {
+        cwd: root, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...workerEnv(process.env, command.passEnv), PI_BROWSER_HARNESS_DAEMON: daemon },
+      });
+    } catch (error) {
+      throw new PreDispatchError(error instanceof Error ? error.message : 'Bridge worker did not start.', { cause: error });
+    }
     const worker = new Worker(endpoint, child);
     try {
       await worker.request({ control: 'hello', endpoint }, helloMs);
     } catch (error) {
       worker.kill('Bridge worker did not start.');
-      throw error;
+      if (error instanceof PreDispatchError) throw error;
+      const detail = error instanceof Error
+        ? error.message.replace(/;\s*(?:external )?outcome uncertain\. Inspect before retrying\.$/, '')
+        : 'Bridge worker did not start.';
+      throw new PreDispatchError(detail, { cause: error });
     }
     return worker;
   }
@@ -175,6 +194,11 @@ export class BridgeSession {
 
   get liveWorkers(): number {
     return [...this.workers.values()].filter(worker => worker.alive).length;
+  }
+
+  /** Verifies that the configured bridge runtime binary exists before launching a browser or worker. */
+  preflight(): void {
+    assertRuntime(this.command);
   }
 
 

@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { BridgeSession } from '../src/bridge-worker.ts';
-import { bridgeDeadline } from '../src/client.ts';
+import { BridgeSession, PreDispatchError } from '../src/bridge-worker.ts';
+import { bridgeDeadline, quotePath, root } from '../src/client.ts';
 
 const fake = fileURLToPath(new URL('./fixtures/fake-bridge-worker.mjs', import.meta.url));
 const source = fileURLToPath(new URL('../src/bridge-worker.ts', import.meta.url));
@@ -161,7 +161,38 @@ test('output that is not a protocol message kills the worker: outcome uncertain,
 
 test('a worker that fails to start reports the error and leaves nothing running', async () => {
   const s = session();
-  await assert.rejects(echo(s, 1, 'http://127.0.0.1:9557/fail-start'), /endpoint refused/);
+  await assert.rejects(
+    echo(s, 1, 'http://127.0.0.1:9557/fail-start'),
+    (error: unknown) => error instanceof PreDispatchError && /endpoint refused/.test(error.message),
+  );
+  assert.equal(s.liveWorkers, 0);
+  await s.close();
+});
+
+test('missing python binary throws PreDispatchError with a quoted setup command before spawning', async () => {
+  const s = new BridgeSession({ command: { python: join(tmpdir(), 'pbh-nonexistent-python-binary'), args: [] } });
+  assert.throws(
+    () => s.preflight(),
+    (error: unknown) => error instanceof PreDispatchError && error.message.includes(`cd ${quotePath(root)} && npm run setup`),
+  );
+  await assert.rejects(
+    echo(s, 1),
+    (error: unknown) => error instanceof PreDispatchError && error.message.includes(`cd ${quotePath(root)} && npm run setup`),
+  );
+  assert.equal(s.liveWorkers, 0);
+  await s.close();
+});
+
+test('a hello handshake timeout throws PreDispatchError without claiming outcome uncertain', async () => {
+  const s = new BridgeSession({
+    command: { python: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] },
+    helloMs: 200,
+    closeGraceMs: 200,
+  });
+  await assert.rejects(
+    echo(s, 1),
+    (error: unknown) => error instanceof PreDispatchError && /Deadline exceeded/.test(error.message) && !/outcome uncertain/i.test(error.message),
+  );
   assert.equal(s.liveWorkers, 0);
   await s.close();
 });
