@@ -1309,6 +1309,55 @@ DRAWN_JS = r"""function() {
 }"""
 
 
+_VISIBLE_JS = r"""() => {
+  const out = [];
+  const shown = new Map();
+  const roots = [document];
+  const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+  const filter = {
+    acceptNode(n) {
+      if (n.nodeType === Node.ELEMENT_NODE) {
+        if (skip.has(n.tagName.toUpperCase())) return NodeFilter.FILTER_REJECT;
+        if (n.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) {
+          shown.set(n, true);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        if (n.checkVisibility({checkOpacity: true})) {
+          shown.set(n, false);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        if (getComputedStyle(n).display === 'contents') {
+          let p = n.parentElement;
+          while (p && !shown.has(p)) p = p.parentElement;
+          shown.set(n, p ? shown.get(p) : false);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        return NodeFilter.FILTER_REJECT;
+      }
+      return /\S/.test(n.data) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+    },
+  };
+  for (let i = 0; i < roots.length; i++) {
+    const walk = document.createTreeWalker(roots[i], NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, filter);
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      if (n.nodeType === Node.ELEMENT_NODE) {
+        if (n.shadowRoot) roots.push(n.shadowRoot);
+        if (n.contentDocument) roots.push(n.contentDocument); // same-origin iframe
+        continue;
+      }
+      let e = n.parentElement;
+      if (!e) continue;
+      if (!shown.has(e)) {
+        while (e.parentElement && getComputedStyle(e).display === 'contents') e = e.parentElement;
+        if (!shown.has(e)) shown.set(e, e.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}));
+      }
+      if (shown.get(e)) out.push(n.data);
+    }
+  }
+  return out.join(' ').replace(/\s+/g, ' ').toLowerCase();
+}"""
+
+
 class _VisibleTextMatcher:
     """Cursor-assisted substring matcher for flattened VISIBLE_JS text with exact str.__contains__ semantics."""
 
@@ -1446,9 +1495,9 @@ class _TabAxHelpers(ax.AxHelpers):
 
     def _visible_text(self, session_id=None, timeout_s=None):
         if session_id is None and timeout_s is None:
-            raw = super()._visible_text()
+            raw = self._evaluate(_VISIBLE_JS)
         else:
-            raw = self._evaluate(ax.VISIBLE_JS, session_id=session_id, timeout_s=timeout_s)
+            raw = self._evaluate(_VISIBLE_JS, session_id=session_id, timeout_s=timeout_s)
         return _VisibleTextMatcher(raw) if isinstance(raw, str) else raw
 
     def _probe(self):
