@@ -3501,6 +3501,32 @@ class Tab:
             print(f"[trace] {result['path']}")
             return result
 
+        def heap_snapshot(file_path=None, collect_gc=False, max_bytes=268435456):
+            from memory import resolve_heap_snapshot_path, take_heap_snapshot, validate_collect_gc, validate_max_bytes
+            validate_collect_gc(collect_gc, "heap_snapshot")
+            validate_max_bytes(max_bytes)
+            output_path = resolve_heap_snapshot_path(file_path, target=tab.target)
+            if tab.ws_url is None:
+                raise RuntimeError("heap_snapshot needs the browser WebSocket; reopen through the bridge")
+            ws_url = tab.ws_url()
+            if not ws_url:
+                raise RuntimeError("heap_snapshot needs the browser WebSocket; reopen through the bridge")
+            deadline = None if math.isinf(tab.deadline) else tab.deadline
+            result = take_heap_snapshot(
+                ws_url,
+                tab.target,
+                output_path,
+                collect_gc=collect_gc,
+                max_bytes=max_bytes,
+                deadline=deadline,
+            )
+            print(f"[heap-snapshot] {result['path']}")
+            return result
+
+        def memory_metrics(collect_gc=False):
+            from memory import collect_memory_metrics
+            return collect_memory_metrics(tab, collect_gc=collect_gc)
+
         def resize(width=None, height=None, device_scale_factor=_UNSET, mobile=_UNSET, reset=False):
             return tab.apply_viewport(width=width, height=height, device_scale_factor=device_scale_factor, mobile=mobile, reset=reset)
 
@@ -3682,6 +3708,7 @@ class Tab:
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
                 "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop,
                 "trace_start": trace_start, "trace_stop": trace_stop, "trace_status": trace_status,
+                "heap_snapshot": heap_snapshot, "memory_metrics": memory_metrics,
                 "cookies": cookies, "cookie_set": cookie_set, "cookie_delete": cookie_delete, "cookie_clear": cookie_clear,
                 "local_storage": local_storage, "local_storage_set": local_storage_set,
                 "local_storage_delete": local_storage_delete, "local_storage_clear": local_storage_clear,
