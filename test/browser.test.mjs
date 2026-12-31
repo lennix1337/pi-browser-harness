@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { existsSync, mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { closeConnection, waitForVersion, waitForClosed, executable, playwrightChromium, headlessExecutable, recordedBrowser, closeIdle, touch, readActivePort, status } from '../scripts/browser.mjs';
+import { closeConnection, waitForVersion, waitForClosed, executable, playwrightChromium, headlessExecutable, recordedBrowser, closeIdle, touch, readActivePort, status, isBlood, browserEngine } from '../scripts/browser.mjs';
 
 test('a locked or half-written DevToolsActivePort means not ready yet; other read errors still fail', () => {
   const failing = code => () => { throw Object.assign(new Error(code), { code }); };
@@ -144,4 +144,58 @@ test('a Playwright chromium build is the last fallback, newest build first', () 
   const oldBuild = join('/pw', 'chromium-1194', 'chrome-linux', 'chrome');
   assert.equal(executable('', path => path === oldBuild, builds), oldBuild);
   assert.deepEqual(playwrightChromium('/none', () => { throw new Error('ENOENT'); }), []);
+});
+
+test('bare executable names resolve via PATH and PATHEXT and throw only when missing everywhere', () => {
+  const binDir = mkdtempSync(join(tmpdir(), 'bh-path-'));
+  const bloodPath = join(binDir, 'blood-browser');
+  const shellPath = join(binDir, 'chrome-headless-shell');
+  writeFileSync(bloodPath, '');
+  writeFileSync(shellPath, '');
+  mkdirSync(join(binDir, 'dir-not-exe'));
+  assert.equal(executable('blood-browser', undefined, [], { PATH: binDir }), bloodPath);
+  assert.equal(headlessExecutable('chrome-headless-shell', binDir, undefined, { PATH: binDir }), shellPath);
+  assert.throws(() => executable('dir-not-exe', undefined, [], { PATH: binDir }), /Configured browser executable does not exist: dir-not-exe/);
+  assert.throws(() => executable('missing-blood', undefined, [], { PATH: binDir }), /Configured browser executable does not exist: missing-blood/);
+  assert.throws(() => headlessExecutable('missing-shell', binDir, undefined, { PATH: binDir }), /Configured headless browser executable does not exist: missing-shell/);
+  const posixEnv = { PATH: '/empty:/opt/bin' };
+  const posixAvailable = p => p === '/opt/bin/blood-browser' || p === '/opt/bin/chrome-headless-shell';
+  assert.equal(executable('blood-browser', posixAvailable, [], posixEnv, 'linux'), '/opt/bin/blood-browser');
+  assert.equal(headlessExecutable('chrome-headless-shell', binDir, posixAvailable, posixEnv, 'linux'), '/opt/bin/chrome-headless-shell');
+  const winEnv = { Path: '"C:\\Empty";C:\\Tools', PATHEXT: '.COM;.EXE;.BAT' };
+  const winAvailable = p => p === 'C:\\Tools\\blood-browser.EXE' || p === 'C:\\Tools\\Blood-Browser.exe' || p === 'C:\\Tools\\chrome-headless-shell.exe';
+  assert.equal(executable('blood-browser', winAvailable, [], winEnv, 'win32'), 'C:\\Tools\\blood-browser.EXE');
+  assert.equal(executable('Blood-Browser.exe', winAvailable, [], winEnv, 'win32'), 'C:\\Tools\\Blood-Browser.exe');
+  assert.equal(headlessExecutable('chrome-headless-shell', binDir, winAvailable, winEnv, 'win32'), 'C:\\Tools\\chrome-headless-shell.exe');
+  assert.throws(() => executable('C:\\Tools\\missing-browser', () => false, [], winEnv, 'win32'), /Configured browser executable does not exist/);
+});
+
+test('isBlood detects blood-browser case-insensitively across bare names and paths and browserEngine classifies engines', () => {
+  assert.equal(isBlood('blood-browser'), true);
+  assert.equal(isBlood('Blood-Browser'), true);
+  assert.equal(isBlood('/usr/local/bin/blood-browser'), true);
+  assert.equal(isBlood('C:\\Tools\\Blood-Browser.EXE'), true);
+  assert.equal(isBlood('/usr/bin/google-chrome'), false);
+  assert.equal(isBlood('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'), false);
+  assert.equal(isBlood(''), false);
+  assert.equal(browserEngine('/usr/local/bin/blood-browser'), 'blood');
+  assert.equal(browserEngine('C:\\Tools\\Blood-Browser.EXE'), 'blood');
+  assert.equal(browserEngine('/cache/chrome-headless-shell/linux-130/chrome-headless-shell'), 'chrome-headless-shell');
+  assert.equal(browserEngine('C:\\cache\\chrome-headless-shell.EXE'), 'chrome-headless-shell');
+  assert.equal(browserEngine('/usr/bin/google-chrome'), 'chromium');
+});
+
+test('status reports persisted executable, engine, and headless metadata alongside endpoint fields', async () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'browser-status-meta-')), 'browser.json');
+  const saved = {
+    endpoint: 'http://127.0.0.1:9222',
+    ws: 'ws://127.0.0.1:9222/devtools/browser/meta',
+    profile: '/tmp/blood-profile',
+    pid: 42,
+    executable: '/usr/local/bin/blood-browser',
+    engine: 'blood',
+    headless: true,
+  };
+  writeFileSync(file, JSON.stringify(saved));
+  assert.deepEqual(await status(file, async () => ({ webSocketDebuggerUrl: saved.ws })), { status: 'running', ...saved });
 });

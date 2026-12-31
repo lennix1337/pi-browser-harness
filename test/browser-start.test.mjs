@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { browserArgs, majorVersion, noDisplay, normalUserAgent, start } from '../scripts/browser.mjs';
+import { browserArgs, launchBrowser, majorVersion, noDisplay, normalUserAgent, start } from '../scripts/browser.mjs';
 
 // external: A host may export its logged-in profile and proxy to every shell; start() would use them here.
 delete process.env.PI_BROWSER_HARNESS_PROFILE;
@@ -172,7 +172,126 @@ test('a fixed profile keeps its logins across starts, a stale debugging port fil
     assert.notEqual(result.endpoint, 'http://127.0.0.1:1');
     rmSync(join(dir, 'browser.json'));
     const again = await start(true, { dir, launch: () => assert.fail('the profile already has a browser'), env: { PI_BROWSER_HARNESS_PROFILE: profile } });
-    assert.deepEqual(again, { status: 'running', endpoint: result.endpoint, profile });
-    assert.equal(JSON.parse(readFileSync(join(dir, 'browser.json'), 'utf8')).endpoint, result.endpoint, 'the browser is recorded again');
+    assert.deepEqual(again, {
+      status: 'running',
+      endpoint: result.endpoint,
+      profile,
+      executable: result.executable,
+      engine: result.engine,
+      headless: true,
+    });
+    const adopted = JSON.parse(readFileSync(join(dir, 'browser.json'), 'utf8'));
+    assert.equal(adopted.endpoint, result.endpoint, 'the browser is recorded again');
+    assert.equal(adopted.executable, result.executable);
+    assert.equal(adopted.engine, result.engine);
+    assert.equal(adopted.headless, true);
+  } finally { reap(dir, browser?.pid); }
+});
+
+test('launchBrowser hides console windows on Windows for Blood even without --headless and for headless Chromium', () => {
+  const calls = [];
+  const fakeSpawn = (exe, args, opts) => { calls.push({ exe, args, opts }); return { pid: 1 }; };
+  const winIo = { available: p => ['c:\\tools\\blood-browser.exe', 'c:\\chrome\\chrome.exe'].includes(p.toLowerCase()), extra: [], headlessCache: '/nonexistent' };
+  launchBrowser('C:\\profile', 3, false, { PI_BROWSER_HARNESS_EXECUTABLE: 'Blood-Browser', PATH: 'C:\\Tools', PATHEXT: '.EXE' }, fakeSpawn, 'win32', winIo);
+  assert.equal(calls[0].exe, 'C:\\Tools\\Blood-Browser.EXE');
+  assert.deepEqual(calls[0].args.slice(0, 3), ['serve', '--cdp', '--shared']);
+  assert.equal(calls[0].opts.windowsHide, true);
+  launchBrowser('C:\\profile', 3, false, { PI_BROWSER_HARNESS_EXECUTABLE: 'C:\\Chrome\\chrome.exe' }, fakeSpawn, 'win32', winIo);
+  assert.equal(calls[1].exe, 'C:\\Chrome\\chrome.exe');
+  assert.equal(calls[1].opts.windowsHide, false);
+  launchBrowser('C:\\profile', 3, true, { PI_BROWSER_HARNESS_EXECUTABLE: 'C:\\Chrome\\chrome.exe' }, fakeSpawn, 'win32', winIo);
+  assert.equal(calls[2].opts.windowsHide, true);
+});
+
+test('start persists launch metadata, reuses matching settings, and fails fast on executable, profile, or headless mismatch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'browser-mismatch-'));
+  const binDir = join(dir, 'bin');
+  const chromeExe = join(binDir, 'google-chrome');
+  const bloodExe = join(binDir, 'blood-browser');
+  const profileA = join(dir, 'profile-a');
+  const profileB = join(dir, 'profile-b');
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(chromeExe, '');
+  writeFileSync(bloodExe, '');
+  const ready = fileURLToPath(new URL('./fixtures/ready-browser.mjs', import.meta.url));
+  let browser;
+  try {
+    const launch = p => (browser = spawn(process.execPath, [ready, p], { detached: true, stdio: 'ignore', windowsHide: true }));
+    const chromeEnv = { DISPLAY: ':0', PATH: binDir, PI_BROWSER_HARNESS_EXECUTABLE: chromeExe, PI_BROWSER_HARNESS_PROFILE: profileA };
+    const started = await start(false, { dir, launch, env: chromeEnv });
+    assert.equal(started.status, 'started');
+    assert.equal(started.executable, chromeExe);
+    assert.equal(started.engine, 'chromium');
+    assert.equal(started.headless, false);
+    const savedBefore = readFileSync(join(dir, 'browser.json'), 'utf8');
+    const savedJson = JSON.parse(savedBefore);
+    assert.equal(savedJson.executable, chromeExe);
+    assert.equal(savedJson.engine, 'chromium');
+    assert.equal(savedJson.headless, false);
+
+    const reused = await start(false, { dir, launch: () => assert.fail('matching start must reuse'), env: chromeEnv });
+    assert.deepEqual(reused, {
+      status: 'running',
+      endpoint: started.endpoint,
+      profile: profileA,
+      executable: chromeExe,
+      engine: 'chromium',
+      headless: false,
+    });
+
+    const bloodEnv = { DISPLAY: ':0', PATH: binDir, PI_BROWSER_HARNESS_EXECUTABLE: 'blood-browser', PI_BROWSER_HARNESS_PROFILE: profileB };
+    const bloodErr = await start(false, { dir, launch: () => assert.fail('mismatch must not launch'), env: bloodEnv }).catch(e => e);
+    assert.ok(bloodErr instanceof Error);
+    assert.match(bloodErr.message, /mismatch/i);
+    assert.match(bloodErr.message, /engine=chromium/);
+    assert.match(bloodErr.message, /engine=blood/);
+    assert.ok(bloodErr.message.includes(profileA));
+    assert.ok(bloodErr.message.includes(profileB));
+    assert.match(bloodErr.message, /npm run browser -- stop/);
+    assert.match(bloodErr.message, /PI_BROWSER_HARNESS_HOME/);
+
+    const profileErr = await start(false, { dir, launch: () => assert.fail('profile mismatch must not launch'), env: { ...chromeEnv, PI_BROWSER_HARNESS_PROFILE: profileB } }).catch(e => e);
+    assert.ok(profileErr instanceof Error);
+    assert.match(profileErr.message, /profile/);
+
+    const headlessErr = await start(true, { dir, launch: () => assert.fail('headless mismatch must not launch'), env: chromeEnv }).catch(e => e);
+    assert.ok(headlessErr instanceof Error);
+    assert.match(headlessErr.message, /headless/);
+
+    assert.equal(readFileSync(join(dir, 'browser.json'), 'utf8'), savedBefore, 'mismatches leave browser.json intact');
+    assert.equal(running(browser.pid), true, 'mismatches leave the running browser intact');
+  } finally { reap(dir, browser?.pid); }
+});
+
+test('start handles legacy browser.json records without crashing and refuses silent reuse on explicit executable or profile mismatch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'browser-legacy-'));
+  const binDir = join(dir, 'bin');
+  const bloodExe = join(binDir, 'blood-browser');
+  const profileA = join(dir, 'profile-a');
+  const profileB = join(dir, 'profile-b');
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(profileA, { recursive: true });
+  writeFileSync(bloodExe, '');
+  const ready = fileURLToPath(new URL('./fixtures/ready-browser.mjs', import.meta.url));
+  let browser;
+  try {
+    const launch = p => (browser = spawn(process.execPath, [ready, p], { detached: true, stdio: 'ignore', windowsHide: true }));
+    const started = await start(true, { dir, launch, env: { PI_BROWSER_HARNESS_PROFILE: profileA } });
+    const fullRecord = JSON.parse(readFileSync(join(dir, 'browser.json'), 'utf8'));
+    const legacy = { endpoint: fullRecord.endpoint, ws: fullRecord.ws, profile: fullRecord.profile, pid: fullRecord.pid };
+    writeFileSync(join(dir, 'browser.json'), JSON.stringify(legacy));
+
+    const reused = await start(true, { dir, launch: () => assert.fail('legacy default reuse must not launch'), env: {} });
+    assert.deepEqual(reused, { status: 'running', endpoint: started.endpoint, profile: profileA });
+
+    await assert.rejects(
+      start(false, { dir, launch: () => assert.fail('explicit executable against legacy record must fail'), env: { PATH: binDir, PI_BROWSER_HARNESS_EXECUTABLE: 'blood-browser' } }),
+      /Browser launch mismatch.*executable.*npm run browser -- stop.*PI_BROWSER_HARNESS_HOME/,
+    );
+    await assert.rejects(
+      start(true, { dir, launch: () => assert.fail('explicit profile mismatch against legacy record must fail'), env: { PI_BROWSER_HARNESS_PROFILE: profileB } }),
+      /Browser launch mismatch.*profile.*npm run browser -- stop.*PI_BROWSER_HARNESS_HOME/,
+    );
+    assert.equal(running(browser.pid), true);
   } finally { reap(dir, browser?.pid); }
 });
