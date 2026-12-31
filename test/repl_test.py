@@ -3155,6 +3155,149 @@ class WaitHelpers(unittest.TestCase):
         self.assertEqual(ok["status"], "ok")
         self.assertEqual(ok["output"], "True\n")
 
+    def test_visible_exported_scans_child_iframes_and_handles_detached_or_errored_children(self):
+        harness, router, tab = make_tab(self)
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": "owned-session",
+            "params": {"sessionId": "child-1", "targetInfo": {"targetId": "frame-1", "type": "iframe", "url": "https://frame1.test/"}},
+        })
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": "owned-session",
+            "params": {"sessionId": "child-2", "targetInfo": {"targetId": "frame-2", "type": "iframe", "url": "https://frame2.test/"}},
+        })
+
+        seen_calls = []
+        child2_has_text = False
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate":
+                seen_calls.append((session_id, _response_timeout))
+                expr = params.get("expression", "")
+                if session_id == "owned-session":
+                    return {"result": {"value": '"Main hit"' in expr}}
+                if session_id == "child-1":
+                    raise RuntimeError("CDP -32001: Session with given id not found.")
+                if session_id == "child-2":
+                    return {"result": {"value": child2_has_text and '"Child hit"' in expr}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            # Main-frame match returns True without probing child sessions.
+            main_res = tab.run("visible('Main hit')")
+            self.assertEqual(main_res["status"], "ok")
+            self.assertEqual(main_res["output"], "True\n")
+            self.assertEqual([sid for sid, _ in seen_calls], ["owned-session"])
+
+            # Child-frame match pumps router, skips errored child-1, and finds text in child-2 with CHILD_PROBE_TIMEOUT.
+            seen_calls.clear()
+            child2_has_text = True
+            child_res = tab.run("visible('Child hit')")
+            self.assertEqual(child_res["status"], "ok")
+            self.assertEqual(child_res["output"], "True\n")
+            self.assertEqual([sid for sid, _ in seen_calls], ["owned-session", "child-1", "child-2"])
+            self.assertEqual(seen_calls[1][1], repl.CHILD_PROBE_TIMEOUT)
+            self.assertEqual(seen_calls[2][1], repl.CHILD_PROBE_TIMEOUT)
+
+            # Absent everywhere returns False even when child-1 errors.
+            seen_calls.clear()
+            child2_has_text = False
+            miss_res = tab.run("visible('Child hit')")
+            self.assertEqual(miss_res["status"], "ok")
+            self.assertEqual(miss_res["output"], "False\n")
+
+            # Detaching child-2 before evaluation skips it cleanly.
+            harness.events.append({
+                "method": "Target.detachedFromTarget",
+                "session_id": "owned-session",
+                "params": {"sessionId": "child-2"},
+            })
+            seen_calls.clear()
+            detached_res = tab.run("visible('Child hit')")
+            self.assertEqual(detached_res["status"], "ok")
+            self.assertEqual(detached_res["output"], "False\n")
+            self.assertEqual([sid for sid, _ in seen_calls], ["owned-session", "child-1"])
+
+        # Main-frame session loss propagates instead of being swallowed.
+        def lost_main_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate" and session_id == "owned-session":
+                raise RuntimeError("Session with given id not found")
+            return {}
+
+        with patch.object(harness.helpers, "cdp", lost_main_cdp):
+            lost_res = tab.run("visible('Anything')")
+            self.assertEqual(lost_res["status"], "error")
+            self.assertIn("Session with given id not found", lost_res["error"])
+
+        # Input validation on visible().
+        for bad in ("visible('')", "visible(123)"):
+            res = tab.run(bad)
+            self.assertEqual(res["status"], "error")
+            self.assertIn("ValueError", res["error"])
+
+    def test_wait_for_gone_mode_child_iframes_and_validation(self):
+        harness, router, tab = make_tab(self)
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": "owned-session",
+            "params": {"sessionId": "child-1", "targetInfo": {"targetId": "frame-1", "type": "iframe", "url": "https://frame1.test/"}},
+        })
+        router.pump()
+
+        # Input validation for gone and condition.
+        for bad in (
+            "wait_for('ok', gone=1)",
+            "wait_for('ok', gone='true')",
+            "wait_for('')",
+            "wait_for(123)",
+        ):
+            res = tab.run(bad)
+            self.assertEqual(res["status"], "error")
+            self.assertIn("ValueError", res["error"])
+
+        # Callable with gone=True waits until callable becomes falsy.
+        fn_gone = tab.run("left = 2\ndef busy():\n    global left\n    left -= 1\n    return left > 0\nwait_for(busy, gone=True)")
+        self.assertEqual(fn_gone["status"], "ok")
+        self.assertEqual(fn_gone["output"], "True\n")
+
+        # Text with gone=True must wait until absent from both main frame and child iframe.
+        child_polls = 0
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            nonlocal child_polls
+            if method == "Runtime.evaluate":
+                expr = params.get("expression", "")
+                if '"Still here"' in expr:
+                    return {"result": {"value": session_id == "child-1"}}
+                if '"Child spinner"' in expr:
+                    if session_id == "owned-session":
+                        return {"result": {"value": False}}
+                    if session_id == "child-1":
+                        child_polls += 1
+                        return {"result": {"value": child_polls < 2}}
+                if '"Child appeared"' in expr:
+                    if session_id == "owned-session":
+                        return {"result": {"value": False}}
+                    if session_id == "child-1":
+                        return {"result": {"value": True}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            appear_res = tab.run("wait_for('Child appeared', timeout=1.0)")
+            self.assertEqual(appear_res["status"], "ok")
+            self.assertEqual(appear_res["output"], "True\n")
+
+            gone_res = tab.run("wait_for('Child spinner', timeout=1.0, gone=True)")
+            self.assertEqual(gone_res["status"], "ok")
+            self.assertEqual(gone_res["output"], "True\n")
+            self.assertGreaterEqual(child_polls, 2)
+
+            timeout_res = tab.run("wait_for('Still here', timeout=0.04, gone=True)")
+            self.assertEqual(timeout_res["status"], "error")
+            self.assertIn("TimeoutError", timeout_res["error"])
+            self.assertIn("after 0.04s", timeout_res["error"])
+
     def test_wait_for_network_idle_clamps_to_tab_deadline_and_preserves_repl_state(self):
         import time
 
