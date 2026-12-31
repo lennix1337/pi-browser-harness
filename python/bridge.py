@@ -149,7 +149,7 @@ def validate_isolated_context(value):
 PROFILE_JS = "document.querySelector('#profile_path')?.textContent"
 
 
-def profile_of(target, session):
+def profile_of(session):
     """The folder name of the browser profile a new tab is in, such as "Profile 1": CDP opens tabs in the one whose window was
     used last, and only chrome://version names it. None when the browser does not say."""
     from browser_harness.helpers import cdp
@@ -710,7 +710,7 @@ class Worker:
             session = self.attach(target)
             if self._captures_downloads(host, ctx_id):
                 self._configure_downloads(browser_context_id=ctx_id)
-            profile = None if validated_context else (profile_of(target, session) if host else None)
+            profile = None if validated_context else (profile_of(session) if host else None)
             tab = self.tab({"target": target, "session": session, "host": host, "browserContextId": ctx_id}, fresh=True)
             if validated_viewport is not None:
                 applied_viewport = tab.apply_viewport(

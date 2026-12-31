@@ -1015,10 +1015,6 @@ class Router:
         with self._tabs_lock:
             return self._targets.get(target_id)
 
-    def has_target(self, target_id):
-        with self._tabs_lock:
-            return target_id in self._targets
-
     def handle_target_event(self, method, params):
         if self._on_target_event is not None:
             self._on_target_event(method, params)
@@ -2535,10 +2531,6 @@ class Tab:
             items = list(self._child_sessions.values())
         items.sort(key=lambda item: (item["depth"], item["order"]))
         return items
-
-    def has_child_sessions(self):
-        with self.lock:
-            return bool(self._child_sessions)
 
     def owned_sessions(self):
         with self.lock:
