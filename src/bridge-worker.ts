@@ -114,11 +114,18 @@ class Worker {
 
   async end(graceMs: number): Promise<'ended' | 'killed'> {
     if (!this.alive) return 'killed';
-    this.child.stdin.end();
+    this.child.ref();
+    for (const stream of [this.child.stdin, this.child.stdout, this.child.stderr]) (stream as unknown as { ref?: () => void }).ref?.();
     const timer = setTimeout(() => this.kill(`Bridge worker did not exit after close; ${UNCERTAIN}`), graceMs);
-    await this.closed;
-    clearTimeout(timer);
-    return this.state === 'exited' && this.exitCode === 0 ? 'ended' : 'killed';
+    try {
+      this.child.stdin.end();
+      await this.closed;
+      return this.state === 'exited' && this.exitCode === 0 ? 'ended' : 'killed';
+    } finally {
+      clearTimeout(timer);
+      this.child.unref();
+      for (const stream of [this.child.stdin, this.child.stdout, this.child.stderr]) (stream as unknown as { unref?: () => void }).unref?.();
+    }
   }
 
 
