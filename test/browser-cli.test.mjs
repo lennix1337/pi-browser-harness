@@ -62,7 +62,14 @@ test('stop answers and ends even when the browser never drops its connection', a
 });
 
 async function runCli(home, extraEnv, ...args) {
-  const command = spawn(process.execPath, [cli, ...args], { env: { ...env(home), ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const base = env(home);
+  for (const key of Object.keys(extraEnv)) {
+    const lower = key.toLowerCase();
+    for (const existing of Object.keys(base)) {
+      if (existing.toLowerCase() === lower) delete base[existing];
+    }
+  }
+  const command = spawn(process.execPath, [cli, ...args], { env: { ...base, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let stdout = '', stderr = '';
   command.stdout.on('data', chunk => { stdout += chunk; });
   command.stderr.on('data', chunk => { stderr += chunk; });

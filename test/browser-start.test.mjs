@@ -218,7 +218,7 @@ test('start persists launch metadata, reuses matching settings, and fails fast o
   try {
     const launch = p => (browser = spawn(process.execPath, [ready, p], { detached: true, stdio: 'ignore', windowsHide: true }));
     const chromeEnv = { DISPLAY: ':0', PATH: binDir, PI_BROWSER_HARNESS_EXECUTABLE: chromeExe, PI_BROWSER_HARNESS_PROFILE: profileA };
-    const started = await start(false, { dir, launch, env: chromeEnv, platform: 'linux' });
+    const started = await start(false, { dir, launch, env: chromeEnv });
     assert.equal(started.status, 'started');
     assert.equal(started.executable, chromeExe);
     assert.equal(started.engine, 'chromium');
@@ -229,7 +229,7 @@ test('start persists launch metadata, reuses matching settings, and fails fast o
     assert.equal(savedJson.engine, 'chromium');
     assert.equal(savedJson.headless, false);
 
-    const reused = await start(false, { dir, launch: () => assert.fail('matching start must reuse'), env: chromeEnv, platform: 'linux' });
+    const reused = await start(false, { dir, launch: () => assert.fail('matching start must reuse'), env: chromeEnv });
     assert.deepEqual(reused, {
       status: 'running',
       endpoint: started.endpoint,
@@ -240,7 +240,7 @@ test('start persists launch metadata, reuses matching settings, and fails fast o
     });
 
     const bloodEnv = { DISPLAY: ':0', PATH: binDir, PI_BROWSER_HARNESS_EXECUTABLE: 'blood-browser', PI_BROWSER_HARNESS_PROFILE: profileB };
-    const bloodErr = await start(false, { dir, launch: () => assert.fail('mismatch must not launch'), env: bloodEnv, platform: 'linux' }).catch(e => e);
+    const bloodErr = await start(false, { dir, launch: () => assert.fail('mismatch must not launch'), env: bloodEnv }).catch(e => e);
     assert.ok(bloodErr instanceof Error);
     assert.match(bloodErr.message, /mismatch/i);
     assert.match(bloodErr.message, /engine=chromium/);
@@ -250,11 +250,11 @@ test('start persists launch metadata, reuses matching settings, and fails fast o
     assert.match(bloodErr.message, /npm run browser -- stop/);
     assert.match(bloodErr.message, /PI_BROWSER_HARNESS_HOME/);
 
-    const profileErr = await start(false, { dir, launch: () => assert.fail('profile mismatch must not launch'), env: { ...chromeEnv, PI_BROWSER_HARNESS_PROFILE: profileB }, platform: 'linux' }).catch(e => e);
+    const profileErr = await start(false, { dir, launch: () => assert.fail('profile mismatch must not launch'), env: { ...chromeEnv, PI_BROWSER_HARNESS_PROFILE: profileB } }).catch(e => e);
     assert.ok(profileErr instanceof Error);
     assert.match(profileErr.message, /profile/);
 
-    const headlessErr = await start(true, { dir, launch: () => assert.fail('headless mismatch must not launch'), env: chromeEnv, platform: 'linux' }).catch(e => e);
+    const headlessErr = await start(true, { dir, launch: () => assert.fail('headless mismatch must not launch'), env: chromeEnv }).catch(e => e);
     assert.ok(headlessErr instanceof Error);
     assert.match(headlessErr.message, /headless/);
 
