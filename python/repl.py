@@ -3076,13 +3076,47 @@ class Tab:
             return tab._webmcp_call(name, args)
 
         def visible(text):
-            found = tab._read("Runtime.evaluate", expression=f"document.body && document.body.innerText.includes({json.dumps(text)})", returnByValue=True)
-            return bool((found.get("result") or {}).get("value"))
+            if not isinstance(text, str) or not text:
+                raise ValueError("visible(text) requires a non-empty string")
+            expr = f"document.body && document.body.innerText.includes({json.dumps(text)})"
+            found = tab._read("Runtime.evaluate", expression=expr, returnByValue=True)
+            if bool((found.get("result") or {}).get("value")):
+                return True
+            with contextlib.suppress(Exception):
+                tab.router.pump()
+            for info in tab.child_sessions_snapshot():
+                sid = info["session_id"]
+                init_done = info.get("init_done")
+                if init_done is not None and not init_done.is_set():
+                    wait_s = min(CHILD_PROBE_TIMEOUT, CHILD_INIT_TIMEOUT, max(0.0, tab.deadline - time.monotonic()))
+                    if wait_s > 0:
+                        init_done.wait(timeout=wait_s)
+                if not tab.is_owned_session(sid):
+                    continue
+                try:
+                    child_found = tab._read(
+                        "Runtime.evaluate",
+                        session_id=sid,
+                        _response_timeout=CHILD_PROBE_TIMEOUT,
+                        expression=expr,
+                        returnByValue=True,
+                    )
+                except Exception:
+                    continue
+                if bool((child_found.get("result") or {}).get("value")):
+                    return True
+            return False
 
-        def wait_for(condition, timeout=10.0):
+        def wait_for(condition, timeout=10.0, gone=False):
+            if not isinstance(gone, bool):
+                raise ValueError("wait_for(gone=...) must be a boolean")
+            if not callable(condition) and (not isinstance(condition, str) or not condition):
+                raise ValueError("wait_for(condition, ...) requires a callable or a non-empty string")
+
             def check():
-                ok = condition() if callable(condition) else visible(condition)
-                return True if ok else None
+                ok = bool(condition()) if callable(condition) else visible(condition)
+                matched = (not ok) if gone else ok
+                return True if matched else None
 
             return tab._poll_until(check, timeout=timeout, interval=0.1, helper_name="wait_for")
 
@@ -3450,7 +3484,7 @@ class Tab:
                 "state": state, "find": find, "click": click, "type": type_, "press": press,
                 "scroll": scroll, "upload": upload, "downloads": downloads, "wait_for_download": wait_for_download,
                 "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
-                "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
+                "visible": visible, "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
                 "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop,
                 "trace_start": trace_start, "trace_stop": trace_stop, "trace_status": trace_status,

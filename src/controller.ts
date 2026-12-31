@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { PreDispatchError } from './bridge-worker.ts';
 import { cdpAlive, endpoint, installation, runtime, type Request } from './client.ts';
 import { OutOfReach, tunnel } from './tunnel.ts';
 
@@ -10,6 +11,8 @@ export type Progress = (text: string) => void;
 export type Transport = (request: Request, signal?: AbortSignal, progress?: Progress) => Promise<any>;
 export type Probe = (origin: string) => Promise<boolean>;
 export type Start = () => Promise<{ endpoint: string }>;
+/** Checks that the bridge runtime is ready before launching a browser or dispatching an open. */
+export type Preflight = () => void | Promise<void>;
 /** The loopback endpoint of the browser on another PC, by ssh name. Throws, with what to do, when there is none. */
 export type Link = (host: string) => Promise<string>;
 export type Outcome = { value: Record<string, any>; image?: string; mimeType?: string; isError: boolean };
@@ -112,7 +115,7 @@ export class Controller {
   /** Turns held or waited for. */
   private queued = 0;
   /** `start` launches the isolated browser when an `open` without endpoint finds none; without it, that open fails. */
-  constructor(private send: Transport, private alive: Probe = cdpAlive, private start?: Start, private link: Link = tunnel) {}
+  constructor(private send: Transport, private alive: Probe = cdpAlive, private start?: Start, private link: Link = tunnel, private preflight?: Preflight) {}
 
 
   /** The browser context of an isolated tab, for the record that outlives this session. */
@@ -358,6 +361,13 @@ export class Controller {
         return { value: { status: 'error', ...(args.tab ? { tab: args.tab } : {}), message: error.message,
           ...(owned ? { recovery: 'Nothing was sent. The tab may still be open there: use the same tab when the PC answers again.' } : {}) }, isError: true };
       }
+      if (error instanceof PreDispatchError) {
+        return { value: { status: 'error', ...(args.tab ? { tab: args.tab } : {}), message: error.message.slice(0, 500),
+          tabs: [...this.tabs.keys()], next: { tool: 'browser_harness', arguments: { action: 'status' } },
+          recovery: owned
+            ? 'Nothing reached the page; the bridge worker failed before dispatch. Fix the cause above and retry, or check status.'
+            : 'Nothing reached a page; no tab was opened. Fix the cause above and retry.' }, isError: true };
+      }
       const origin = dispatched ? owned?.endpoint ?? opening : undefined;
       const dead = origin !== undefined && !await this.alive(origin);
       const text = error instanceof Error ? error.message.slice(0, 500) : 'Browser request failed.';
@@ -414,7 +424,9 @@ export class Controller {
     const colorScheme = validateColorScheme(args.colorScheme);
     const isolatedContext = validateIsolatedContext(args.isolatedContext);
     if (host !== undefined && args.endpoint !== undefined) throw new Error('Use host (another PC) or endpoint (this machine), not both.');
-    let origin = host !== undefined ? await this.link(host) : endpoint(args.endpoint);
+    let origin = host === undefined ? endpoint(args.endpoint) : undefined;
+    await this.preflight?.();
+    if (origin === undefined) origin = await this.link(host!);
     if (this.start && host === undefined && args.endpoint === undefined && !await this.alive(origin)) {
       const started = await this.start().catch(error => { throw new Error(`The isolated browser did not start or answer: ${error.message}`, { cause: error }); });
       origin = endpoint(started.endpoint);
@@ -477,7 +489,7 @@ export class Controller {
         const current = this.tabs.get(tab);
         if (current && typeof reply?.url === 'string' && reply.url) current.url = reply.url;
         return this.cell(tab, reply);
-      }, (error: Error): Outcome => ({ value: { status: 'outcome_uncertain', tab, message: `The tab is open, its page did not load: ${error.message.slice(0, 500)}` }, isError: true }));
+      }, (error: Error): Outcome => ({ value: { status: error instanceof PreDispatchError ? 'error' : 'outcome_uncertain', tab, message: `The tab is open, its page did not load: ${error.message.slice(0, 500)}` }, isError: true }));
     return { value: { ...this.syncChildTabs([from, result], [from, reply]), ...loaded.value, ...opened, status: loaded.value.status }, isError: loaded.isError };
   }
 }
