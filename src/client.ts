@@ -45,19 +45,28 @@ function head(): string | undefined {
   catch { return undefined; }
 }
 
+/** Quotes a filesystem path for copy-pasted shell commands on POSIX shells and Windows. */
+export function quotePath(value: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') return `"${value.replace(/"/g, '""')}"`;
+  return `"${value.replace(/(["\\$`])/g, '\\$1')}"`;
+}
+
 /** The browser-harness in .venv. A pull moves the pin in pyproject.toml, never what is installed: `outdated` says so until the setup runs. */
 export function runtime(home = root): { version?: string; outdated?: string } {
-  const pin = readFileSync(join(home, 'pyproject.toml'), 'utf8').match(/"browser-harness==([^"]+)"/)?.[1];
+  const pyproject = join(home, 'pyproject.toml');
+  const pin = existsSync(pyproject) ? readFileSync(pyproject, 'utf8').match(/"browser-harness==([^"]+)"/)?.[1] : undefined;
   const packages = join(home, '.venv', process.platform === 'win32' ? 'Lib' : 'lib/python3.12', 'site-packages');
   const found = existsSync(packages) ? readdirSync(packages).map(name => name.match(/^browser_harness-(.+)\.dist-info$/)?.[1]).find(Boolean) : undefined;
   return { ...(found ? { version: `browser-harness ${found}` } : {}),
-    ...(found && found !== pin ? { outdated: `browser-harness ${pin} is pinned but ${found} is installed: run cd ${home} && npm run setup` } : {}) };
+    ...(found && found !== pin ? { outdated: `browser-harness ${pin} is pinned but ${found} is installed: run cd ${quotePath(home)} && npm run setup` } : {}) };
 }
 
-export function installation() {
-  const sha = head();
-  return { root: realpathSync.native(root), ...(sha ? { head: sha } : {}), installed: existsSync(python), ...runtime(),
+export function installation(home = root) {
+  const sha = home === root ? head() : undefined;
+  const target = existsSync(home) ? realpathSync.native(home) : home;
+  const py = join(home, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+  return { root: target, ...(sha ? { head: sha } : {}), installed: existsSync(py), ...runtime(home),
     defaultEndpoint: endpoint(), runtimeHome: runtimeHome(),
-    setup: `cd ${root} && npm run setup`, start: `cd ${root} && npm run browser -- start`,
+    setup: `cd ${quotePath(home)} && npm run setup`, start: `cd ${quotePath(home)} && npm run browser -- start`,
     scope: 'Owned tabs only; status never attaches or launches (it only asks each owned tab\'s browser /json/version). Local CDP. No cloud, telemetry or recordings.' };
 }
