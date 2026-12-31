@@ -295,13 +295,22 @@ class TraceRecorder(DedicatedCDPSession):
                 writer_cm = open(output, 'wb')
             decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if stream_compression == 'gzip' else None
             analyzer = _TraceAnalyzer()
-            parser = _TraceJsonStreamParser(analyzer.feed_event)
+            parser = _TraceJsonStreamParser(
+                analyzer.feed_event,
+                relevant_names=_RELEVANT_EVENT_NAMES,
+                on_skipped_event=analyzer.feed_skipped_event,
+            )
             utf8_decoder = codecs.getincrementaldecoder('utf-8')()
 
             with writer_cm as fh:
+                read_params = {'handle': stream_handle, 'size': IO_READ_CHUNK_SIZE}
+                next_read = self.send('IO.read', read_params)
                 while True:
                     read_timeout = STOP_TIMEOUT if deadline is None else max(1.0, min(STOP_TIMEOUT, deadline - time.monotonic()))
-                    chunk_res = self.send('IO.read', {'handle': stream_handle, 'size': IO_READ_CHUNK_SIZE}).result(timeout=read_timeout)
+                    chunk_res = next_read.result(timeout=read_timeout)
+                    is_eof = not isinstance(chunk_res, dict) or bool(chunk_res.get('eof'))
+                    if not is_eof:
+                        next_read = self.send('IO.read', read_params)
                     raw_data = chunk_res.get('data', '') if isinstance(chunk_res, dict) else ''
                     if raw_data:
                         if chunk_res.get('base64Encoded'):
@@ -327,7 +336,7 @@ class TraceRecorder(DedicatedCDPSession):
                             text = utf8_decoder.decode(chunk, final=False)
                             if text:
                                 parser.feed(text)
-                    if not isinstance(chunk_res, dict) or chunk_res.get('eof'):
+                    if is_eof:
                         break
                 if decompressor is not None:
                     flushed = decompressor.flush()
@@ -405,6 +414,59 @@ class TraceRecorder(DedicatedCDPSession):
 # --- Trace Parsing & Core Web Vitals Extraction ---
 
 _WHITESPACE_RE = re.compile(r'[ \t\n\r]*')
+_OBJ_STEP_RE = re.compile(r'(?:[^"{}\[\]]++|"[^"\\\x00-\x1f]*+(?:\\.[^"\\\x00-\x1f]*+)*+")*+([{}[\]]|")')
+_NUM_FIELD_RE = re.compile(r'[ \t\n\r]*:[ \t\n\r]*(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)[ \t\n\r]*[,}]')
+_TRAILING_COMMA_RE = re.compile(r',[ \t\n\r]*[}\]]')
+_BATCH_TS_DUR_COMPACT_RE = re.compile(r',"ts":(\d+)(?:,"dur":(\d+))?[,}]')
+_BATCH_TS_DUR_REQ_COMPACT_RE = re.compile(r',"ts":(\d+),"dur":(\d+)[,}]')
+_BATCH_TS_DUR_SPACED_RE = re.compile(r', "ts": (\d+)(?:, "dur": (\d+))?[,}]')
+_BATCH_TS_DUR_REQ_SPACED_RE = re.compile(r', "ts": (\d+), "dur": (\d+)[,}]')
+
+
+def _find_json_object_end(buf, start):
+    """Scan a JSON object starting at buf[start] == '{', tracking strings, escapes, and nested braces/brackets."""
+    step_match = _OBJ_STEP_RE.match
+    pos = start + 1
+    stack = ['}']
+    while True:
+        m = step_match(buf, pos)
+        if m is None:
+            return -1
+        tok = m.group(1)
+        pos = m.end()
+        if tok == '{':
+            stack.append('}')
+        elif tok == '[':
+            stack.append(']')
+        elif tok == '}' or tok == ']':
+            if stack[-1] != tok:
+                return -2
+            stack.pop()
+            if not stack:
+                return pos
+        else:
+            return -1
+
+
+def _extract_top_level_number(raw_obj, quoted_key, first_brace):
+    """Extract a unique, unambiguous top-level numeric field from a raw JSON object slice."""
+    idx = raw_obj.find(quoted_key)
+    if idx == -1:
+        return True, None
+    key_len = len(quoted_key)
+    if raw_obj.find(quoted_key, idx + key_len) != -1:
+        return False, None
+    if first_brace != -1 and idx > first_brace:
+        return False, None
+    if idx == 0 or raw_obj[idx - 1] not in '{, \t\n\r':
+        return False, None
+    m = _NUM_FIELD_RE.match(raw_obj, idx + key_len)
+    if m is None:
+        return False, None
+    num_str = m.group(1)
+    if '.' in num_str or 'e' in num_str or 'E' in num_str:
+        return True, float(num_str)
+    return True, int(num_str)
 
 _RELEVANT_EVENT_NAMES = frozenset({
     'thread_name',
@@ -437,14 +499,130 @@ class _TraceJsonStreamParser:
     _STATE_ARRAY_AFTER_ELEM = 8
     _STATE_DONE = 9
 
-    def __init__(self, on_event):
+    def __init__(self, on_event, relevant_names=None, on_skipped_event=None):
         self._on_event = on_event
+        self._on_skipped_event = on_skipped_event
+        self._relevant_re = None
+        self._relevant_name_field_re = None
+        self._batch_analyzer = None
+        self._detected_sep = None
+        if relevant_names and on_skipped_event is not None:
+            escaped = [re.escape(name) for name in sorted(relevant_names)]
+            alt = '|'.join(escaped)
+            self._relevant_re = re.compile('|'.join(f'"{name}"' for name in escaped))
+            self._relevant_name_compact_re = re.compile(r'"name":"(?:' + alt + r')"')
+            self._relevant_name_spaced_re = re.compile(r'"name": "(?:' + alt + r')"')
+            bound_self = getattr(on_skipped_event, '__self__', None)
+            bound_func = getattr(on_skipped_event, '__func__', None)
+            if isinstance(bound_self, _TraceAnalyzer) and bound_func is _TraceAnalyzer.feed_skipped_event:
+                self._batch_analyzer = bound_self
         self._decoder = json.JSONDecoder()
         self._buf = ''
         self._pos = 0
         self._state = self._STATE_ROOT
         self._root_is_object = False
         self._current_key = None
+
+    def _try_skip_clean_batch(self, buf, pos, buf_len):
+        """Fast-path batch processor for large clean regions of traceEvents."""
+        sep = self._detected_sep
+        if sep is None or (buf_len - pos) < 2048:
+            return -1
+        lim = buf_len
+        for bad_ch in ('\\', '[', ']'):
+            idx = buf.find(bad_ch, pos, lim)
+            if idx != -1:
+                lim = idx
+        last_sep = buf.rfind(sep, pos, lim)
+        if last_sep <= pos or (last_sep - pos) < 2048:
+            return -1
+        batch_end = last_sep + 1
+        n_ev = buf.count(sep, pos, batch_end) + 1
+        if n_ev < 16:
+            return -1
+        is_spaced = buf.find('": ', pos, min(pos + 64, batch_end)) != -1
+        ts_dur_req_re = _BATCH_TS_DUR_REQ_SPACED_RE if is_spaced else _BATCH_TS_DUR_REQ_COMPACT_RE
+        ms = ts_dur_req_re.findall(buf, pos, batch_end)
+        if len(ms) == n_ev:
+            dur_present = n_ev
+            need_dur_count = False
+        else:
+            ts_dur_re = _BATCH_TS_DUR_SPACED_RE if is_spaced else _BATCH_TS_DUR_COMPACT_RE
+            ms = ts_dur_re.findall(buf, pos, batch_end)
+            if len(ms) != n_ev:
+                return -1
+            dur_present = buf.count('"dur"', pos, batch_end)
+            need_dur_count = True
+
+        _int = int
+        _len = len
+        t0_len = _len(ms[0][0])
+        min_pair = min(ms)
+        max_pair = max(ms)
+        if _len(min_pair[0]) == t0_len and _len(max_pair[0]) == t0_len and min_pair[0][0] != '0':
+            bmin = _int(min_pair[0])
+            bmax = _int(max_pair[0])
+            if need_dur_count:
+                dur_matched = sum(1 for _, d in ms if d)
+                if dur_matched != dur_present:
+                    return -1
+            if dur_present:
+                cur_max = self._batch_analyzer.max_ts
+                if cur_max is None or bmax > cur_max:
+                    cur_max = bmax
+                thresh = cur_max - 9999
+                thresh_s = str(thresh).zfill(t0_len) if thresh > 0 else ''
+                cands = [(t, d) for t, d in ms if t > thresh_s or _len(d) > 4 or _len(t) != t0_len]
+                for ts_s, dur_s in cands:
+                    if _len(ts_s) != t0_len:
+                        return -1
+                    if dur_s:
+                        if _len(dur_s) > 1 and dur_s[0] == '0':
+                            return -1
+                        ev_end = _int(ts_s) + _int(dur_s)
+                        if ev_end > bmax:
+                            bmax = ev_end
+            elif any(_len(t) != t0_len for t, _ in ms):
+                return -1
+        else:
+            bmin = None
+            bmax = None
+            dur_matched = 0
+            for ts_s, dur_s in ms:
+                if _len(ts_s) > 1 and ts_s[0] == '0':
+                    return -1
+                tv = _int(ts_s)
+                if dur_s:
+                    dur_matched += 1
+                    if _len(dur_s) > 1 and dur_s[0] == '0':
+                        return -1
+                if tv > 0:
+                    if bmin is None or tv < bmin:
+                        bmin = tv
+                    ev_end = tv + _int(dur_s) if dur_s else tv
+                    if bmax is None or ev_end > bmax:
+                        bmax = ev_end
+            if need_dur_count and dur_matched != dur_present:
+                return -1
+
+        raw_decode = self._decoder.raw_decode
+        on_event = self._on_event
+        sep_skip = len(sep) - 1
+        rel_re = self._relevant_name_spaced_re if is_spaced else self._relevant_name_compact_re
+        rel_decoded = 0
+        last_ev_end = -1
+        for m in rel_re.finditer(buf, pos, batch_end):
+            ms_pos = m.start()
+            if ms_pos < last_ev_end:
+                continue
+            ev_start = buf.rfind(sep, pos, ms_pos)
+            ev_start = (ev_start + sep_skip) if ev_start != -1 else pos
+            ev, last_ev_end = raw_decode(buf, ev_start)
+            on_event(ev)
+            rel_decoded += 1
+
+        self._batch_analyzer._feed_skipped_batch(n_ev - rel_decoded, bmin, bmax)
+        return last_sep + sep_skip
 
     def feed(self, text):
         if not text:
@@ -464,6 +642,10 @@ class _TraceJsonStreamParser:
         state = self._state
         raw_decode = self._decoder.raw_decode
         on_event = self._on_event
+        on_skipped_event = self._on_skipped_event
+        relevant_re = self._relevant_re
+        relevant_search = relevant_re.search if relevant_re is not None else None
+        batch_analyzer = self._batch_analyzer
         ws_match = _WHITESPACE_RE.match
 
         while True:
@@ -476,6 +658,53 @@ class _TraceJsonStreamParser:
                         raise json.JSONDecodeError('Expecting value', buf, pos)
                     break
                 ch = buf[pos]
+                if ch == '{' and relevant_search is not None:
+                    if batch_analyzer is not None and self._detected_sep is not None:
+                        next_pos = self._try_skip_clean_batch(buf, pos, buf_len)
+                        if next_pos != -1:
+                            pos = next_pos
+                            continue
+                    end = _find_json_object_end(buf, pos)
+                    if end == -1:
+                        if not final:
+                            break
+                    elif end > pos:
+                        raw_obj = buf[pos:end]
+                        if (
+                            '\\u' not in raw_obj
+                            and relevant_search(raw_obj) is None
+                            and _TRAILING_COMMA_RE.search(raw_obj) is None
+                        ):
+                            first_brace = raw_obj.find('{', 1)
+                            ts_ok, ts_val = _extract_top_level_number(raw_obj, '"ts"', first_brace)
+                            if ts_ok:
+                                dur_ok, dur_val = _extract_top_level_number(raw_obj, '"dur"', first_brace)
+                                if dur_ok:
+                                    obj_end = end
+                                    pos = end
+                                    on_skipped_event(ts_val, dur_val)
+                                    if pos < buf_len and buf[pos] in ' \t\n\r':
+                                        pos = ws_match(buf, pos).end()
+                                    if pos < buf_len:
+                                        sep = buf[pos]
+                                        if sep == ',':
+                                            pos += 1
+                                            if self._detected_sep is None and batch_analyzer is not None:
+                                                next_ws = ws_match(buf, pos).end() if (pos < buf_len and buf[pos] in ' \t\n\r') else pos
+                                                if next_ws < buf_len and buf[next_ws] == '{':
+                                                    cand_sep = buf[obj_end - 1 : next_ws + 1]
+                                                    if len(cand_sep) <= 8:
+                                                        self._detected_sep = cand_sep
+                                            continue
+                                        if sep == ']':
+                                            pos += 1
+                                            state = self._STATE_OBJ_AFTER_VALUE if self._root_is_object else self._STATE_DONE
+                                            continue
+                                        raise json.JSONDecodeError("Expecting ',' delimiter", buf, pos)
+                                    state = self._STATE_ARRAY_AFTER_ELEM
+                                    if final:
+                                        raise json.JSONDecodeError("Expecting ',' delimiter", buf, pos)
+                                    break
                 try:
                     val, end = raw_decode(buf, pos)
                 except json.JSONDecodeError:
@@ -484,6 +713,7 @@ class _TraceJsonStreamParser:
                     break
                 if not final and ch not in '{"[' and (end == buf_len or buf[end] in '.eE+-'):
                     break
+                obj_end = end
                 pos = end
                 on_event(val)
                 if pos < buf_len and buf[pos] in ' \t\n\r':
@@ -492,6 +722,12 @@ class _TraceJsonStreamParser:
                     sep = buf[pos]
                     if sep == ',':
                         pos += 1
+                        if ch == '{' and self._detected_sep is None and batch_analyzer is not None:
+                            next_ws = ws_match(buf, pos).end() if (pos < buf_len and buf[pos] in ' \t\n\r') else pos
+                            if next_ws < buf_len and buf[next_ws] == '{':
+                                cand_sep = buf[obj_end - 1 : next_ws + 1]
+                                if len(cand_sep) <= 8:
+                                    self._detected_sep = cand_sep
                         continue
                     if sep == ']':
                         pos += 1
@@ -722,6 +958,22 @@ class _TraceAnalyzer:
         self.doc_requests = {}  # requestId -> (ts, frame_id, url)
         self.ttfb_candidates = []  # (ts, frame_id, ttfb_ms)
         self.run_tasks = []  # (pid, tid, ts, dur)
+
+    def feed_skipped_event(self, ts=None, dur=None):
+        self.event_count += 1
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
+            if self.min_ts is None or ts < self.min_ts:
+                self.min_ts = ts
+            end_ts = ts + (dur or 0) if isinstance(dur, (int, float)) and not isinstance(dur, bool) else ts
+            if self.max_ts is None or end_ts > self.max_ts:
+                self.max_ts = end_ts
+
+    def _feed_skipped_batch(self, count, min_ts, max_ts):
+        self.event_count += count
+        if min_ts is not None and (self.min_ts is None or min_ts < self.min_ts):
+            self.min_ts = min_ts
+        if max_ts is not None and (self.max_ts is None or max_ts > self.max_ts):
+            self.max_ts = max_ts
 
     def feed_event(self, ev):
         self.event_count += 1
@@ -985,7 +1237,11 @@ def analyze_trace_file(path):
     """Stream-parse a saved Chromium trace (.json or .json.gz) and return its parsed summary."""
     file_path = Path(path)
     analyzer = _TraceAnalyzer()
-    parser = _TraceJsonStreamParser(analyzer.feed_event)
+    parser = _TraceJsonStreamParser(
+        analyzer.feed_event,
+        relevant_names=_RELEVANT_EVENT_NAMES,
+        on_skipped_event=analyzer.feed_skipped_event,
+    )
     utf8_decoder = codecs.getincrementaldecoder('utf-8')()
     opener = gzip.open if str(file_path).lower().endswith('.gz') else open
     with opener(file_path, 'rb') as fh:
