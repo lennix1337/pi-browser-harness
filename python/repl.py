@@ -47,6 +47,7 @@ _DOWNLOAD_NEXT_COUNTER = {}
 CAPTURE_TIMEOUT = 4.0
 CAPTURE_RETRY_TIMEOUT = 60.0
 SETTLE_MS, ACTION_SETTLE_MS = 3000, 800
+AX_POOL_WORKERS = 32
 # A script that clicks, submits or navigates is an action too: a quarter of the real cells act this way.
 JS_ACTION = re.compile(r"\.click\(|\.(?:requestS|s)ubmit\(|dispatchEvent\(|\blocation(?:\.href)?\s*=(?!=)|\blocation\.(?:assign|replace|reload)\(|\bhistory\.(?:back|forward|go)\(")
 
@@ -1336,6 +1337,55 @@ DRAWN_JS = r"""function() {
 }"""
 
 
+_VISIBLE_JS = r"""() => {
+  const out = [];
+  const shown = new Map();
+  const roots = [document];
+  const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+  const filter = {
+    acceptNode(n) {
+      if (n.nodeType === Node.ELEMENT_NODE) {
+        if (skip.has(n.tagName.toUpperCase())) return NodeFilter.FILTER_REJECT;
+        if (n.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) {
+          shown.set(n, true);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        if (n.checkVisibility({checkOpacity: true})) {
+          shown.set(n, false);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        if (getComputedStyle(n).display === 'contents') {
+          let p = n.parentElement;
+          while (p && !shown.has(p)) p = p.parentElement;
+          shown.set(n, p ? shown.get(p) : false);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        return NodeFilter.FILTER_REJECT;
+      }
+      return /\S/.test(n.data) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+    },
+  };
+  for (let i = 0; i < roots.length; i++) {
+    const walk = document.createTreeWalker(roots[i], NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, filter);
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      if (n.nodeType === Node.ELEMENT_NODE) {
+        if (n.shadowRoot) roots.push(n.shadowRoot);
+        if (n.contentDocument) roots.push(n.contentDocument); // same-origin iframe
+        continue;
+      }
+      let e = n.parentElement;
+      if (!e) continue;
+      if (!shown.has(e)) {
+        while (e.parentElement && getComputedStyle(e).display === 'contents') e = e.parentElement;
+        if (!shown.has(e)) shown.set(e, e.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}));
+      }
+      if (shown.get(e)) out.push(n.data);
+    }
+  }
+  return out.join(' ').replace(/\s+/g, ' ').toLowerCase();
+}"""
+
+
 class _VisibleTextMatcher:
     """Cursor-assisted substring matcher for flattened VISIBLE_JS text with exact str.__contains__ semantics."""
 
@@ -1387,9 +1437,13 @@ class _TabAxHelpers(ax.AxHelpers):
         self._node_map = {}
         self._session_slots = {}
         self._next_slot = 1
+        self._last_url = ""
         self.waited = 0.0
         self.waited_for = None
         super().__init__(cdp, log, on_event)
+        old_pool = self._pool
+        self._pool = ThreadPoolExecutor(max_workers=AX_POOL_WORKERS)
+        old_pool.shutdown(wait=False)
 
     def _watch(self):
         return
@@ -1473,9 +1527,9 @@ class _TabAxHelpers(ax.AxHelpers):
 
     def _visible_text(self, session_id=None, timeout_s=None):
         if session_id is None and timeout_s is None:
-            raw = super()._visible_text()
+            raw = self._evaluate(_VISIBLE_JS)
         else:
-            raw = self._evaluate(ax.VISIBLE_JS, session_id=session_id, timeout_s=timeout_s)
+            raw = self._evaluate(_VISIBLE_JS, session_id=session_id, timeout_s=timeout_s)
         return _VisibleTextMatcher(raw) if isinstance(raw, str) else raw
 
     def _probe(self):
@@ -1608,7 +1662,7 @@ class _TabAxHelpers(ax.AxHelpers):
         self.waited = self.waited + settled["ms"] if settled["why"] == "cap" else 0.0
         return settled
 
-    def _capture(self):
+    def _prep_capture(self):
         if self._tab is not None:
             with contextlib.suppress(Exception):
                 self._tab.router.pump()
@@ -1622,66 +1676,90 @@ class _TabAxHelpers(ax.AxHelpers):
                 init_done.wait(timeout=CHILD_INIT_TIMEOUT)
         children = self._child_sessions()
         oopif_target_ids = {info["target_id"] for info in children if info.get("target_id")}
+        return children, oopif_target_ids
 
-        main_frames = None
-        for i in range(21):
-            try:
-                nodes = self.cdp("Accessibility.getFullAXTree")["nodes"]
-                same_proc = []
+    def _fetch_main_subframe(self, url, fid):
+        try:
+            return {"url": url, "nodes": self.cdp("Accessibility.getFullAXTree", frameId=fid)["nodes"], "session_id": None}
+        except Exception:
+            if self._tab is not None and fid:
+                sid = self._tab._attach_oopif_frame(self._tab.session, fid, url=url)
+                if sid:
+                    return None
+            return {"url": url, "nodes": [], "session_id": None}
 
-                def walk(tree):
-                    for child in tree.get("childFrames") or []:
-                        fid = child["frame"]["id"]
-                        if fid not in oopif_target_ids:
-                            same_proc.append((child["frame"].get("url", ""), fid))
-                        walk(child)
-
-                walk(self.cdp("Page.getFrameTree")["frameTree"])
-
-                discovered_children = []
-
-                def frame(c):
+    def _fetch_child_subframe(self, sid, sub_url, sub_fid, vis):
+        try:
+            sub_nodes = self.cdp(
+                "Accessibility.getFullAXTree",
+                session_id=sid,
+                frameId=sub_fid,
+                _response_timeout=CHILD_QUERY_TIMEOUT,
+            )["nodes"]
+            return {"url": sub_url, "nodes": sub_nodes, "session_id": sid, "visible": vis}
+        except Exception:
+            attached_sid = self._tab._attach_oopif_frame(sid, sub_fid, url=sub_url) if (self._tab is not None and sub_fid) else None
+            if not attached_sid and self._tab is not None and sub_fid:
+                for anc_sid, _ in self._tab._ancestor_chain(sid):
                     try:
-                        return {"url": c[0], "nodes": self.cdp("Accessibility.getFullAXTree", frameId=c[1])["nodes"], "session_id": None}
+                        anc_nodes = self.cdp(
+                            "Accessibility.getFullAXTree",
+                            session_id=anc_sid,
+                            frameId=sub_fid,
+                            _response_timeout=CHILD_QUERY_TIMEOUT,
+                        )["nodes"]
+                        anc_session = None if anc_sid == self._main_session() else anc_sid
+                        return {"url": sub_url, "nodes": anc_nodes, "session_id": anc_session}
                     except Exception:
-                        if self._tab is not None and c[1]:
-                            sid = self._tab._attach_oopif_frame(self._tab.session, c[1], url=c[0])
-                            if sid:
-                                discovered_children.append(sid)
-                                return None
-                        return {"url": c[0], "nodes": [], "session_id": None}
+                        continue
+            return None
 
-                mapped = [f for f in self._pool.map(frame, same_proc) if f is not None]
-                main_frames = [{"url": "", "nodes": nodes, "session_id": None}, *mapped]
-                break
-            except Exception as e:
-                if i >= 20 or not ax.is_context_loss(e):
-                    raise
-                time.sleep(0.05)
-
-        children = self._child_sessions()
-        if not children:
-            return main_frames
-
-        captured_sids = set()
-        child_frames = []
-
-        def capture_child(info):
+    def _submit_child_wave1(self, children, captured_sids):
+        entries = []
+        for info in children:
             sid = info["session_id"]
-            if not self._tab.is_owned_session(sid):
-                return []
+            captured_sids.add(sid)
+            if self._tab is not None and not self._tab.is_owned_session(sid):
+                continue
             init_done = info.get("init_done")
             if init_done is not None and not init_done.is_set():
                 init_done.wait(timeout=CHILD_INIT_TIMEOUT)
+            if self._tab is not None and not self._tab.is_owned_session(sid):
+                continue
+            ax_fut = self._pool.submit(
+                self.cdp,
+                "Accessibility.getFullAXTree",
+                session_id=sid,
+                _response_timeout=CHILD_QUERY_TIMEOUT,
+            )
+            ft_fut = self._pool.submit(
+                self.cdp,
+                "Page.getFrameTree",
+                session_id=sid,
+                _response_timeout=CHILD_QUERY_TIMEOUT,
+            )
+            vis_fut = self._pool.submit(
+                self._visible_text,
+                session_id=sid,
+                timeout_s=CHILD_QUERY_TIMEOUT,
+            )
+            entries.append((info, sid, ax_fut, ft_fut, vis_fut))
+        return entries
+
+    def _collect_child_wave1_and_submit_wave2(self, wave1_entries):
+        wave2_entries = []
+        known_targets = {c["target_id"] for c in self._child_sessions() if c.get("target_id")}
+        for info, sid, ax_fut, ft_fut, vis_fut in wave1_entries:
             try:
-                nodes = self.cdp("Accessibility.getFullAXTree", session_id=sid, _response_timeout=CHILD_QUERY_TIMEOUT)["nodes"]
+                nodes = ax_fut.result()["nodes"]
             except Exception:
-                return []
+                ft_fut.cancel()
+                vis_fut.cancel()
+                continue
             url = info.get("url") or ""
             subframes = []
-            known_targets = {c["target_id"] for c in self._child_sessions() if c.get("target_id")}
             try:
-                ft = self.cdp("Page.getFrameTree", session_id=sid, _response_timeout=CHILD_QUERY_TIMEOUT)["frameTree"]
+                ft = ft_fut.result()["frameTree"]
                 url = (ft.get("frame") or {}).get("url") or url
 
                 def walk_sub(tree):
@@ -1695,94 +1773,210 @@ class _TabAxHelpers(ax.AxHelpers):
             except Exception:
                 pass
             try:
-                vis = self._visible_text(session_id=sid, timeout_s=CHILD_QUERY_TIMEOUT)
+                vis = vis_fut.result()
             except Exception:
                 vis = None
-            out = [{"url": url, "nodes": nodes, "session_id": sid, "visible": vis}]
-            for sub_url, sub_fid in subframes:
-                try:
-                    sub_nodes = self.cdp(
-                        "Accessibility.getFullAXTree",
-                        session_id=sid,
-                        frameId=sub_fid,
-                        _response_timeout=CHILD_QUERY_TIMEOUT,
-                    )["nodes"]
-                    out.append({"url": sub_url, "nodes": sub_nodes, "session_id": sid, "visible": vis})
-                except Exception:
-                    attached_sid = self._tab._attach_oopif_frame(sid, sub_fid, url=sub_url) if (self._tab is not None and sub_fid) else None
-                    if not attached_sid and self._tab is not None and sub_fid:
-                        for anc_sid, _ in self._tab._ancestor_chain(sid):
-                            try:
-                                anc_nodes = self.cdp(
-                                    "Accessibility.getFullAXTree",
-                                    session_id=anc_sid,
-                                    frameId=sub_fid,
-                                    _response_timeout=CHILD_QUERY_TIMEOUT,
-                                )["nodes"]
-                                anc_session = None if anc_sid == self._main_session() else anc_sid
-                                out.append({"url": sub_url, "nodes": anc_nodes, "session_id": anc_session})
-                                break
-                            except Exception:
-                                continue
-            return out
+            root_frame = {"url": url, "nodes": nodes, "session_id": sid, "visible": vis}
+            sub_futs = [
+                self._pool.submit(self._fetch_child_subframe, sid, sub_url, sub_fid, vis)
+                for sub_url, sub_fid in subframes
+            ]
+            wave2_entries.append((root_frame, sub_futs))
+        return wave2_entries
 
-        while True:
-            pending = [c for c in self._child_sessions() if c["session_id"] not in captured_sids]
-            if not pending:
-                break
-            for c in pending:
-                captured_sids.add(c["session_id"])
-            for group in self._pool.map(capture_child, pending):
-                child_frames.extend(group)
-        return [*main_frames, *child_frames]
+    def _finish_child_wave2(self, wave2_entries):
+        out = []
+        for root_frame, sub_futs in wave2_entries:
+            out.append(root_frame)
+            for fut in sub_futs:
+                frame = fut.result()
+                if frame is not None:
+                    out.append(frame)
+        return out
 
-    def _file_inputs_for(self, session_id=None, timeout_s=None):
+    def _resolve_main_wave1_and_submit_wave2(self, main_ax_fut, main_ft_fut, oopif_target_ids):
+        for i in range(21):
+            try:
+                nodes = main_ax_fut.result()["nodes"]
+                ft = main_ft_fut.result()["frameTree"]
+                same_proc = []
+
+                def walk(tree):
+                    for child in tree.get("childFrames") or []:
+                        fid = child["frame"]["id"]
+                        if fid not in oopif_target_ids:
+                            same_proc.append((child["frame"].get("url", ""), fid))
+                        walk(child)
+
+                walk(ft)
+                sub_futs = [
+                    self._pool.submit(self._fetch_main_subframe, sub_url, sub_fid)
+                    for sub_url, sub_fid in same_proc
+                ]
+                return nodes, sub_futs
+            except Exception as e:
+                main_ax_fut.cancel()
+                main_ft_fut.cancel()
+                if i >= 20 or not ax.is_context_loss(e):
+                    raise
+                time.sleep(0.05)
+                main_ax_fut = self._pool.submit(self.cdp, "Accessibility.getFullAXTree")
+                main_ft_fut = self._pool.submit(self.cdp, "Page.getFrameTree")
+        raise AssertionError("unreachable")
+
+    def _capture(self):
+        children, oopif_target_ids = self._prep_capture()
+        captured_sids = set()
+        main_ax_fut = self._pool.submit(self.cdp, "Accessibility.getFullAXTree")
+        main_ft_fut = self._pool.submit(self.cdp, "Page.getFrameTree")
+        child_wave1 = self._submit_child_wave1(children, captured_sids)
+        pending_futs = [main_ax_fut, main_ft_fut] + [
+            f for _, _, ax_f, ft_f, vis_f in child_wave1 for f in (ax_f, ft_f, vis_f)
+        ]
+        try:
+            main_nodes, main_sub_futs = self._resolve_main_wave1_and_submit_wave2(main_ax_fut, main_ft_fut, oopif_target_ids)
+            child_wave2 = self._collect_child_wave1_and_submit_wave2(child_wave1)
+            pending_futs.extend(main_sub_futs)
+            pending_futs.extend(f for _, sub_futs in child_wave2 for f in sub_futs)
+
+            mapped = [f for f in (fut.result() for fut in main_sub_futs) if f is not None]
+            main_frames = [{"url": "", "nodes": main_nodes, "session_id": None}, *mapped]
+            child_frames = self._finish_child_wave2(child_wave2)
+
+            while True:
+                pending_children = [c for c in self._child_sessions() if c["session_id"] not in captured_sids]
+                if not pending_children:
+                    break
+                batch_wave1 = self._submit_child_wave1(pending_children, captured_sids)
+                batch_wave2 = self._collect_child_wave1_and_submit_wave2(batch_wave1)
+                child_frames.extend(self._finish_child_wave2(batch_wave2))
+            return [*main_frames, *child_frames]
+        except BaseException:
+            for fut in pending_futs:
+                fut.cancel()
+            raise
+
+    def _file_input_ids_for(self, session_id=None, timeout_s=None):
         extra = {"_response_timeout": timeout_s} if timeout_s is not None else {}
         root = self.cdp("DOM.getDocument", session_id=session_id, depth=0, **extra)["root"]
         ids = self.cdp("DOM.querySelectorAll", session_id=session_id, nodeId=root["nodeId"], selector="input[type=file]", **extra)["nodeIds"]
-        return [(session_id, self.cdp("DOM.describeNode", session_id=session_id, nodeId=i, **extra)["node"]) for i in ids]
+        return list(ids)
 
-    def _all_file_inputs(self):
-        results = []
-        try:
-            results.extend(self._file_inputs_for(None))
-        except Exception:
-            pass
-        children = self._child_sessions()
-        if not children:
-            return results
+    def _submit_file_input_ids(self, children):
+        sessions = [(None, None), *((info["session_id"], CHILD_QUERY_TIMEOUT) for info in children)]
+        return [
+            (sid, timeout_s, self._pool.submit(self._file_input_ids_for, sid, timeout_s))
+            for sid, timeout_s in sessions
+        ]
 
-        def child_files(info):
-            sid = info["session_id"]
+    def _finish_file_inputs(self, id_futs):
+        describe_groups = []
+        for sid, timeout_s, fut in id_futs:
             try:
-                return self._file_inputs_for(sid, timeout_s=CHILD_QUERY_TIMEOUT)
+                ids = fut.result()
             except Exception:
-                return []
-
-        for group in self._pool.map(child_files, children):
-            results.extend(group)
+                continue
+            if not ids:
+                continue
+            extra = {"_response_timeout": timeout_s} if timeout_s is not None else {}
+            node_futs = [
+                self._pool.submit(self.cdp, "DOM.describeNode", session_id=sid, nodeId=node_id, **extra)
+                for node_id in ids
+            ]
+            describe_groups.append((sid, node_futs))
+        results = []
+        for sid, node_futs in describe_groups:
+            session_nodes = []
+            try:
+                for fut in node_futs:
+                    session_nodes.append((sid, fut.result()["node"]))
+            except Exception:
+                session_nodes = []
+            results.extend(session_nodes)
         return results
 
-    def state(self, max=3000):
+    def _file_inputs_for(self, session_id=None, timeout_s=None):
+        ids = self._file_input_ids_for(session_id=session_id, timeout_s=timeout_s)
+        if not ids:
+            return []
+        extra = {"_response_timeout": timeout_s} if timeout_s is not None else {}
+        futs = [self._pool.submit(self.cdp, "DOM.describeNode", session_id=session_id, nodeId=i, **extra) for i in ids]
+        return [(session_id, fut.result()["node"]) for fut in futs]
+
+    def _all_file_inputs(self):
+        return self._finish_file_inputs(self._submit_file_input_ids(self._child_sessions()))
+
+    def state(self, max=3000, post_settle=None):
         """The page as one list in page order, including attached cross-origin iframe sessions."""
+        self._last_url = ""
         since = self.acted_at if self.acted else 0
         self.acted = False
         settled = self.settle(cap_ms=3000, since=since)
         probe = settled.get("probe")
-        frames_job = self._pool.submit(self._capture)
-        info_job = None if probe else self._pool.submit(self._info)
-        visible_job = self._pool.submit(self._visible_text)
-        files_job = None if probe and probe.get("files") is False else self._pool.submit(self._all_file_inputs)
-        frames = frames_job.result()
-        info = probe or info_job.result()
+        need_files = not (probe and probe.get("files") is False)
+        custom_capture = "_capture" in self.__dict__ or type(self)._capture is not _TabAxHelpers._capture
+        pending_futs = []
         try:
-            main_visible = visible_job.result()
-        except Exception:
-            main_visible = None
-        try:
-            files = files_job.result() if files_job else []
-        except Exception:
-            files = []
+            if custom_capture:
+                info_fut = None if probe else self._pool.submit(self._info)
+                visible_fut = self._pool.submit(self._visible_text)
+                post_settle_fut = self._pool.submit(post_settle) if post_settle is not None else None
+                file_id_futs = self._submit_file_input_ids(self._child_sessions()) if need_files else []
+                pending_futs = [f for f in (info_fut, visible_fut, post_settle_fut) if f is not None] + [f for _, _, f in file_id_futs]
+                frames = self._capture()
+            else:
+                children, oopif_target_ids = self._prep_capture()
+                captured_sids = set()
+                main_ax_fut = self._pool.submit(self.cdp, "Accessibility.getFullAXTree")
+                main_ft_fut = self._pool.submit(self.cdp, "Page.getFrameTree")
+                info_fut = None if probe else self._pool.submit(self._info)
+                visible_fut = self._pool.submit(self._visible_text)
+                post_settle_fut = self._pool.submit(post_settle) if post_settle is not None else None
+                file_id_futs = self._submit_file_input_ids(children) if need_files else []
+                child_wave1 = self._submit_child_wave1(children, captured_sids)
+                pending_futs = (
+                    [main_ax_fut, main_ft_fut]
+                    + [f for f in (info_fut, visible_fut, post_settle_fut) if f is not None]
+                    + [f for _, _, f in file_id_futs]
+                    + [f for _, _, ax_f, ft_f, vis_f in child_wave1 for f in (ax_f, ft_f, vis_f)]
+                )
+
+                main_nodes, main_sub_futs = self._resolve_main_wave1_and_submit_wave2(main_ax_fut, main_ft_fut, oopif_target_ids)
+                child_wave2 = self._collect_child_wave1_and_submit_wave2(child_wave1)
+                pending_futs.extend(main_sub_futs)
+                pending_futs.extend(f for _, sub_futs in child_wave2 for f in sub_futs)
+
+                mapped = [f for f in (fut.result() for fut in main_sub_futs) if f is not None]
+                main_frames = [{"url": "", "nodes": main_nodes, "session_id": None}, *mapped]
+                child_frames = self._finish_child_wave2(child_wave2)
+
+                while True:
+                    pending_children = [c for c in self._child_sessions() if c["session_id"] not in captured_sids]
+                    if not pending_children:
+                        break
+                    batch_wave1 = self._submit_child_wave1(pending_children, captured_sids)
+                    batch_wave2 = self._collect_child_wave1_and_submit_wave2(batch_wave1)
+                    child_frames.extend(self._finish_child_wave2(batch_wave2))
+
+                frames = [*main_frames, *child_frames]
+
+            info = probe or info_fut.result()
+            url = info.get("url") if isinstance(info, dict) else ""
+            self._last_url = url if isinstance(url, str) else ""
+            try:
+                main_visible = visible_fut.result()
+            except Exception:
+                main_visible = None
+            try:
+                files = self._finish_file_inputs(file_id_futs) if file_id_futs else []
+            except Exception:
+                files = []
+            if post_settle_fut is not None:
+                post_settle_fut.result()
+        except BaseException:
+            for fut in pending_futs:
+                fut.cancel()
+            raise
         previous = self.last
         self.last = {}
         new_node_map = {}
@@ -3543,8 +3737,17 @@ class Tab:
         raise RuntimeError(f"WebMCP tool {name!r} failed: {outcome.get('error') or 'tool error'}")
 
     def _state(self, max=3000):
-        out = self.ax.state(max=max)
-        tools = self._webmcp_list(quiet=True)
+        if isinstance(self.ax, _TabAxHelpers):
+            tools_box = []
+
+            def fetch_webmcp():
+                tools_box.append(self._webmcp_list(quiet=True))
+
+            out = self.ax.state(max=max, post_settle=fetch_webmcp)
+            tools = tools_box[0] if tools_box else []
+        else:
+            out = self.ax.state(max=max)
+            tools = self._webmcp_list(quiet=True)
         names = [ax.norm(t.get("name")) for t in tools if isinstance(t, dict) and ax.norm(t.get("name"))]
         if not names:
             return out
@@ -3643,13 +3846,18 @@ class Tab:
             reports, self.download_reports = self.download_reports, []
         return reports
 
-    def _finish(self, status, error=None):
+    def _fresh_state_url(self):
+        url = getattr(self._ax, "_last_url", None) if self._ax is not None else None
+        return url if isinstance(url, str) and url else None
+
+    def _finish(self, status, error=None, state_url=None):
         # A cell that acted ends with the page, so the next step starts from what is there now.
         if self._ax is not None and getattr(self._ax, "acted", False):
             try:
                 if time.monotonic() >= self.deadline:
                     raise TimeoutError("the cell used its whole time")
                 self._state()
+                state_url = self._fresh_state_url()
             except Exception as failure:
                 self._emit(f"[state unavailable: {str(failure)[:200]}]")
         with contextlib.suppress(Exception):
@@ -3661,7 +3869,12 @@ class Tab:
         output = "".join(self.buffer)
         if len(output) > OUTPUT_LIMIT:
             output = output[:OUTPUT_LIMIT // 2] + "\n... output cut ...\n" + output[-OUTPUT_LIMIT // 2:]
-        result = {"status": status, "output": output, "url": self._page_url()}
+        if isinstance(state_url, str) and state_url:
+            self.url = state_url
+            url = state_url
+        else:
+            url = self._page_url()
+        result = {"status": status, "output": output, "url": url}
         if error:
             result["error"] = error
         return result
@@ -3704,12 +3917,14 @@ class Tab:
         self.buffer = []
         stdout = _Writer(self.buffer)
         failure = None
+        state_url = None
         with contextlib.redirect_stdout(stdout):
             try:
                 self._state(max=max)
+                state_url = self._fresh_state_url()
             except BaseException as error:
                 failure = error
-        return self._finish("error", self._describe(failure)) if failure else self._finish("ok")
+        return self._finish("error", self._describe(failure)) if failure else self._finish("ok", state_url=state_url)
 
     def _resolve_element_object(self, id=None, selector=None, *, helper_name="screenshot"):
         if helper_name == "screenshot":

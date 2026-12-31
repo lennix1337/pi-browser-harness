@@ -3,11 +3,17 @@ dialog policy and event routing. No browser: browser_harness.helpers is replaced
 import contextlib
 import gc
 import importlib.util
+import json
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
 import unittest
+import urllib.request
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1926,13 +1932,20 @@ class VisibleTextMatcher(unittest.TestCase):
     def test_tab_ax_helpers_visible_text_wraps_strings_only(self):
         helper = repl._TabAxHelpers(cdp=lambda *a, **kw: {})
         self.addCleanup(helper.close)
-        with patch.object(repl.ax.AxHelpers, "_visible_text", return_value="hello world"):
+        with patch.object(helper, "_evaluate", return_value="hello world") as mock_eval:
             wrapped = helper._visible_text()
             self.assertIsInstance(wrapped, repl._VisibleTextMatcher)
             self.assertTrue("hello" in wrapped)
             self.assertFalse("missing" in wrapped)
-        with patch.object(repl.ax.AxHelpers, "_visible_text", return_value=None):
+            mock_eval.assert_called_once_with(repl._VISIBLE_JS)
+        with patch.object(helper, "_evaluate", return_value="frame text") as mock_eval:
+            wrapped = helper._visible_text(session_id="sid-1", timeout_s=2.5)
+            self.assertIsInstance(wrapped, repl._VisibleTextMatcher)
+            self.assertTrue("frame text" in wrapped)
+            mock_eval.assert_called_once_with(repl._VISIBLE_JS, session_id="sid-1", timeout_s=2.5)
+        with patch.object(helper, "_evaluate", return_value=None) as mock_eval:
             self.assertIsNone(helper._visible_text())
+            mock_eval.assert_called_once_with(repl._VISIBLE_JS)
 
     def _make_state_helper(self, nodes, visible_text, use_matcher=True):
         helper = repl._TabAxHelpers(cdp=lambda *a, **kw: {}, log=lambda *a, **kw: None)
@@ -2005,6 +2018,310 @@ class VisibleTextMatcher(unittest.TestCase):
                 t_large = measure(large_helper)
                 # 8x node count: O(N) grows ~8x while O(N^2) grows ~64x.
                 self.assertLess(t_large, max(t_small * 24, 0.25))
+
+
+def _find_chrome_executable():
+    candidates = [
+        os.environ.get("PI_BROWSER_HARNESS_EXECUTABLE"),
+        shutil.which("google-chrome"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+class VisibleJsBrowserTests(unittest.TestCase):
+    """Browser equivalence and pruning regression tests for repl._VISIBLE_JS vs ax.VISIBLE_JS."""
+
+    @classmethod
+    def setUpClass(cls):
+        chrome = _find_chrome_executable()
+        if not chrome:
+            raise unittest.SkipTest("Chrome executable not found")
+        from websockets.sync.client import connect
+
+        cls._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        args = [
+            chrome,
+            "--headless=new",
+            "--disable-gpu",
+            "--remote-debugging-port=0",
+            f"--user-data-dir={cls._tmpdir.name}",
+            "about:blank",
+        ]
+        if os.name != "nt":
+            args.insert(2, "--no-sandbox")
+        cls._proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        port = None
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            line = cls._proc.stderr.readline()
+            if not line:
+                break
+            if "DevTools listening on" in line:
+                ws_url = line.split("DevTools listening on ", 1)[1].strip()
+                port = ws_url.split(":", 2)[2].split("/", 1)[0]
+                break
+        if not port:
+            cls._proc.terminate()
+            cls._proc.wait(timeout=5)
+            cls._tmpdir.cleanup()
+            raise RuntimeError("Failed to start headless Chrome for VisibleJsBrowserTests")
+
+        targets = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=5).read())
+        page = next(t for t in targets if t.get("type") == "page")
+        cls._ws = connect(page["webSocketDebuggerUrl"])
+        cls._msg_id = 0
+        cls._cdp("Page.enable")
+        cls._frame_id = cls._cdp("Page.getFrameTree")["frameTree"]["frame"]["id"]
+
+    @classmethod
+    def tearDownClass(cls):
+        ws = getattr(cls, "_ws", None)
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                ws.close()
+        proc = getattr(cls, "_proc", None)
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+                proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(Exception):
+                        stream.close()
+        tmpdir = getattr(cls, "_tmpdir", None)
+        if tmpdir is not None:
+            tmpdir.cleanup()
+
+    @classmethod
+    def _cdp(cls, method, **params):
+        cls._msg_id += 1
+        mid = cls._msg_id
+        cls._ws.send(json.dumps({"id": mid, "method": method, "params": params}))
+        while True:
+            msg = json.loads(cls._ws.recv())
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP error for {method}: {msg['error']}")
+                return msg.get("result", {})
+
+    @classmethod
+    def _eval(cls, expression):
+        res = cls._cdp("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True)
+        if res.get("exceptionDetails"):
+            raise RuntimeError(str(res["exceptionDetails"]))
+        return (res.get("result") or {}).get("value")
+
+    @classmethod
+    def _set_html(cls, html):
+        cls._cdp("Page.setDocumentContent", frameId=cls._frame_id, html=html)
+        # Wait for any srcdoc iframes to finish loading.
+        for _ in range(50):
+            ready = cls._eval(
+                "(() => Array.from(document.querySelectorAll('iframe'))"
+                ".every(f => f.contentDocument && f.contentDocument.readyState === 'complete'))()"
+            )
+            if ready:
+                break
+            time.sleep(0.02)
+
+    def test_visible_js_matches_upstream_across_visibility_edge_cases(self):
+        html = """<!doctype html>
+<html>
+<head>
+  <title>Page Title Hidden</title>
+  <style>.hidden { content: "hidden style payload"; }</style>
+</head>
+<body>
+  <p>  Hello   WORLD  </p>
+  <script>window.__ignored = "hidden script payload";</script>
+  <noscript>hidden noscript payload</noscript>
+  <template><p>hidden template payload</p></template>
+
+  <div style="display:none">
+    <p>display none hidden</p>
+    <div><span>nested display none</span></div>
+  </div>
+
+  <div style="opacity:0">
+    <p>opacity zero hidden</p>
+    <span style="opacity:1">nested opacity one still hidden</span>
+  </div>
+
+  <div style="content-visibility:hidden">
+    <p>content visibility hidden child</p>
+  </div>
+
+  <div style="display:contents">
+    <span>display contents visible</span>
+    <div style="display:contents"><em>nested contents visible</em></div>
+  </div>
+
+  <div style="visibility:hidden">
+    visibility hidden parent
+    <span style="visibility:visible">visibility visible child</span>
+    <span style="display:contents">contents under hidden</span>
+  </div>
+
+  <div id="shadow-host"></div>
+  <div id="contents-shadow-host" style="display:contents"></div>
+
+  <iframe id="same-origin-frame" srcdoc='
+    <!doctype html><html><body>
+      <script>window.__f = "iframe hidden script";</script>
+      <p>iframe visible text</p>
+      <p style="display:none">iframe hidden none</p>
+      <p style="opacity:0">iframe hidden opacity</p>
+      <div style="display:contents"><span>iframe contents visible</span></div>
+      <div style="visibility:hidden">
+        iframe vh parent
+        <span style="visibility:visible">iframe vv child</span>
+      </div>
+    </body></html>
+  '></iframe>
+
+  <script>
+    const sr = document.getElementById('shadow-host').attachShadow({mode: 'open'});
+    sr.innerHTML = `
+      <style>.s { color: red; }</style>
+      <p>shadow visible text</p>
+      <p style="display:none">shadow hidden none</p>
+      <p style="opacity:0">shadow hidden opacity</p>
+      <div style="display:contents"><span>shadow contents visible</span></div>
+      <div style="visibility:hidden">
+        shadow vh parent
+        <span style="visibility:visible">shadow vv child</span>
+      </div>
+    `;
+    const csr = document.getElementById('contents-shadow-host').attachShadow({mode: 'open'});
+    csr.innerHTML = '<p>contents host shadow visible</p>';
+  </script>
+</body>
+</html>"""
+        self._set_html(html)
+        expected = self._eval(f"({repl.ax.VISIBLE_JS})()")
+        actual = self._eval(f"({repl._VISIBLE_JS})()")
+        self.assertEqual(actual, expected)
+
+        for visible in (
+            "hello world",
+            "display contents visible",
+            "nested contents visible",
+            "visibility visible child",
+            "shadow visible text",
+            "shadow contents visible",
+            "shadow vv child",
+            "contents host shadow visible",
+            "iframe visible text",
+            "iframe contents visible",
+            "iframe vv child",
+        ):
+            self.assertIn(visible, actual)
+
+        for hidden in (
+            "hidden style payload",
+            "hidden script payload",
+            "hidden noscript payload",
+            "hidden template payload",
+            "display none hidden",
+            "nested display none",
+            "opacity zero hidden",
+            "nested opacity one still hidden",
+            "content visibility hidden child",
+            "visibility hidden parent",
+            "contents under hidden",
+            "shadow hidden none",
+            "shadow hidden opacity",
+            "shadow vh parent",
+            "iframe hidden script",
+            "iframe hidden none",
+            "iframe hidden opacity",
+            "iframe vh parent",
+        ):
+            self.assertNotIn(hidden, actual)
+
+    def test_visible_js_prunes_hidden_subtrees_and_skips_get_computed_style(self):
+        big_script = "const s = '" + ("x" * 60_000) + "';"
+        big_style = ".unused { content: '" + ("y" * 60_000) + "'; }"
+        html = f"""<!doctype html>
+<html>
+<head><style>{big_style}</style></head>
+<body>
+  <script>{big_script}</script>
+  <div id="hidden-none" style="display:none"></div>
+  <div id="hidden-op0" style="opacity:0"></div>
+  <div id="contents-wrap" style="display:contents"><span class="vis">contents visible</span></div>
+  <div id="vh-wrap" style="visibility:hidden">vh hidden<span class="vis" style="visibility:visible">vh visible</span></div>
+  <div id="visible-list"></div>
+  <script>
+    const hiddenNone = document.getElementById('hidden-none');
+    const hiddenOp0 = document.getElementById('hidden-op0');
+    const visibleList = document.getElementById('visible-list');
+    let fragNone = document.createDocumentFragment();
+    let fragOp0 = document.createDocumentFragment();
+    let fragVis = document.createDocumentFragment();
+    for (let i = 0; i < 2500; i++) {{
+      const a = document.createElement('div');
+      a.className = 'pruned-none';
+      a.textContent = 'hidden none item ' + i;
+      fragNone.appendChild(a);
+      const b = document.createElement('div');
+      b.className = 'pruned-op0';
+      b.textContent = 'hidden op0 item ' + i;
+      fragOp0.appendChild(b);
+    }}
+    for (let i = 0; i < 500; i++) {{
+      const p = document.createElement('p');
+      p.className = 'vis';
+      p.textContent = 'visible item ' + i;
+      fragVis.appendChild(p);
+    }}
+    hiddenNone.appendChild(fragNone);
+    hiddenOp0.appendChild(fragOp0);
+    visibleList.appendChild(fragVis);
+  </script>
+</body>
+</html>"""
+        self._set_html(html)
+
+        measure_js = """(fn) => {
+          const orig = window.getComputedStyle;
+          let totalCalls = 0;
+          let visibleCalls = 0;
+          let prunedDescendantCalls = 0;
+          window.getComputedStyle = function(el, pseudo) {
+            totalCalls++;
+            if (el && el.classList) {
+              if (el.classList.contains('vis')) visibleCalls++;
+              if (el.classList.contains('pruned-none') || el.classList.contains('pruned-op0')) prunedDescendantCalls++;
+            }
+            return orig.call(this, el, pseudo);
+          };
+          try {
+            const t0 = performance.now();
+            const text = fn();
+            const ms = performance.now() - t0;
+            return {text, ms, totalCalls, visibleCalls, prunedDescendantCalls};
+          } finally {
+            window.getComputedStyle = orig;
+          }
+        }"""
+
+        old = self._eval(f"({measure_js})({repl.ax.VISIBLE_JS})")
+        new = self._eval(f"({measure_js})({repl._VISIBLE_JS})")
+
+        self.assertEqual(new["text"], old["text"])
+        self.assertEqual(new["visibleCalls"], 0)
+        self.assertEqual(new["prunedDescendantCalls"], 0)
+        self.assertGreaterEqual(old["totalCalls"], 5000)
+        self.assertLess(new["totalCalls"], 10)
 
 
 class EffectTracking(unittest.TestCase):
@@ -3572,6 +3889,387 @@ class PermissionsTest(unittest.TestCase):
         browser_calls = [m for m, _, _ in harness.calls if m.startswith("Browser.")]
         self.assertEqual(browser_calls, [])
         self.assertIn("isolatedContext", res["output"])
+
+
+class StateCaptureConcurrency(unittest.TestCase):
+    def _make_real_ax_tab(self):
+        harness = Harness(self)
+        router = repl.Router(min_interval=0)
+        tab = repl.Tab(router, ENDPOINT, "owned-target", "owned-session")
+        self.addCleanup(tab.close)
+        return harness, router, tab
+
+    def _attach_ready_child(self, router, tab, sid, target_id, url, parent="owned-session", depth=1):
+        tab.on_child_attached(sid, parent, target_id, url, depth)
+        router.register_child(sid, tab)
+        tab._child_sessions[sid]["init_done"].set()
+
+    def test_simple_state_overlaps_post_settle_cdp_and_skips_target_info(self):
+        harness, _, tab = self._make_real_ax_tab()
+        barrier = threading.Barrier(4, timeout=2.0)
+        main_nodes = [
+            {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
+            {"nodeId": "2", "role": {"value": "button"}, "name": {"value": "Go"}, "backendDOMNodeId": 10},
+        ]
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            harness.calls.append((method, session_id, params))
+            if method == "Accessibility.getFullAXTree":
+                barrier.wait()
+                return {"nodes": main_nodes}
+            if method == "Page.getFrameTree":
+                barrier.wait()
+                return {"frameTree": {"frame": {"id": "owned-target", "url": "https://simple.test/home"}, "childFrames": []}}
+            if method == "Runtime.evaluate":
+                expr = params.get("expression", "")
+                if "w.__buObs" in expr:
+                    return {"result": {"value": {"idle": 500, "ready": "complete", "url": "https://simple.test/home", "title": "Simple", "n": 1, "doc": 0.1, "files": False}}}
+                if "createTreeWalker" in expr:
+                    barrier.wait()
+                    return {"result": {"value": "go"}}
+                if "modelContext" in expr:
+                    barrier.wait()
+                    return {"result": {"value": [{"name": "search_docs"}]}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            res = tab.state(max=3000)
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["url"], "https://simple.test/home")
+            self.assertEqual(tab.url, "https://simple.test/home")
+            self.assertIn('[10] button "Go"', res["output"])
+            self.assertIn("webmcp: search_docs", res["output"])
+            target_info_calls = [c for c in harness.calls if c[0] == "Target.getTargetInfo"]
+            self.assertEqual(target_info_calls, [])
+
+            # Acting cell also reuses fresh URL from _state() and skips Target.getTargetInfo.
+            harness.calls.clear()
+            barrier.reset()
+            tab.ax.acted = True
+            act_res = tab.run("x = 1")
+            self.assertEqual(act_res["status"], "ok")
+            self.assertEqual(act_res["url"], "https://simple.test/home")
+            self.assertEqual([c for c in harness.calls if c[0] == "Target.getTargetInfo"], [])
+
+    def test_finish_falls_back_to_target_get_target_info_when_state_not_fresh(self):
+        # 1. Non-acting cell with real _TabAxHelpers calls Target.getTargetInfo.
+        harness, _, tab = self._make_real_ax_tab()
+        harness.answers["Target.getTargetInfo"] = {"targetInfo": {"url": "https://fallback.test/non-acting"}}
+        res = tab.run("1 + 1")
+        self.assertEqual(res["url"], "https://fallback.test/non-acting")
+        self.assertEqual(harness.methods().count("Target.getTargetInfo"), 1)
+
+        # 2. Acting cell where _state() raises falls back to Target.getTargetInfo.
+        harness.calls.clear()
+        harness.answers["Target.getTargetInfo"] = {"targetInfo": {"url": "https://fallback.test/act-err"}}
+        tab.ax.acted = True
+        with patch.object(tab, "_state", side_effect=RuntimeError("boom")):
+            res = tab.run("x = 2")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn("[state unavailable: boom]", res["output"])
+        self.assertEqual(res["url"], "https://fallback.test/act-err")
+        self.assertEqual(harness.methods().count("Target.getTargetInfo"), 1)
+
+        # 3. Tab.state() when _state() raises falls back to Target.getTargetInfo.
+        harness.calls.clear()
+        harness.answers["Target.getTargetInfo"] = {"targetInfo": {"url": "https://fallback.test/state-err"}}
+        with patch.object(tab, "_state", side_effect=RuntimeError("capture failed")):
+            res = tab.state()
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["url"], "https://fallback.test/state-err")
+        self.assertEqual(harness.methods().count("Target.getTargetInfo"), 1)
+
+        # 4. Empty info["url"] from _TabAxHelpers falls back to Target.getTargetInfo.
+        harness.calls.clear()
+        harness.answers["Target.getTargetInfo"] = {"targetInfo": {"url": "https://fallback.test/empty-url"}}
+
+        def empty_url_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            harness.calls.append((method, session_id, params))
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"url": "https://fallback.test/empty-url"}}
+            if method == "Accessibility.getFullAXTree":
+                return {"nodes": []}
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "owned-target", "url": ""}, "childFrames": []}}
+            if method == "Runtime.evaluate":
+                expr = params.get("expression", "")
+                if "w.__buObs" in expr:
+                    return {"result": {"value": {"idle": 500, "ready": "complete", "url": "", "title": "", "n": 0, "doc": 0.1, "files": False}}}
+                if "createTreeWalker" in expr:
+                    return {"result": {"value": ""}}
+                if "modelContext" in expr:
+                    return {"result": {"value": []}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", empty_url_cdp):
+            res = tab.state()
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["url"], "https://fallback.test/empty-url")
+        self.assertEqual(harness.methods().count("Target.getTargetInfo"), 1)
+
+        # 5. FakeAx (supplies no URL) still uses Target.getTargetInfo on state() and acting cells.
+        fake_harness, _, fake_tab = make_tab(self)
+        fake_harness.answers["Target.getTargetInfo"] = {"targetInfo": {"url": "https://fakeax.test/page"}}
+        st_res = fake_tab.state()
+        self.assertEqual(st_res["url"], "https://fakeax.test/page")
+        self.assertEqual(fake_harness.methods().count("Target.getTargetInfo"), 1)
+        fake_harness.calls.clear()
+        act_res = fake_tab.run("click(1)")
+        self.assertEqual(act_res["url"], "https://fakeax.test/page")
+        self.assertEqual(fake_harness.methods().count("Target.getTargetInfo"), 1)
+
+    def test_multiframe_and_file_inputs_overlap_and_preserve_exact_output(self):
+        harness, router, tab = self._make_real_ax_tab()
+        for i in range(4):
+            self._attach_ready_child(router, tab, f"child-{i}", f"frame-{i}", f"https://child-{i}.test/")
+
+        rtt_s = 0.05
+        calls_lock = threading.Lock()
+
+        def make_nodes(label, backend_id):
+            return [
+                {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
+                {"nodeId": "2", "role": {"value": "button"}, "name": {"value": label}, "backendDOMNodeId": backend_id},
+            ]
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            time.sleep(rtt_s)
+            with calls_lock:
+                harness.calls.append((method, session_id, params))
+            if method == "Page.getFrameTree":
+                if session_id and session_id.startswith("child-"):
+                    idx = int(session_id.split("-")[1])
+                    return {
+                        "frameTree": {
+                            "frame": {"id": f"frame-{idx}", "url": f"https://child-{idx}.test/"},
+                            "childFrames": [
+                                {"frame": {"id": f"sub-{idx}-{j}", "url": f"https://sub-{idx}-{j}.test/"}, "childFrames": []}
+                                for j in range(4)
+                            ],
+                        }
+                    }
+                return {"frameTree": {"frame": {"id": "owned-target", "url": "https://multi.test/"}, "childFrames": []}}
+            if method == "Accessibility.getFullAXTree":
+                fid = params.get("frameId")
+                if fid:
+                    _, i_s, j_s = fid.split("-")
+                    return {"nodes": make_nodes(f"SubBtn-{i_s}-{j_s}", 20 + int(j_s))}
+                if session_id and session_id.startswith("child-"):
+                    idx = int(session_id.split("-")[1])
+                    return {"nodes": make_nodes(f"ChildBtn-{idx}", 10)}
+                return {"nodes": make_nodes("MainBtn", 5)}
+            if method == "Runtime.evaluate":
+                expr = params.get("expression", "")
+                if "createTreeWalker" in expr:
+                    return {"result": {"value": "mainbtn"}}
+                if "modelContext" in expr:
+                    return {"result": {"value": []}}
+                return {"result": {"value": None}}
+            if method == "DOM.getDocument":
+                return {"root": {"nodeId": 1}}
+            if method == "DOM.querySelectorAll":
+                if session_id is None or session_id == "owned-session":
+                    return {"nodeIds": [101, 102]}
+                if session_id == "child-1":
+                    return {"nodeIds": [201, 202]}
+                return {"nodeIds": []}
+            if method == "DOM.describeNode":
+                nid = params["nodeId"]
+                return {"node": {"backendNodeId": nid + 400, "attributes": ["name", f"upload_{nid}"]}}
+            return {}
+
+        # Skip settle polling so we directly measure post-settle wave concurrency.
+        tab.ax.settle = lambda cap_ms=3000, since=0: {
+            "why": "quiet",
+            "pending": 0,
+            "ms": 0,
+            "probe": {"url": "https://multi.test/", "title": "Multi", "files": True},
+        }
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            t0 = time.perf_counter()
+            res = tab.state(max=50000)
+            elapsed = time.perf_counter() - t0
+
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["url"], "https://multi.test/")
+        self.assertEqual([c for c in harness.calls if c[0] == "Target.getTargetInfo"], [])
+        # Sequential would be (7 + 16 + 4) * 50ms = 1350ms+; flat waves complete in ~150ms (3 RTTs).
+        self.assertLess(elapsed, 0.45, f"expected ~2-3 RTTs, took {elapsed:.3f}s")
+
+        lines = res["output"].strip().splitlines()
+        self.assertEqual(lines[0], "[state] Multi | https://multi.test/")
+        # Hidden file inputs preserve exact session and DOM.querySelectorAll order.
+        self.assertEqual(lines[1], '[501] file "upload_101" (hidden)')
+        self.assertEqual(lines[2], '[502] file "upload_102" (hidden)')
+        self.assertEqual(lines[3], '[2000601] file "upload_201" (hidden)')
+        self.assertEqual(lines[4], '[2000602] file "upload_202" (hidden)')
+        self.assertEqual(lines[5], '[5] button "MainBtn"')
+        # Deterministic frame ordering: child-0..3 each followed by subframes 0..3.
+        cursor = 6
+        for i in range(4):
+            slot = i + 1
+            self.assertEqual(lines[cursor], f"--- frame https://child-{i}.test/ ---")
+            self.assertEqual(lines[cursor + 1], f'[{slot * repl.CHILD_ID_STRIDE + 10}] button "ChildBtn-{i}"')
+            cursor += 2
+            for j in range(4):
+                self.assertEqual(lines[cursor], f"--- frame https://sub-{i}-{j}.test/ ---")
+                self.assertEqual(lines[cursor + 1], f'[{slot * repl.CHILD_ID_STRIDE + 20 + j}] button "SubBtn-{i}-{j}"')
+                cursor += 2
+        self.assertEqual(lines[cursor], "[/state]")
+
+    def test_deadlock_regression_10_oopifs_nested_subframes_and_file_inputs(self):
+        harness, router, tab = self._make_real_ax_tab()
+        for i in range(10):
+            self._attach_ready_child(router, tab, f"child-{i}", f"frame-{i}", f"https://child-{i}.test/")
+
+        caller_thread = threading.current_thread()
+        orig_submit = tab.ax._pool.submit
+        orig_map = tab.ax._pool.map
+        nested_calls = []
+
+        def guarded_submit(*args, **kwargs):
+            if threading.current_thread() is not caller_thread:
+                nested_calls.append(("submit", threading.current_thread().name))
+            return orig_submit(*args, **kwargs)
+
+        def guarded_map(*args, **kwargs):
+            if threading.current_thread() is not caller_thread:
+                nested_calls.append(("map", threading.current_thread().name))
+            return orig_map(*args, **kwargs)
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            time.sleep(0.01)
+            if method == "Page.getFrameTree":
+                if session_id and session_id.startswith("child-"):
+                    idx = int(session_id.split("-")[1])
+                    return {
+                        "frameTree": {
+                            "frame": {"id": f"frame-{idx}", "url": f"https://child-{idx}.test/"},
+                            "childFrames": [
+                                {"frame": {"id": f"sub-{idx}-0", "url": f"https://sub-{idx}-0.test/"}, "childFrames": []},
+                                {"frame": {"id": f"sub-{idx}-1", "url": f"https://sub-{idx}-1.test/"}, "childFrames": []},
+                            ],
+                        }
+                    }
+                return {"frameTree": {"frame": {"id": "owned-target", "url": "https://stress.test/"}, "childFrames": []}}
+            if method == "Accessibility.getFullAXTree":
+                fid = params.get("frameId")
+                label = fid or session_id or "main"
+                return {
+                    "nodes": [
+                        {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
+                        {"nodeId": "2", "role": {"value": "button"}, "name": {"value": label}, "backendDOMNodeId": 7},
+                    ]
+                }
+            if method == "Runtime.evaluate":
+                expr = params.get("expression", "")
+                if "w.__buObs" in expr:
+                    return {"result": {"value": {"idle": 500, "ready": "complete", "url": "https://stress.test/", "title": "Stress", "n": 1, "doc": 0.1, "files": True}}}
+                if "createTreeWalker" in expr:
+                    return {"result": {"value": ""}}
+                if "modelContext" in expr:
+                    return {"result": {"value": []}}
+            if method == "DOM.getDocument":
+                return {"root": {"nodeId": 1}}
+            if method == "DOM.querySelectorAll":
+                return {"nodeIds": [301, 302]}
+            if method == "DOM.describeNode":
+                nid = params["nodeId"]
+                return {"node": {"backendNodeId": nid + 100, "attributes": ["name", f"f_{session_id or 'main'}_{nid}"]}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", fake_cdp), patch.object(tab.ax._pool, "submit", side_effect=guarded_submit), patch.object(tab.ax._pool, "map", side_effect=guarded_map):
+            res = tab.state(max=100000)
+
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(nested_calls, [], "pool workers must never submit nested tasks to _pool")
+        for i in range(10):
+            self.assertIn(f"--- frame https://child-{i}.test/ ---", res["output"])
+            self.assertIn(f"--- frame https://sub-{i}-0.test/ ---", res["output"])
+            self.assertIn(f"--- frame https://sub-{i}-1.test/ ---", res["output"])
+
+    def test_error_retry_parity_and_followup_oopif_discovery(self):
+        harness, router, tab = self._make_real_ax_tab()
+        self._attach_ready_child(router, tab, "child-bad", "frame-bad", "https://bad.test/")
+        self._attach_ready_child(router, tab, "child-partial", "frame-partial", "https://partial.test/")
+
+        main_ax_attempts = [0]
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Accessibility.getFullAXTree":
+                fid = params.get("frameId")
+                if session_id == "owned-session" and fid is None:
+                    main_ax_attempts[0] += 1
+                    if main_ax_attempts[0] < 3:
+                        raise RuntimeError("Execution context was destroyed")
+                    return {
+                        "nodes": [
+                            {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
+                            {"nodeId": "2", "role": {"value": "button"}, "name": {"value": "MainRecovered"}, "backendDOMNodeId": 1},
+                        ]
+                    }
+                if session_id == "owned-session" and fid == "late-frame":
+                    raise RuntimeError("frame is cross-origin")
+                if session_id == "child-bad":
+                    raise RuntimeError("child AX failed")
+                if session_id == "child-partial":
+                    return {
+                        "nodes": [
+                            {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
+                            {"nodeId": "2", "role": {"value": "button"}, "name": {"value": "PartialBtn"}, "backendDOMNodeId": 2},
+                        ]
+                    }
+                if session_id == "child-late":
+                    return {
+                        "nodes": [
+                            {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
+                            {"nodeId": "2", "role": {"value": "button"}, "name": {"value": "LateBtn"}, "backendDOMNodeId": 3},
+                        ]
+                    }
+            if method == "Page.getFrameTree":
+                if session_id == "owned-session":
+                    return {
+                        "frameTree": {
+                            "frame": {"id": "owned-target", "url": "https://retry.test/"},
+                            "childFrames": [{"frame": {"id": "late-frame", "url": "https://late.test/"}, "childFrames": []}],
+                        }
+                    }
+                if session_id == "child-partial":
+                    raise RuntimeError("frameTree failed")
+                if session_id == "child-late":
+                    return {"frameTree": {"frame": {"id": "late-frame", "url": "https://late.test/"}, "childFrames": []}}
+                return {"frameTree": {"frame": {"id": "frame-bad", "url": "https://bad.test/"}, "childFrames": []}}
+            if method == "Target.attachToTarget":
+                return {"sessionId": "child-late"}
+            if method == "Target.getTargets":
+                return {"targetInfos": []}
+            if method == "Runtime.evaluate":
+                expr = params.get("expression", "")
+                if "createTreeWalker" in expr:
+                    if session_id == "child-partial":
+                        raise RuntimeError("visible failed")
+                    return {"result": {"value": "mainrecovered latebtn"}}
+                if "modelContext" in expr:
+                    return {"result": {"value": []}}
+            return {}
+
+        tab.ax.settle = lambda cap_ms=3000, since=0: {
+            "why": "quiet",
+            "pending": 0,
+            "ms": 0,
+            "probe": {"url": "https://retry.test/", "title": "Retry", "files": False},
+        }
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            res = tab.state(max=10000)
+
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(main_ax_attempts[0], 3)
+        self.assertIn('[1] button "MainRecovered"', res["output"])
+        self.assertNotIn("https://bad.test/", res["output"])
+        self.assertIn("--- frame https://partial.test/ ---", res["output"])
+        self.assertIn('button "PartialBtn"', res["output"])
+        self.assertIn("--- frame https://late.test/ ---", res["output"])
+        self.assertIn('button "LateBtn"', res["output"])
 
 
 class ScrollHelper(unittest.TestCase):
