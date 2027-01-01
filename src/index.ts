@@ -81,24 +81,24 @@ function extension(pi: ExtensionAPI, options: ExtensionOptions) {
   });
   pi.registerTool({
     name: 'browser_harness', label: 'Browser Harness',
-    description: 'Exec: goto() back() forward() reload() state() find() click() type() press() scroll() upload() downloads() wait_for_download() js() webmcp_tools() webmcp_call(name, args) visible() wait_for() wait_for_network_idle() wait_for_response() wait_for_request() network(**criteria) network_detail() network_body() intercept() intercept_status() intercept_stop() trace_start() trace_stop() trace_status() heap_snapshot() memory_metrics() cookies() cookie_set() cookie_delete() cookie_clear() local_storage() local_storage_set() local_storage_delete() local_storage_clear() session_storage() session_storage_set() session_storage_delete() session_storage_clear() storage_state_save() storage_state_load() grant_permissions() clear_permissions() dialog() resize() emulate() screenshot() pdf() cdp().',
+    description: 'Exec: goto() back() forward() reload() state() find() click() type() press() scroll() upload() downloads() wait_for_download() js() webmcp_tools() webmcp_call(name, args) visible() wait_for() wait_for_network_idle() wait_for_response() wait_for_request() network(**criteria) network_detail() network_body() websockets() websocket_frames() sse_events() intercept() intercept_status() intercept_stop() trace_start() trace_stop() trace_status() heap_snapshot() memory_metrics() cookies() cookie_set() cookie_delete() cookie_clear() local_storage() local_storage_set() local_storage_delete() local_storage_clear() session_storage() session_storage_set() session_storage_delete() session_storage_clear() storage_state_save() storage_state_load() grant_permissions() clear_permissions() dialog() resize() emulate() screenshot() pdf() cdp().',
     parameters: Type.Object({
-      action: Type.Optional(Type.Unsafe<string>({ type: 'string', enum: ['status', 'open', 'exec', 'state', 'screenshot', 'close', 'read'], default: 'status', description: 'action' })),
-      endpoint: Type.Optional(Type.String({ description: 'CDP (browser.json)' })),
+      action: Type.Optional(Type.Unsafe<string>({ type: 'string', enum: ['status', 'open', 'exec', 'state', 'screenshot', 'close', 'read'], default: 'status', description: 'op' })),
+      endpoint: Type.Optional(Type.String({ description: 'browser.json' })),
       host: Type.Optional(Type.String({ description: 'ssh' })),
       tab: Type.Optional(Type.String({ description: 'tab ID' })),
       url: Type.Optional(Type.String({ description: 'URL' })),
-      viewport: Type.Optional(Type.Unsafe<Viewport>({ type: 'object', description: '{width,height,mobile?}' })),
+      viewport: Type.Optional(Type.Unsafe<Viewport>({ type: 'object', description: '{width,height}' })),
       colorScheme: Type.Optional(Type.Unsafe<ColorScheme>({ type: 'string', enum: ['light', 'dark', 'no-preference'], description: 'color' })),
-      isolatedContext: Type.Optional(Type.String({ description: 'context' })),
+      isolatedContext: Type.Optional(Type.String({ description: 'ctx' })),
       code: Type.Optional(Type.String({ description: 'Python' })),
       timeout: Type.Optional(Type.Number({ default: 30, description: 'exec: s' })),
       max: Type.Optional(Type.Integer({ default: 3000, description: 'chars' })),
       full: Type.Optional(Type.Boolean({ description: 'full' })),
       maxWidth: Type.Optional(Type.Integer({ default: 1280, description: 'px' })),
-      receipt: Type.Optional(Type.String({ description: 'read: id' })),
-      offset: Type.Optional(Type.Integer({ default: 0, description: 'read: off' })),
-      limit: Type.Optional(Type.Integer({ default: 12000, description: 'read: max' })),
+      receipt: Type.Optional(Type.String({ description: 'id' })),
+      offset: Type.Optional(Type.Integer({ default: 0, description: 'off' })),
+      limit: Type.Optional(Type.Integer({ default: 12000, description: 'max' })),
     }, { additionalProperties: false }),
     async execute(_id, params, signal, update, ctx) {
       const session = ctx.sessionManager.getSessionId();
