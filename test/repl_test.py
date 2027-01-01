@@ -4597,5 +4597,386 @@ class ScrollHelper(unittest.TestCase):
             self.assertTrue(sock.closed)
 
 
+class StreamingTraffic(unittest.TestCase):
+    def test_websocket_lifecycle_handshake_redaction_frames_binary_error_and_close(self):
+        harness, router, tab = make_tab(self)
+        harness.events = [
+            {
+                "method": "Network.webSocketCreated",
+                "session_id": "owned-session",
+                "params": {"requestId": "ws-1", "url": "wss://chat.example/ws?room=1"},
+            },
+            {
+                "method": "Network.webSocketWillSendHandshakeRequest",
+                "session_id": "owned-session",
+                "params": {
+                    "requestId": "ws-1",
+                    "timestamp": 10.0,
+                    "request": {
+                        "headers": {
+                            "Authorization": "Bearer secret-token",
+                            "Cookie": "sid=abc",
+                            "X-Api-Key": "key-123",
+                            "Sec-WebSocket-Protocol": "json",
+                            "X-Trace": "initial",
+                        }
+                    },
+                },
+            },
+            {
+                "method": "Network.webSocketHandshakeResponseReceived",
+                "session_id": "owned-session",
+                "params": {
+                    "requestId": "ws-1",
+                    "timestamp": 10.1,
+                    "response": {
+                        "status": 101,
+                        "statusText": "Switching Protocols",
+                        "requestHeaders": {"x-trace": "merged", "Proxy-Authorization": "Basic xyz"},
+                        "headers": {"Upgrade": "websocket", "Set-Cookie": "ws=1; HttpOnly"},
+                    },
+                },
+            },
+            {
+                "method": "Network.webSocketFrameSent",
+                "session_id": "owned-session",
+                "params": {
+                    "requestId": "ws-1",
+                    "timestamp": 10.2,
+                    "response": {"opcode": 1, "mask": True, "payloadData": '{"type":"hello","msg":"world"}'},
+                },
+            },
+            {
+                "method": "Network.webSocketFrameReceived",
+                "session_id": "owned-session",
+                "params": {
+                    "requestId": "ws-1",
+                    "timestamp": 10.3,
+                    "response": {"opcode": 1, "mask": False, "payloadData": "0123456789"},
+                },
+            },
+            {
+                "method": "Network.webSocketFrameReceived",
+                "session_id": "owned-session",
+                "params": {
+                    "requestId": "ws-1",
+                    "timestamp": 10.4,
+                    "response": {"opcode": 2, "mask": False, "payloadData": "/+8A"},
+                },
+            },
+        ]
+        router.pump()
+
+        res = tab.run(
+            "conns = websockets(urlContains='/ws', state='open')\n"
+            "assert len(conns) == 1\n"
+            "c = conns[0]\n"
+            "assert c == {'requestId': 'ws-1', 'url': 'wss://chat.example/ws?room=1', 'state': 'open', 'status': 101, 'sentCount': 1, 'receivedCount': 2, 'droppedFrames': 0, 'errorMessage': None}\n"
+            "c['state'] = 'mutated'\n"
+            "assert websockets()[0]['state'] == 'open'\n"
+            "f_all = websocket_frames('ws-1')\n"
+            "assert 'requestHeaders' not in f_all and 'responseHeaders' not in f_all\n"
+            "assert [f['seq'] for f in f_all['frames']] == [1, 2, 3]\n"
+            "assert f_all['frames'][0]['direction'] == 'sent' and f_all['frames'][0]['opcode'] == 1\n"
+            "assert f_all['frames'][2]['direction'] == 'received' and f_all['frames'][2]['opcode'] == 2 and f_all['frames'][2]['payloadData'] == '/+8A'\n"
+            "f_recv = websocket_frames('ws-1', direction='received', since=1, limit=1, max_payload=4)\n"
+            "assert len(f_recv['frames']) == 1\n"
+            "assert f_recv['frames'][0] == {'seq': 2, 'direction': 'received', 'opcode': 1, 'timestamp': 10.3, 'payloadData': '0123', 'truncated': True, 'totalLength': 10}\n"
+            "f_next = websocket_frames('ws-1', direction='received', since=2)\n"
+            "assert [f['seq'] for f in f_next['frames']] == [3]\n"
+            "hs_redacted = websocket_frames('ws-1', include_handshake=True)\n"
+            "assert hs_redacted['requestHeaders']['Authorization'] == '[redacted]'\n"
+            "assert hs_redacted['requestHeaders']['Cookie'] == '[redacted]'\n"
+            "assert hs_redacted['requestHeaders']['X-Api-Key'] == '[redacted]'\n"
+            "assert hs_redacted['requestHeaders']['Proxy-Authorization'] == '[redacted]'\n"
+            "assert hs_redacted['requestHeaders']['x-trace'] == 'merged'\n"
+            "assert 'X-Trace' not in hs_redacted['requestHeaders']\n"
+            "assert hs_redacted['requestHeaders']['Sec-WebSocket-Protocol'] == 'json'\n"
+            "assert hs_redacted['responseHeaders']['Upgrade'] == 'websocket'\n"
+            "assert hs_redacted['responseHeaders']['Set-Cookie'] == '[redacted]'\n"
+            "hs_raw = websocket_frames('ws-1', include_handshake=True, redact_sensitive=False)\n"
+            "assert hs_raw['requestHeaders']['Authorization'] == 'Bearer secret-token'\n"
+            "assert hs_raw['requestHeaders']['Cookie'] == 'sid=abc'\n"
+            "assert hs_raw['requestHeaders']['X-Api-Key'] == 'key-123'\n"
+            "assert hs_raw['requestHeaders']['Proxy-Authorization'] == 'Basic xyz'\n"
+            "assert hs_raw['responseHeaders']['Set-Cookie'] == 'ws=1; HttpOnly'"
+        )
+        self.assertEqual(res["status"], "ok", res.get("error"))
+
+        # Error transition
+        harness.events.append({
+            "method": "Network.webSocketFrameError",
+            "session_id": "owned-session",
+            "params": {"requestId": "ws-1", "timestamp": 10.5, "errorMessage": "Invalid frame header"},
+        })
+        err_res = tab.run(
+            "conns = websockets(state='error')\n"
+            "assert len(conns) == 1\n"
+            "assert conns[0]['state'] == 'error' and conns[0]['errorMessage'] == 'Invalid frame header'"
+        )
+        self.assertEqual(err_res["status"], "ok", err_res.get("error"))
+
+        # Close transition preserves errorMessage
+        harness.events.append({
+            "method": "Network.webSocketClosed",
+            "session_id": "owned-session",
+            "params": {"requestId": "ws-1", "timestamp": 10.6},
+        })
+        closed_res = tab.run(
+            "assert websockets(state='open') == []\n"
+            "conns = websockets(state='closed')\n"
+            "assert len(conns) == 1\n"
+            "assert conns[0]['state'] == 'closed' and conns[0]['errorMessage'] == 'Invalid frame header'"
+        )
+        self.assertEqual(closed_res["status"], "ok", closed_res.get("error"))
+
+    def test_sse_capture_enrichment_filtering_and_truncation(self):
+        harness, router, tab = make_tab(self)
+        harness.events = [
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {
+                    "requestId": "sse-1",
+                    "type": "EventSource",
+                    "request": {"method": "GET", "url": "https://ai.example/api/stream"},
+                },
+            },
+            {
+                "method": "Network.responseReceived",
+                "session_id": "owned-session",
+                "params": {
+                    "requestId": "sse-1",
+                    "type": "EventSource",
+                    "response": {"url": "https://ai.example/api/stream", "status": 200, "mimeType": "text/event-stream"},
+                },
+            },
+            {
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-1", "timestamp": 1.0, "eventName": "delta", "eventId": "e1", "data": "Hello world"},
+            },
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {
+                    "requestId": "sse-2",
+                    "type": "EventSource",
+                    "request": {"method": "GET", "url": "https://ai.example/api/status"},
+                },
+            },
+            {
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-2", "timestamp": 1.5, "eventName": "ping", "eventId": "p1", "data": "ok"},
+            },
+            {
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-1", "timestamp": 2.0, "eventName": "delta", "eventId": "e2", "data": "0123456789"},
+            },
+        ]
+        router.pump()
+
+        res = tab.run(
+            "all_ev = sse_events()\n"
+            "assert [e['seq'] for e in all_ev] == [1, 2, 3]\n"
+            "assert all_ev[0]['url'] == 'https://ai.example/api/stream' and all_ev[0]['status'] == 200\n"
+            "all_ev[0]['data'] = 'mutated'\n"
+            "assert sse_events(request_id='sse-1')[0]['data'] == 'Hello world'\n"
+            "by_url = sse_events(urlContains='/api/stream', event_name='delta', since=1, max_data=4)\n"
+            "assert len(by_url) == 1\n"
+            "assert by_url[0] == {'requestId': 'sse-1', 'url': 'https://ai.example/api/stream', 'status': 200, 'seq': 3, 'eventName': 'delta', 'eventId': 'e2', 'timestamp': 2.0, 'data': '0123', 'truncated': True, 'totalLength': 10, 'droppedEvents': 0}\n"
+            "by_limit = sse_events(limit=2)\n"
+            "assert [e['seq'] for e in by_limit] == [1, 2]\n"
+            "assert sse_events(request_id='missing') == []"
+        )
+        self.assertEqual(res["status"], "ok", res.get("error"))
+
+    def test_streaming_ring_buffers_and_http_eviction_isolation(self):
+        harness, router, tab = make_tab(self)
+
+        # Exceed WS_CONNECTION_LIMIT
+        for i in range(repl.WS_CONNECTION_LIMIT + 5):
+            harness.events.append({
+                "method": "Network.webSocketCreated",
+                "session_id": "owned-session",
+                "params": {"requestId": f"ws-{i}", "url": f"wss://x/ws/{i}"},
+            })
+        # Exceed WS_FRAME_LIMIT on the newest connection, including an oversized payload
+        last_ws = f"ws-{repl.WS_CONNECTION_LIMIT + 4}"
+        for i in range(repl.WS_FRAME_LIMIT + 7):
+            payload = "A" * (repl.STREAM_PAYLOAD_STORE_LIMIT + 25) if i == repl.WS_FRAME_LIMIT + 6 else f"m-{i}"
+            harness.events.append({
+                "method": "Network.webSocketFrameReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": last_ws, "timestamp": float(i), "response": {"opcode": 1, "payloadData": payload}},
+            })
+
+        # Exceed SSE_STREAM_LIMIT and SSE_EVENT_LIMIT
+        for i in range(repl.SSE_STREAM_LIMIT + 4):
+            harness.events.append({
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {"requestId": f"sse-{i}", "type": "EventSource", "request": {"method": "GET", "url": f"https://x/sse/{i}"}},
+            })
+        last_sse = f"sse-{repl.SSE_STREAM_LIMIT + 3}"
+        for i in range(repl.SSE_EVENT_LIMIT + 9):
+            data = "B" * (repl.STREAM_PAYLOAD_STORE_LIMIT + 10) if i == repl.SSE_EVENT_LIMIT + 8 else f"e-{i}"
+            harness.events.append({
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": last_sse, "timestamp": float(i), "eventName": "message", "eventId": str(i), "data": data},
+            })
+
+        # Flood HTTP traffic beyond NETWORK_LIMIT (256)
+        for i in range(repl.NETWORK_LIMIT + 50):
+            harness.events.append({
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {"requestId": f"http-{i}", "type": "Fetch", "request": {"method": "GET", "url": f"https://x/api/{i}"}},
+            })
+        router.pump()
+
+        res = tab.run(
+            f"conns = websockets()\n"
+            f"assert len(conns) == {repl.WS_CONNECTION_LIMIT}\n"
+            f"assert conns[0]['requestId'] == 'ws-5'\n"
+            f"assert conns[-1]['requestId'] == {last_ws!r}\n"
+            f"assert conns[-1]['droppedFrames'] == 7\n"
+            f"assert conns[-1]['receivedCount'] == {repl.WS_FRAME_LIMIT + 7}\n"
+            f"wf = websocket_frames({last_ws!r}, limit={repl.WS_FRAME_LIMIT}, max_payload={repl.STREAM_PAYLOAD_STORE_LIMIT + 100})\n"
+            f"assert len(wf['frames']) == {repl.WS_FRAME_LIMIT}\n"
+            f"assert wf['frames'][0]['seq'] == 8\n"
+            f"assert wf['frames'][-1]['truncated'] is True\n"
+            f"assert wf['frames'][-1]['totalLength'] == {repl.STREAM_PAYLOAD_STORE_LIMIT + 25}\n"
+            f"assert len(wf['frames'][-1]['payloadData']) == {repl.STREAM_PAYLOAD_STORE_LIMIT}\n"
+            f"se = sse_events(request_id={last_sse!r}, limit={repl.SSE_EVENT_LIMIT}, max_data={repl.STREAM_PAYLOAD_STORE_LIMIT + 100})\n"
+            f"assert len(se) == {repl.SSE_EVENT_LIMIT}\n"
+            f"assert se[-1]['droppedEvents'] == 9\n"
+            f"assert se[-1]['truncated'] is True\n"
+            f"assert se[-1]['totalLength'] == {repl.STREAM_PAYLOAD_STORE_LIMIT + 10}\n"
+            f"assert len(se[-1]['data']) == {repl.STREAM_PAYLOAD_STORE_LIMIT}\n"
+            f"assert len(network()) == {repl.NETWORK_LIMIT}\n"
+            f"assert all(not item['requestId'].startswith('ws-') for item in network())"
+        )
+        self.assertEqual(res["status"], "ok", res.get("error"))
+        self.assertEqual(len(tab.sse_entries), repl.SSE_STREAM_LIMIT)
+        self.assertIn(last_sse, tab.sse_entries)
+
+    def test_streaming_helpers_are_read_only_validate_inputs_and_capture_child_iframes(self):
+        harness, router, tab = make_tab(self)
+        tab.on_child_attached("child-session", "owned-session", "frame-child", "https://iframe.example", 1)
+        router.register_child("child-session", tab)
+
+        harness.events = [
+            {
+                "method": "Network.webSocketCreated",
+                "session_id": "owned-session",
+                "params": {"requestId": "ws-main", "url": "wss://main.example/ws"},
+            },
+            {
+                "method": "Network.webSocketCreated",
+                "session_id": "child-session",
+                "params": {"requestId": "ws-child", "url": "wss://iframe.example/ws"},
+            },
+            {
+                "method": "Network.webSocketFrameReceived",
+                "session_id": "child-session",
+                "params": {"requestId": "ws-child", "timestamp": 1.0, "response": {"opcode": 1, "payloadData": "from-iframe"}},
+            },
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "child-session",
+                "params": {"requestId": "sse-child", "type": "EventSource", "request": {"method": "GET", "url": "https://iframe.example/sse"}},
+            },
+            {
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "child-session",
+                "params": {"requestId": "sse-child", "timestamp": 2.0, "eventName": "update", "eventId": "1", "data": "iframe-sse"},
+            },
+        ]
+        router.pump()
+
+        # Verify child iframe capture + read-only guarantee (1/0 after calls must produce status='error', not 'outcome_uncertain')
+        ro = tab.run(
+            "assert {c['requestId'] for c in websockets()} == {'ws-main', 'ws-child'}\n"
+            "assert websocket_frames('ws-child')['frames'][0]['payloadData'] == 'from-iframe'\n"
+            "ev = sse_events(urlContains='iframe.example')\n"
+            "assert len(ev) == 1 and ev[0]['data'] == 'iframe-sse'\n"
+            "1/0"
+        )
+        self.assertEqual(ro["status"], "error", "streaming helpers are read-only and must not set tab.effect")
+
+        # Validate invalid arguments raise ValueError
+        invalid_exprs = [
+            "websockets(urlContains='')",
+            "websockets(urlContains=123)",
+            "websockets(state='invalid')",
+            "websockets(state=123)",
+            "websocket_frames('')",
+            "websocket_frames(123)",
+            "websocket_frames('unknown-ws')",
+            "websocket_frames('ws-main', direction='both')",
+            "websocket_frames('ws-main', limit=0)",
+            "websocket_frames('ws-main', limit=True)",
+            "websocket_frames('ws-main', since=-1)",
+            "websocket_frames('ws-main', since=True)",
+            "websocket_frames('ws-main', max_payload=0)",
+            "websocket_frames('ws-main', max_payload=False)",
+            "sse_events(request_id='')",
+            "sse_events(request_id=42)",
+            "sse_events(urlContains='')",
+            "sse_events(event_name='')",
+            "sse_events(limit=0)",
+            "sse_events(limit=True)",
+            "sse_events(since=-1)",
+            "sse_events(since=False)",
+            "sse_events(max_data=0)",
+            "sse_events(max_data=True)",
+        ]
+        for expr in invalid_exprs:
+            with self.subTest(expr=expr):
+                out = tab.run(expr)
+                self.assertEqual(out["status"], "error")
+                self.assertIn("ValueError", out["error"])
+
+    def test_active_streaming_traffic_does_not_stall_wait_for_network_idle(self):
+        harness, router, tab = make_tab(self)
+        # Seed initial WS and SSE connections, then let last_net age
+        harness.events = [
+            {"method": "Network.webSocketCreated", "session_id": "owned-session", "params": {"requestId": "ws-busy", "url": "wss://x/live"}},
+            {"method": "Network.requestWillBeSent", "session_id": "owned-session", "params": {"requestId": "sse-busy", "type": "EventSource", "request": {"method": "GET", "url": "https://x/sse"}}},
+        ]
+        router.pump()
+        tab.last_net = time.monotonic() - 1.0
+        baseline_last_net = tab.last_net
+
+        # Inject continuous streaming events on every pump during wait_for_network_idle
+        orig_pump = router.pump
+        counter = [0]
+
+        def noisy_pump():
+            counter[0] += 1
+            harness.events.append({
+                "method": "Network.webSocketFrameReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": "ws-busy", "timestamp": float(counter[0]), "response": {"opcode": 1, "payloadData": f"tick-{counter[0]}"}},
+            })
+            harness.events.append({
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-busy", "timestamp": float(counter[0]), "eventName": "tick", "eventId": str(counter[0]), "data": "beat"},
+            })
+            return orig_pump()
+
+        router.pump = noisy_pump
+        res = tab.run("assert wait_for_network_idle(timeout=0.5, idle_ms=50) is True")
+        self.assertEqual(res["status"], "ok", res.get("error"))
+        self.assertEqual(tab.last_net, baseline_last_net)
+        self.assertEqual(tab.inflight, {})
+        self.assertGreaterEqual(counter[0], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
