@@ -503,7 +503,6 @@ class _TraceJsonStreamParser:
         self._on_event = on_event
         self._on_skipped_event = on_skipped_event
         self._relevant_re = None
-        self._relevant_name_field_re = None
         self._batch_analyzer = None
         self._detected_sep = None
         if relevant_names and on_skipped_event is not None:

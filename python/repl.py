@@ -1891,17 +1891,6 @@ class _TabAxHelpers(ax.AxHelpers):
             results.extend(session_nodes)
         return results
 
-    def _file_inputs_for(self, session_id=None, timeout_s=None):
-        ids = self._file_input_ids_for(session_id=session_id, timeout_s=timeout_s)
-        if not ids:
-            return []
-        extra = {"_response_timeout": timeout_s} if timeout_s is not None else {}
-        futs = [self._pool.submit(self.cdp, "DOM.describeNode", session_id=session_id, nodeId=i, **extra) for i in ids]
-        return [(session_id, fut.result()["node"]) for fut in futs]
-
-    def _all_file_inputs(self):
-        return self._finish_file_inputs(self._submit_file_input_ids(self._child_sessions()))
-
     def state(self, max=3000, post_settle=None):
         """The page as one list in page order, including attached cross-origin iframe sessions."""
         self._last_url = ""
