@@ -1526,13 +1526,23 @@ _VISIBLE_MATCH_JS = r"""(needle) => {
   const normNeedle = needle.replace(/\s+/g, ' ');
   const tailLen = Math.max(0, normNeedle.length - 1);
   const shown = new Map();
+  const blockByElement = new Map();
   const roots = [document];
   const seen = new Set([document]);
   const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
   const styleOf = (el) => ((el.ownerDocument && el.ownerDocument.defaultView) || window).getComputedStyle(el);
   const parentOf = (n) => n.parentElement || (n.parentNode && n.parentNode.host) || null;
+  function textBlock(el) {
+    if (blockByElement.has(el)) return blockByElement.get(el);
+    const display = styleOf(el).display;
+    const parent = parentOf(el);
+    const block = parent && (display === 'contents' || display.startsWith('inline')) ? textBlock(parent) : el;
+    blockByElement.set(el, block);
+    return block;
+  }
   const filter = {
     acceptNode(n) {
+      if (n.parentElement?.shadowRoot && !n.assignedSlot) return NodeFilter.FILTER_REJECT;
       if (n.nodeType === Node.ELEMENT_NODE) {
         const tag = n.tagName.toUpperCase();
         if (skip.has(tag)) return NodeFilter.FILTER_REJECT;
@@ -1555,7 +1565,7 @@ _VISIBLE_MATCH_JS = r"""(needle) => {
         }
         return NodeFilter.FILTER_REJECT;
       }
-      return /\S/.test(n.data) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      return NodeFilter.FILTER_ACCEPT;
     },
   };
   for (let i = 0; i < roots.length; i++) {
@@ -1563,8 +1573,10 @@ _VISIBLE_MATCH_JS = r"""(needle) => {
     const owner = root.ownerDocument || root;
     const walk = owner.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, filter);
     let buf = '';
+    let block = null;
     for (let n = walk.nextNode(); n; n = walk.nextNode()) {
       if (n.nodeType === Node.ELEMENT_NODE) {
+        if (n.tagName === 'BR' && shown.get(n)) buf = `${buf.trimEnd()} `;
         if (n.shadowRoot && !seen.has(n.shadowRoot)) {
           seen.add(n.shadowRoot);
           roots.push(n.shadowRoot);
@@ -1588,9 +1600,10 @@ _VISIBLE_MATCH_JS = r"""(needle) => {
       }
       if (!shown.get(e)) continue;
       if (n.data.includes(needle)) return true;
-      const chunk = n.data.replace(/\s+/g, ' ').trim();
-      if (!chunk) continue;
-      buf = buf ? `${buf} ${chunk}` : chunk;
+      const nextBlock = textBlock(e);
+      const separator = block && block !== nextBlock ? ' ' : '';
+      block = nextBlock;
+      buf = `${buf}${separator}${n.data}`.replace(/\s+/g, ' ');
       if (buf.includes(normNeedle)) return true;
       buf = tailLen > 0 ? buf.slice(-tailLen) : '';
     }
