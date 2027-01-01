@@ -503,7 +503,6 @@ class _TraceJsonStreamParser:
         self._on_event = on_event
         self._on_skipped_event = on_skipped_event
         self._relevant_re = None
-        self._relevant_name_field_re = None
         self._batch_analyzer = None
         self._detected_sep = None
         if relevant_names and on_skipped_event is not None:
@@ -635,6 +634,17 @@ class _TraceJsonStreamParser:
         if self._state != self._STATE_DONE:
             raise json.JSONDecodeError('Unexpected end of JSON trace', self._buf, self._pos)
 
+    def _decode_chunked_value(self, buf, pos, buf_len, ch, final):
+        try:
+            val, end = self._decoder.raw_decode(buf, pos)
+        except json.JSONDecodeError:
+            if final:
+                raise
+            return None
+        if not final and ch not in '{"[' and (end == buf_len or buf[end] in '.eE+-'):
+            return None
+        return val, end
+
     def _drain(self, final):
         buf = self._buf
         pos = self._pos
@@ -658,6 +668,7 @@ class _TraceJsonStreamParser:
                         raise json.JSONDecodeError('Expecting value', buf, pos)
                     break
                 ch = buf[pos]
+                elem_end = -1
                 if ch == '{' and relevant_search is not None:
                     if batch_analyzer is not None and self._detected_sep is not None:
                         next_pos = self._try_skip_clean_batch(buf, pos, buf_len)
@@ -680,42 +691,15 @@ class _TraceJsonStreamParser:
                             if ts_ok:
                                 dur_ok, dur_val = _extract_top_level_number(raw_obj, '"dur"', first_brace)
                                 if dur_ok:
-                                    obj_end = end
-                                    pos = end
+                                    elem_end = end
                                     on_skipped_event(ts_val, dur_val)
-                                    if pos < buf_len and buf[pos] in ' \t\n\r':
-                                        pos = ws_match(buf, pos).end()
-                                    if pos < buf_len:
-                                        sep = buf[pos]
-                                        if sep == ',':
-                                            pos += 1
-                                            if self._detected_sep is None and batch_analyzer is not None:
-                                                next_ws = ws_match(buf, pos).end() if (pos < buf_len and buf[pos] in ' \t\n\r') else pos
-                                                if next_ws < buf_len and buf[next_ws] == '{':
-                                                    cand_sep = buf[obj_end - 1 : next_ws + 1]
-                                                    if len(cand_sep) <= 8:
-                                                        self._detected_sep = cand_sep
-                                            continue
-                                        if sep == ']':
-                                            pos += 1
-                                            state = self._STATE_OBJ_AFTER_VALUE if self._root_is_object else self._STATE_DONE
-                                            continue
-                                        raise json.JSONDecodeError("Expecting ',' delimiter", buf, pos)
-                                    state = self._STATE_ARRAY_AFTER_ELEM
-                                    if final:
-                                        raise json.JSONDecodeError("Expecting ',' delimiter", buf, pos)
-                                    break
-                try:
-                    val, end = raw_decode(buf, pos)
-                except json.JSONDecodeError:
-                    if final:
-                        raise
-                    break
-                if not final and ch not in '{"[' and (end == buf_len or buf[end] in '.eE+-'):
-                    break
-                obj_end = end
-                pos = end
-                on_event(val)
+                if elem_end == -1:
+                    decoded = self._decode_chunked_value(buf, pos, buf_len, ch, final)
+                    if decoded is None:
+                        break
+                    val, elem_end = decoded
+                    on_event(val)
+                pos = elem_end
                 if pos < buf_len and buf[pos] in ' \t\n\r':
                     pos = ws_match(buf, pos).end()
                 if pos < buf_len:
@@ -725,7 +709,7 @@ class _TraceJsonStreamParser:
                         if ch == '{' and self._detected_sep is None and batch_analyzer is not None:
                             next_ws = ws_match(buf, pos).end() if (pos < buf_len and buf[pos] in ' \t\n\r') else pos
                             if next_ws < buf_len and buf[next_ws] == '{':
-                                cand_sep = buf[obj_end - 1 : next_ws + 1]
+                                cand_sep = buf[elem_end - 1 : next_ws + 1]
                                 if len(cand_sep) <= 8:
                                     self._detected_sep = cand_sep
                         continue
@@ -783,15 +767,10 @@ class _TraceJsonStreamParser:
                     self._root_is_object = True
                     state = self._STATE_OBJ_FIRST
                     continue
-                try:
-                    _, end = raw_decode(buf, pos)
-                except json.JSONDecodeError:
-                    if final:
-                        raise
+                decoded = self._decode_chunked_value(buf, pos, buf_len, ch, final)
+                if decoded is None:
                     break
-                if not final and ch not in '{"[' and (end == buf_len or buf[end] in '.eE+-'):
-                    break
-                pos = end
+                _, pos = decoded
                 state = self._STATE_DONE
                 continue
 
@@ -800,22 +779,11 @@ class _TraceJsonStreamParser:
                     if final:
                         raise json.JSONDecodeError('Expecting property name enclosed in double quotes', buf, pos)
                     break
-                ch = buf[pos]
-                if ch == '}':
+                if buf[pos] == '}':
                     pos += 1
                     state = self._STATE_DONE
                     continue
-                if ch != '"':
-                    raise json.JSONDecodeError('Expecting property name enclosed in double quotes', buf, pos)
-                try:
-                    key, end = raw_decode(buf, pos)
-                except json.JSONDecodeError:
-                    if final:
-                        raise
-                    break
-                pos = end
-                self._current_key = key
-                state = self._STATE_OBJ_COLON
+                state = self._STATE_OBJ_KEY
                 continue
 
             if state == self._STATE_OBJ_KEY:
@@ -857,15 +825,10 @@ class _TraceJsonStreamParser:
                     pos += 1
                     state = self._STATE_ARRAY_FIRST
                     continue
-                try:
-                    _, end = raw_decode(buf, pos)
-                except json.JSONDecodeError:
-                    if final:
-                        raise
+                decoded = self._decode_chunked_value(buf, pos, buf_len, ch, final)
+                if decoded is None:
                     break
-                if not final and ch not in '{"[' and (end == buf_len or buf[end] in '.eE+-'):
-                    break
-                pos = end
+                _, pos = decoded
                 state = self._STATE_OBJ_AFTER_VALUE
                 continue
 

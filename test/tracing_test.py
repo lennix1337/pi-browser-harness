@@ -806,6 +806,116 @@ class StreamingTraceParserTests(unittest.TestCase):
             parser.finish()
             self.assertEqual(events, [1.5, -3e5], cut)
 
+    def test_parser_chunk_splits_across_first_object_key_and_empty_object(self):
+        cases = [
+            ('{"traceEvents": [{"name": "RunTask", "ts": 1000}]}', [{'name': 'RunTask', 'ts': 1000}]),
+            ('{  "traceEvents" : [{"ts": 1}]}', [{'ts': 1}]),
+            ('{"first\\"key": 1, "traceEvents": [{"ts": 2}]}', [{'ts': 2}]),
+            ('{}', []),
+            ('{   }', []),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                for cut in range(len(raw) + 1):
+                    events = []
+                    parser = tracing._TraceJsonStreamParser(events.append)
+                    parser.feed(raw[:cut])
+                    parser.feed(raw[cut:])
+                    parser.finish()
+                    self.assertEqual(events, expected, cut)
+                events = []
+                parser = tracing._TraceJsonStreamParser(events.append)
+                for ch in raw:
+                    parser.feed(ch)
+                parser.finish()
+                self.assertEqual(events, expected)
+
+        for chunks in (['{123: 1}'], ['{', '123: 1}'], ['{ ', '123: 1}']):
+            with self.subTest(invalid_chunks=chunks):
+                parser = tracing._TraceJsonStreamParser(lambda _: None)
+                with self.assertRaisesRegex(json.JSONDecodeError, 'Expecting property name enclosed in double quotes'):
+                    for chunk in chunks:
+                        parser.feed(chunk)
+                    parser.finish()
+
+    def test_parser_chunk_splits_across_root_and_object_primitive_boundaries(self):
+        root_primitives = ('123.45', '-6.25e+3', '9E-2', '0.125', 'true', 'false', 'null', '"scalar"')
+        for raw in root_primitives:
+            with self.subTest(root=raw):
+                for cut in range(len(raw) + 1):
+                    events = []
+                    parser = tracing._TraceJsonStreamParser(events.append)
+                    parser.feed(raw[:cut])
+                    parser.feed(raw[cut:])
+                    parser.finish()
+                    self.assertEqual(events, [], cut)
+                events = []
+                parser = tracing._TraceJsonStreamParser(events.append)
+                for ch in raw:
+                    parser.feed(ch)
+                parser.finish()
+                self.assertEqual(events, [])
+
+        obj_docs = [
+            ('{"a": 12.5, "b": -3e+4, "c": 7E-2, "d": true, "e": null, "traceEvents": [1, 2]}', [1, 2]),
+            ('{"traceEvents": 42.5e-1, "after": -0.75E+2}', []),
+        ]
+        for raw, expected in obj_docs:
+            with self.subTest(obj=raw):
+                for cut in range(len(raw) + 1):
+                    events = []
+                    parser = tracing._TraceJsonStreamParser(events.append)
+                    parser.feed(raw[:cut])
+                    parser.feed(raw[cut:])
+                    parser.finish()
+                    self.assertEqual(events, expected, cut)
+                events = []
+                parser = tracing._TraceJsonStreamParser(events.append)
+                for ch in raw:
+                    parser.feed(ch)
+                parser.finish()
+                self.assertEqual(events, expected)
+
+        parser = tracing._TraceJsonStreamParser(lambda _: None)
+        with self.assertRaisesRegex(json.JSONDecodeError, 'Extra data'):
+            parser.feed('123.')
+            parser.feed('45 extra')
+            parser.finish()
+
+    def test_prefilter_detected_sep_learning_for_skipped_decoded_and_non_object_elements(self):
+        # Learned after a skipped object followed by '{' within 8 bytes.
+        analyzer = tracing._TraceAnalyzer()
+        parser = tracing._TraceJsonStreamParser(
+            analyzer.feed_event,
+            relevant_names=tracing._RELEVANT_EVENT_NAMES,
+            on_skipped_event=analyzer.feed_skipped_event,
+        )
+        parser.feed('{"traceEvents":[{"name":"Other","ts":1000},{"name":"Other2","ts":2000}]}')
+        parser.finish()
+        self.assertEqual(parser._detected_sep, '},{')
+
+        # Learned after a decoded relevant object followed by '{' within 8 bytes.
+        analyzer = tracing._TraceAnalyzer()
+        parser = tracing._TraceJsonStreamParser(
+            analyzer.feed_event,
+            relevant_names=tracing._RELEVANT_EVENT_NAMES,
+            on_skipped_event=analyzer.feed_skipped_event,
+        )
+        parser.feed('{"traceEvents":[{"name":"RunTask","ts":1000}, {"name":"Other","ts":2000}]}')
+        parser.finish()
+        self.assertEqual(parser._detected_sep, '}, {')
+
+        # Not learned when the preceding element is not an object or separator exceeds 8 bytes.
+        analyzer = tracing._TraceAnalyzer()
+        parser = tracing._TraceJsonStreamParser(
+            analyzer.feed_event,
+            relevant_names=tracing._RELEVANT_EVENT_NAMES,
+            on_skipped_event=analyzer.feed_skipped_event,
+        )
+        parser.feed('{"traceEvents":[1,{"name":"Other","ts":1000},         {"name":"Other2","ts":2000}]}')
+        parser.finish()
+        self.assertIsNone(parser._detected_sep)
+
     def test_analyze_trace_events_accepts_generator(self):
         events = sample_trace_payload()['traceEvents']
         self.assertEqual(analyze_trace_events(ev for ev in events), analyze_trace_events(events))

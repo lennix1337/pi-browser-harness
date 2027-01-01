@@ -4769,6 +4769,9 @@ class ScrollHelper(unittest.TestCase):
             "scroll(id=True)",
             "scroll(selector='   ')",
             "scroll(selector=123)",
+            "scroll(x=400, y=300)",
+            "scroll(0, 0, x=400, y=300)",
+            "scroll(0.0, -0.0, x=400, y=300)",
         ]
         for code in bad_calls:
             with self.subTest(code=code):
@@ -4778,6 +4781,194 @@ class ScrollHelper(unittest.TestCase):
                 self.assertIn("ValueError", res["error"])
                 non_info = [call for call in harness.calls if call[0] != "Target.getTargetInfo"]
                 self.assertEqual(non_info, [])
+
+    def test_scroll_container_reports_actual_movement_and_boundary_hints(self):
+        harness, _, tab = make_tab(self)
+        snapshots = iter([
+            {"chain": [{"x": 0, "y": 100, "maxX": 200, "maxY": 600, "isWindow": False}, {"x": 0, "y": 0, "maxX": 0, "maxY": 1000, "isWindow": True}], "connected": True},
+            {"chain": [{"x": 40, "y": 360, "maxX": 200, "maxY": 600, "isWindow": False}, {"x": 0, "y": 0, "maxX": 0, "maxY": 1000, "isWindow": True}], "connected": True},
+            {"chain": [{"x": 0, "y": 600, "maxX": 0, "maxY": 600, "isWindow": False}, {"x": 0, "y": 1000, "maxX": 0, "maxY": 1000, "isWindow": True}], "connected": True},
+            {"chain": [{"x": 0, "y": 600, "maxX": 0, "maxY": 600, "isWindow": False}, {"x": 0, "y": 1000, "maxX": 0, "maxY": 1000, "isWindow": True}], "connected": True},
+            {"chain": [{"x": 0, "y": 0, "maxX": 0, "maxY": 0, "isWindow": False}, {"x": 0, "y": 0, "maxX": 0, "maxY": 0, "isWindow": True}], "connected": True},
+            {"chain": [{"x": 0, "y": 0, "maxX": 0, "maxY": 0, "isWindow": False}, {"x": 0, "y": 0, "maxX": 0, "maxY": 0, "isWindow": True}], "connected": True},
+        ])
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            harness.calls.append((method, session_id, params))
+            if method == "DOM.resolveNode":
+                return {"object": {"objectId": "obj-10"}}
+            if method == "Runtime.evaluate":
+                return {"result": {"objectId": "obj-sel"}}
+            if method == "DOM.getContentQuads":
+                return {"quads": [[100, 500, 400, 500, 400, 900, 100, 900]]}
+            if method == "Page.getLayoutMetrics":
+                return {"cssVisualViewport": {"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 1000, "clientWidth": 800, "clientHeight": 600}}
+            if method == "Runtime.callFunctionOn":
+                return {"result": {"value": next(snapshots)}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            res = tab.run("scroll(300, 50, id=10)")
+            self.assertEqual(res["status"], "ok", res)
+            self.assertIn("[ok] scroll [10] at (250, 550) dx=50 dy=300 (moved dx=40 dy=260, scroll=(40, 360))", res["output"])
+            call_fns = [p for m, s, p in harness.calls if m == "Runtime.callFunctionOn" and s == "owned-session"]
+            self.assertEqual(len(call_fns), 2)
+            self.assertFalse(call_fns[0].get("awaitPromise", False))
+            self.assertTrue(call_fns[1].get("awaitPromise", False))
+            self.assertIn("requestAnimationFrame", call_fns[1]["functionDeclaration"])
+            self.assertIn(("Runtime.releaseObject", "owned-session", {"objectId": "obj-10"}), harness.calls)
+
+            res = tab.run('scroll(240, selector=".scroller")')
+            self.assertEqual(res["status"], "ok", res)
+            self.assertIn("[ok] scroll selector='.scroller' at (250, 550) dx=0 dy=240 (did not move; scroll=(0, 600); at bottom scroll boundary)", res["output"])
+
+            res = tab.run("scroll(-100, id=10)")
+            self.assertEqual(res["status"], "ok", res)
+            self.assertIn("did not move; scroll=(0, 0); target may be at its scroll boundary or not scrollable", res["output"])
+
+    def test_scroll_coordinates_probes_element_from_point_and_reports_movement_or_boundary(self):
+        harness, _, tab = make_tab(self)
+        snapshots = iter([
+            {"chain": [{"x": 0, "y": 300, "maxX": 0, "maxY": 900, "isWindow": False}, {"x": 0, "y": 0, "maxX": 0, "maxY": 500, "isWindow": True}], "connected": True},
+            {"chain": [{"x": 0, "y": 480, "maxX": 0, "maxY": 900, "isWindow": False}, {"x": 0, "y": 0, "maxX": 0, "maxY": 500, "isWindow": True}], "connected": True},
+            {"chain": [{"x": 0, "y": 0, "maxX": 0, "maxY": 900, "isWindow": False}, {"x": 0, "y": 0, "maxX": 0, "maxY": 500, "isWindow": True}], "connected": True},
+            {"chain": [{"x": 0, "y": 0, "maxX": 0, "maxY": 900, "isWindow": False}, {"x": 0, "y": 0, "maxX": 0, "maxY": 500, "isWindow": True}], "connected": True},
+        ])
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            harness.calls.append((method, session_id, params))
+            if method == "Runtime.evaluate" and "elementFromPoint" in params.get("expression", ""):
+                return {"result": {"value": next(snapshots)}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            res = tab.run("scroll(180, x=320, y=240)")
+            self.assertEqual(res["status"], "ok", res)
+            self.assertIn("[ok] scroll at (320, 240) dx=0 dy=180 (moved dx=0 dy=180, scroll=(0, 480))", res["output"])
+            eval_calls = [
+                p for m, s, p in harness.calls
+                if m == "Runtime.evaluate" and s == "owned-session" and "elementFromPoint" in p.get("expression", "")
+            ]
+            self.assertEqual(len(eval_calls), 2)
+            self.assertIn("document.elementFromPoint(320.0, 240.0)", eval_calls[0]["expression"])
+            self.assertTrue(eval_calls[1].get("awaitPromise", False))
+            self.assertIn("requestAnimationFrame", eval_calls[1]["expression"])
+
+            res = tab.run("scroll(-120, x=320, y=240)")
+            self.assertEqual(res["status"], "ok", res)
+            self.assertIn("[ok] scroll at (320, 240) dx=0 dy=-120 (did not move; scroll=(0, 0); at top scroll boundary)", res["output"])
+
+    def test_scroll_child_frame_reports_movement_from_child_session(self):
+        harness, router, tab = self._make_real_ax_tab()
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": "owned-session",
+            "params": {"sessionId": "child-1", "targetInfo": {"targetId": "frame-1", "type": "iframe", "url": "https://pay.test/"}},
+        })
+        router.pump()
+        tab.ax._node_map[1_000_005] = ("child-1", 5)
+        snapshots = iter([
+            {"chain": [{"x": 0, "y": 20, "maxX": 0, "maxY": 400, "isWindow": False}, {"x": 0, "y": 0, "maxX": 0, "maxY": 0, "isWindow": True}], "connected": True},
+            {"chain": [{"x": 0, "y": 170, "maxX": 0, "maxY": 400, "isWindow": False}, {"x": 0, "y": 0, "maxX": 0, "maxY": 0, "isWindow": True}], "connected": True},
+        ])
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            harness.calls.append((method, session_id, params))
+            if method == "DOM.getFrameOwner":
+                return {"backendNodeId": 77}
+            if method == "DOM.getBoxModel":
+                return {"model": {"content": [100, 200, 400, 200, 400, 500, 100, 500]}}
+            if method == "Runtime.evaluate":
+                if params.get("expression") == "[innerWidth, innerHeight]":
+                    return {"result": {"value": [300, 300]}}
+                return {"result": {"value": None}}
+            if method == "DOM.resolveNode":
+                return {"object": {"objectId": f"obj-{session_id}-{params.get('backendNodeId')}"}}
+            if method == "DOM.getContentQuads":
+                return {"quads": [[10, 20, 60, 20, 60, 50, 10, 50]]}
+            if method == "Page.getLayoutMetrics":
+                return {"cssVisualViewport": {"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 500, "clientWidth": 800, "clientHeight": 600}}
+            if method == "Runtime.callFunctionOn":
+                return {"result": {"value": next(snapshots)}}
+            return {}
+
+        harness.cdp = fake_cdp
+        tab.ax.state = lambda max=3000: ""
+        tab.ax.settle = lambda *a, **k: None
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            res = tab.run("scroll(200, id=1000005)")
+        self.assertEqual(res["status"], "ok", res)
+        self.assertIn("[ok] scroll [1000005] at (135, 235) dx=0 dy=200 (moved dx=0 dy=150, scroll=(0, 170))", res["output"])
+        probe_sessions = [s for m, s, _ in harness.calls if m == "Runtime.callFunctionOn"]
+        self.assertEqual(probe_sessions, ["child-1", "child-1"])
+        self.assertIn(("Runtime.releaseObject", "child-1", {"objectId": "obj-child-1-5"}), harness.calls)
+
+    def test_scroll_probe_fallbacks_are_non_fatal(self):
+        harness, _, tab = make_tab(self)
+
+        # 1. Probe throws an exception -> action still succeeds with unmeasured note.
+        def failing_probe_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            harness.calls.append((method, session_id, params))
+            if method == "Runtime.evaluate":
+                raise RuntimeError("Execution context was destroyed")
+            return {}
+
+        with patch.object(harness.helpers, "cdp", failing_probe_cdp):
+            res = tab.run("scroll(150, x=200, y=200)")
+            self.assertEqual(res["status"], "ok", res)
+            self.assertIn("[ok] scroll at (200, 200) dx=0 dy=150 (movement not measured)", res["output"])
+
+        # 2. Target detaches mid-scroll (no window movement, then window movement).
+        detached_snapshots = iter([
+            {"chain": [{"x": 0, "y": 50, "maxX": 0, "maxY": 300, "isWindow": False}, {"x": 0, "y": 0, "maxX": 0, "maxY": 800, "isWindow": True}], "connected": True},
+            {"chain": [{"x": 0, "y": 0, "maxX": 0, "maxY": 800, "isWindow": True}], "connected": False},
+            {"chain": [{"x": 0, "y": 50, "maxX": 0, "maxY": 300, "isWindow": False}, {"x": 0, "y": 0, "maxX": 0, "maxY": 800, "isWindow": True}], "connected": True},
+            {"chain": [{"x": 0, "y": 120, "maxX": 0, "maxY": 800, "isWindow": True}], "connected": False},
+        ])
+
+        def detached_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            harness.calls.append((method, session_id, params))
+            if method == "DOM.resolveNode":
+                return {"object": {"objectId": "obj-10"}}
+            if method == "DOM.getContentQuads":
+                return {"quads": [[10, 10, 110, 10, 110, 110, 10, 110]]}
+            if method == "Page.getLayoutMetrics":
+                return {"cssVisualViewport": {"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0, "clientWidth": 800, "clientHeight": 600}}
+            if method == "Runtime.callFunctionOn":
+                return {"result": {"value": next(detached_snapshots)}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", detached_cdp):
+            res = tab.run("scroll(120, id=10)")
+            self.assertEqual(res["status"], "ok", res)
+            self.assertIn("target detached during scroll; movement not measured", res["output"])
+
+            res = tab.run("scroll(120, id=10)")
+            self.assertEqual(res["status"], "ok", res)
+            self.assertIn("(moved dx=0 dy=120, scroll=(0, 120))", res["output"])
+
+        # 3. Coordinate scroll landing over a cross-origin iframe (unmeasured when window doesn't move; window delta when it does).
+        xorigin_snapshots = iter([
+            {"chain": [{"x": 0, "y": 0, "maxX": 0, "maxY": 800, "isWindow": True}], "hitCrossOriginIframe": True, "connected": True},
+            {"chain": [{"x": 0, "y": 0, "maxX": 0, "maxY": 800, "isWindow": True}], "hitCrossOriginIframe": True, "connected": True},
+            {"chain": [{"x": 0, "y": 0, "maxX": 0, "maxY": 800, "isWindow": True}], "hitCrossOriginIframe": True, "connected": True},
+            {"chain": [{"x": 0, "y": 90, "maxX": 0, "maxY": 800, "isWindow": True}], "hitCrossOriginIframe": True, "connected": True},
+        ])
+
+        def xorigin_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            harness.calls.append((method, session_id, params))
+            if method == "Runtime.evaluate" and "elementFromPoint" in params.get("expression", ""):
+                return {"result": {"value": next(xorigin_snapshots)}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", xorigin_cdp):
+            res = tab.run("scroll(150, x=250, y=250)")
+            self.assertEqual(res["status"], "ok", res)
+            self.assertIn("cross-origin iframe; movement not measured", res["output"])
+
+            res = tab.run("scroll(150, x=250, y=250)")
+            self.assertEqual(res["status"], "ok", res)
+            self.assertIn("(moved dx=0 dy=90, scroll=(0, 90))", res["output"])
 
     def test_heap_snapshot_and_memory_metrics_helpers(self):
         import json

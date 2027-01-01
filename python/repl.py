@@ -692,6 +692,8 @@ def validate_scroll_args(dy=0, dx=0, id=None, selector=None, x=None, y=None):
     targets = sum(bool(flag) for flag in (id is not None, selector is not None, x is not None))
     if targets > 1:
         raise ValueError("scroll() accepts at most one of id, selector, or (x, y)")
+    if x is not None and float(dx) == 0.0 and float(dy) == 0.0:
+        raise ValueError("scroll(x=..., y=...) requires a non-zero dy or dx")
     return {
         "dy": float(dy),
         "dx": float(dx),
@@ -700,6 +702,143 @@ def validate_scroll_args(dy=0, dx=0, id=None, selector=None, x=None, y=None):
         "x": float(x) if x is not None else None,
         "y": float(y) if y is not None else None,
     }
+
+
+_SCROLL_CHAIN_COLLECT_JS = (
+    "(startEl) => {"
+    " const root = document.scrollingElement || document.documentElement || document.body;"
+    " const chain = [];"
+    " const seen = new Set();"
+    " let hitCrossOriginIframe = false;"
+    " if (startEl && startEl.tagName === 'IFRAME') {"
+    "  try { if (!startEl.contentDocument) hitCrossOriginIframe = true; }"
+    "  catch (_) { hitCrossOriginIframe = true; }"
+    " }"
+    " const isScrollable = (el) => {"
+    "  const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;"
+    "  const ox = cs ? cs.overflowX : '';"
+    "  const oy = cs ? cs.overflowY : '';"
+    "  const canOverflow = /(auto|scroll|overlay)/.test(ox) || /(auto|scroll|overlay)/.test(oy);"
+    "  return canOverflow || el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1 || el.scrollTop !== 0 || el.scrollLeft !== 0;"
+    " };"
+    " let cur = startEl;"
+    " while (cur && cur.nodeType === 1) {"
+    "  if (cur !== root && !seen.has(cur)) {"
+    "   seen.add(cur);"
+    "   if (isScrollable(cur)) {"
+    "    chain.push({"
+    "     x: Number(cur.scrollLeft) || 0,"
+    "     y: Number(cur.scrollTop) || 0,"
+    "     maxX: Math.max(0, (Number(cur.scrollWidth) || 0) - (Number(cur.clientWidth) || 0)),"
+    "     maxY: Math.max(0, (Number(cur.scrollHeight) || 0) - (Number(cur.clientHeight) || 0)),"
+    "     isWindow: false,"
+    "    });"
+    "   }"
+    "  }"
+    "  if (cur.parentElement) {"
+    "   cur = cur.parentElement;"
+    "  } else {"
+    "   const rootNode = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;"
+    "   cur = rootNode && rootNode.host ? rootNode.host : null;"
+    "  }"
+    " }"
+    " const wx = typeof window.scrollX === 'number' ? window.scrollX : (root ? Number(root.scrollLeft) || 0 : 0);"
+    " const wy = typeof window.scrollY === 'number' ? window.scrollY : (root ? Number(root.scrollTop) || 0 : 0);"
+    " const wMaxX = root ? Math.max(0, (Number(root.scrollWidth) || 0) - (Number(root.clientWidth) || 0)) : 0;"
+    " const wMaxY = root ? Math.max(0, (Number(root.scrollHeight) || 0) - (Number(root.clientHeight) || 0)) : 0;"
+    " chain.push({ x: wx, y: wy, maxX: wMaxX, maxY: wMaxY, isWindow: true });"
+    " return { chain, hitCrossOriginIframe, connected: !startEl || !!startEl.isConnected };"
+    "}"
+)
+
+_SCROLL_RAF_WAIT_JS = (
+    "await new Promise(r => {"
+    " if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => r());"
+    " else r();"
+    "});"
+)
+
+_SCROLL_CHAIN_BEFORE_FN = f"function() {{ return ({_SCROLL_CHAIN_COLLECT_JS})(this); }}"
+_SCROLL_CHAIN_AFTER_FN = f"async function() {{ {_SCROLL_RAF_WAIT_JS} return ({_SCROLL_CHAIN_COLLECT_JS})(this); }}"
+
+
+def _valid_scroll_chain(snapshot):
+    if not isinstance(snapshot, dict):
+        return None
+    chain = snapshot.get("chain")
+    if not isinstance(chain, list) or not chain:
+        return None
+    cleaned = []
+    for entry in chain:
+        if not isinstance(entry, dict):
+            return None
+        coords = {}
+        for key in ("x", "y", "maxX", "maxY"):
+            val = entry.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                return None
+            coords[key] = float(val)
+        coords["isWindow"] = bool(entry.get("isWindow"))
+        cleaned.append(coords)
+    return cleaned
+
+
+def _scroll_entry_delta(before_entry, after_entry):
+    mx = after_entry["x"] - before_entry["x"]
+    my = after_entry["y"] - before_entry["y"]
+    if mx == 0:
+        mx = 0
+    if my == 0:
+        my = 0
+    return mx, my
+
+
+def _summarize_scroll_probe(before, after, fdx, fdy):
+    before_chain = _valid_scroll_chain(before)
+    after_chain = _valid_scroll_chain(after)
+    if before_chain is None or after_chain is None:
+        return "(movement not measured)"
+
+    connected = bool(after.get("connected", True))
+    hit_xorigin = bool(before.get("hitCrossOriginIframe") or after.get("hitCrossOriginIframe"))
+
+    if connected and len(before_chain) == len(after_chain):
+        for b_entry, a_entry in zip(before_chain, after_chain):
+            mx, my = _scroll_entry_delta(b_entry, a_entry)
+            if mx != 0 or my != 0:
+                return f"(moved dx={mx:g} dy={my:g}, scroll=({a_entry['x']:g}, {a_entry['y']:g}))"
+    else:
+        b_win = next((e for e in reversed(before_chain) if e["isWindow"]), None)
+        a_win = next((e for e in reversed(after_chain) if e["isWindow"]), None)
+        if b_win is not None and a_win is not None:
+            mx, my = _scroll_entry_delta(b_win, a_win)
+            if mx != 0 or my != 0:
+                return f"(moved dx={mx:g} dy={my:g}, scroll=({a_win['x']:g}, {a_win['y']:g}))"
+        if not connected:
+            return "(target detached during scroll; movement not measured)"
+        if hit_xorigin:
+            return "(target is over a cross-origin iframe; movement not measured — use scroll(dy, id=...) for iframe containers)"
+        return "(movement not measured)"
+
+    if hit_xorigin:
+        return "(target is over a cross-origin iframe; movement not measured — use scroll(dy, id=...) for iframe containers)"
+
+    primary = next(
+        (entry for entry in after_chain if entry["maxX"] > 0 or entry["maxY"] > 0),
+        after_chain[0],
+    )
+    boundaries = []
+    if fdy > 0 and primary["maxY"] > 0 and primary["y"] >= primary["maxY"] - 1:
+        boundaries.append("bottom")
+    elif fdy < 0 and primary["maxY"] > 0 and primary["y"] <= 1:
+        boundaries.append("top")
+    if fdx > 0 and primary["maxX"] > 0 and primary["x"] >= primary["maxX"] - 1:
+        boundaries.append("right")
+    elif fdx < 0 and primary["maxX"] > 0 and primary["x"] <= 1:
+        boundaries.append("left")
+    if boundaries:
+        return f"(did not move; scroll=({primary['x']:g}, {primary['y']:g}); at {'/'.join(boundaries)} scroll boundary)"
+    return f"(did not move; scroll=({primary['x']:g}, {primary['y']:g}); target may be at its scroll boundary or not scrollable)"
 
 
 def validate_pdf_args(
@@ -1942,17 +2081,6 @@ class _TabAxHelpers(ax.AxHelpers):
                 session_nodes = []
             results.extend(session_nodes)
         return results
-
-    def _file_inputs_for(self, session_id=None, timeout_s=None):
-        ids = self._file_input_ids_for(session_id=session_id, timeout_s=timeout_s)
-        if not ids:
-            return []
-        extra = {"_response_timeout": timeout_s} if timeout_s is not None else {}
-        futs = [self._pool.submit(self.cdp, "DOM.describeNode", session_id=session_id, nodeId=i, **extra) for i in ids]
-        return [(session_id, fut.result()["node"]) for fut in futs]
-
-    def _all_file_inputs(self):
-        return self._finish_file_inputs(self._submit_file_input_ids(self._child_sessions()))
 
     def state(self, max=3000, post_settle=None):
         """The page as one list in page order, including attached cross-origin iframe sessions."""
@@ -3201,22 +3329,33 @@ class Tab:
                     label = f"[{id}]" if id is not None else f"selector={selector!r}"
                     print(f"[ok] scroll into view {label}")
                     return ax.Printed("scroll")
-                is_child = id is not None and tab._resolve_node(id)[0] != tab.session
-                vx, vy, vw, vh = tab._element_box(id=id, selector=selector, viewport=True, helper_name="scroll")
-                px, py = vx + vw / 2.0, vy + vh / 2.0
-                if is_child:
+                vx, vy, vw, vh, target_session, object_id = tab._element_box(
+                    id=id, selector=selector, viewport=True, helper_name="scroll", keep_object=True
+                )
+                try:
+                    px, py = vx + vw / 2.0, vy + vh / 2.0
+                    before = tab._probe_scroll_chain(session_id=target_session, object_id=object_id, after=False)
+                    if target_session != tab.session:
+                        with contextlib.suppress(Exception):
+                            tab.cdp("Input.dispatchMouseEvent", type="mouseMoved", x=px, y=py, _response_timeout=2)
+                    tab.cdp("Input.dispatchMouseEvent", type="mouseWheel", x=px, y=py, deltaX=fdx, deltaY=fdy)
+                    after = tab._probe_scroll_chain(session_id=target_session, object_id=object_id, after=True)
+                finally:
                     with contextlib.suppress(Exception):
-                        tab.cdp("Input.dispatchMouseEvent", type="mouseMoved", x=px, y=py, _response_timeout=2)
-                tab.cdp("Input.dispatchMouseEvent", type="mouseWheel", x=px, y=py, deltaX=fdx, deltaY=fdy)
+                        tab._read("Runtime.releaseObject", session_id=target_session, objectId=object_id)
                 tab._acted()
                 label = f"[{id}]" if id is not None else f"selector={selector!r}"
-                print(f"[ok] scroll {label} at ({px:g}, {py:g}) dx={dx} dy={dy}")
+                summary = _summarize_scroll_probe(before, after, fdx, fdy)
+                print(f"[ok] scroll {label} at ({px:g}, {py:g}) dx={dx} dy={dy} {summary}")
                 return ax.Printed("scroll")
             if opts["x"] is not None:
                 px, py = opts["x"], opts["y"]
+                before = tab._probe_scroll_chain(x=px, y=py, after=False)
                 tab.cdp("Input.dispatchMouseEvent", type="mouseWheel", x=px, y=py, deltaX=fdx, deltaY=fdy)
+                after = tab._probe_scroll_chain(x=px, y=py, after=True)
                 tab._acted()
-                print(f"[ok] scroll at ({px:g}, {py:g}) dx={dx} dy={dy}")
+                summary = _summarize_scroll_probe(before, after, fdx, fdy)
+                print(f"[ok] scroll at ({px:g}, {py:g}) dx={dx} dy={dy} {summary}")
                 return ax.Printed("scroll")
             expr = f"(() => {{ const bx = window.scrollX, by = window.scrollY; window.scrollBy({fdx},{fdy}); return [bx, by, window.scrollX, window.scrollY]; }})()"
             result = tab.cdp("Runtime.evaluate", expression=expr, returnByValue=True)
@@ -4205,44 +4344,84 @@ class Tab:
                 self._read("Runtime.releaseObject", session_id=target_session, objectId=object_id)
         self._wait_again()
 
-    def _element_box(self, id=None, selector=None, *, viewport=False, helper_name="screenshot"):
+    def _probe_scroll_chain(self, *, session_id=None, object_id=None, x=None, y=None, after=False):
+        """Snapshot scrollable offsets along the target's ancestor chain and window; strictly non-fatal."""
+        try:
+            if object_id is not None:
+                params = {
+                    "objectId": object_id,
+                    "functionDeclaration": _SCROLL_CHAIN_AFTER_FN if after else _SCROLL_CHAIN_BEFORE_FN,
+                    "returnByValue": True,
+                    "_response_timeout": 2.0,
+                }
+                if after:
+                    params["awaitPromise"] = True
+                result = self._read("Runtime.callFunctionOn", session_id=session_id, **params)
+            elif x is not None and y is not None:
+                px_js, py_js = json.dumps(float(x)), json.dumps(float(y))
+                if after:
+                    expr = f"(async () => {{ {_SCROLL_RAF_WAIT_JS} return ({_SCROLL_CHAIN_COLLECT_JS})(document.elementFromPoint({px_js}, {py_js})); }})()"
+                else:
+                    expr = f"({_SCROLL_CHAIN_COLLECT_JS})(document.elementFromPoint({px_js}, {py_js}))"
+                params = {"expression": expr, "returnByValue": True, "_response_timeout": 2.0}
+                if after:
+                    params["awaitPromise"] = True
+                result = self._read("Runtime.evaluate", **params)
+            else:
+                return None
+        except Exception:
+            return None
+        if not isinstance(result, dict) or result.get("exceptionDetails"):
+            return None
+        return (result.get("result") or {}).get("value")
+
+    def _element_box(self, id=None, selector=None, *, viewport=False, helper_name="screenshot", keep_object=False):
         """The page or viewport rectangle the screen shows for the element: its content quads, limited to the visible area."""
         hidden_msg = "Target is hidden or has zero size"
         target_session, object_id, detached_msg = self._resolve_element_object(id=id, selector=selector, helper_name=helper_name)
+        release = True
         try:
-            self._read("DOM.scrollIntoViewIfNeeded", session_id=target_session, objectId=object_id)
-            quads = self._read("DOM.getContentQuads", session_id=target_session, objectId=object_id).get("quads")
-        except RuntimeError as error:
-            message = str(error)
-            if _CDP_NO_LAYOUT.search(message):
-                raise RuntimeError(hidden_msg) from None
-            if _CDP_DETACHED_NODE.search(message):
-                raise RuntimeError(detached_msg) from None
-            raise
+            try:
+                self._read("DOM.scrollIntoViewIfNeeded", session_id=target_session, objectId=object_id)
+                quads = self._read("DOM.getContentQuads", session_id=target_session, objectId=object_id).get("quads")
+            except RuntimeError as error:
+                message = str(error)
+                if _CDP_NO_LAYOUT.search(message):
+                    raise RuntimeError(hidden_msg) from None
+                if _CDP_DETACHED_NODE.search(message):
+                    raise RuntimeError(detached_msg) from None
+                raise
+            if not quads:
+                raise RuntimeError(hidden_msg)
+            xs, ys = [x for quad in quads for x in quad[::2]], [y for quad in quads for y in quad[1::2]]
+            if not xs or not ys or max(xs) <= min(xs) or max(ys) <= min(ys):
+                raise RuntimeError(hidden_msg)
+            box_left, box_top, box_right, box_bottom = min(xs), min(ys), max(xs), max(ys)
+            if target_session != self.session:
+                box_left, box_top, box_right, box_bottom = self._translate_box(target_session, box_left, box_top, box_right, box_bottom)
+            view = self._read("Page.getLayoutMetrics")["cssVisualViewport"]
+            offset_x = view.get("offsetX") or 0
+            offset_y = view.get("offsetY") or 0
+            left, top = max(box_left, offset_x), max(box_top, offset_y)
+            width = min(box_right, offset_x + view["clientWidth"]) - left
+            height = min(box_bottom, offset_y + view["clientHeight"]) - top
+            if width <= 0 or height <= 0:
+                raise RuntimeError("Target is outside the visible page")
+            if viewport:
+                if keep_object:
+                    release = False
+                    return left - offset_x, top - offset_y, width, height, target_session, object_id
+                return left - offset_x, top - offset_y, width, height
+            page_x = view.get("pageX") or 0
+            page_y = view.get("pageY") or 0
+            if keep_object:
+                release = False
+                return left - offset_x + page_x, top - offset_y + page_y, width, height, target_session, object_id
+            return left - offset_x + page_x, top - offset_y + page_y, width, height
         finally:
-            with contextlib.suppress(Exception):
-                self._read("Runtime.releaseObject", session_id=target_session, objectId=object_id)
-        if not quads:
-            raise RuntimeError(hidden_msg)
-        xs, ys = [x for quad in quads for x in quad[::2]], [y for quad in quads for y in quad[1::2]]
-        if not xs or not ys or max(xs) <= min(xs) or max(ys) <= min(ys):
-            raise RuntimeError(hidden_msg)
-        box_left, box_top, box_right, box_bottom = min(xs), min(ys), max(xs), max(ys)
-        if target_session != self.session:
-            box_left, box_top, box_right, box_bottom = self._translate_box(target_session, box_left, box_top, box_right, box_bottom)
-        view = self._read("Page.getLayoutMetrics")["cssVisualViewport"]
-        offset_x = view.get("offsetX") or 0
-        offset_y = view.get("offsetY") or 0
-        left, top = max(box_left, offset_x), max(box_top, offset_y)
-        width = min(box_right, offset_x + view["clientWidth"]) - left
-        height = min(box_bottom, offset_y + view["clientHeight"]) - top
-        if width <= 0 or height <= 0:
-            raise RuntimeError("Target is outside the visible page")
-        if viewport:
-            return left - offset_x, top - offset_y, width, height
-        page_x = view.get("pageX") or 0
-        page_y = view.get("pageY") or 0
-        return left - offset_x + page_x, top - offset_y + page_y, width, height
+            if release:
+                with contextlib.suppress(Exception):
+                    self._read("Runtime.releaseObject", session_id=target_session, objectId=object_id)
 
     def screenshot(
         self,
