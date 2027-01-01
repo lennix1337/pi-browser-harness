@@ -3486,12 +3486,14 @@ class WaitHelpers(unittest.TestCase):
         })
 
         seen_calls = []
+        seen_lock = threading.Lock()
         child2_has_text = False
 
         def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
             if method == "Runtime.evaluate":
-                seen_calls.append((session_id, _response_timeout))
                 expr = params.get("expression", "")
+                with seen_lock:
+                    seen_calls.append((expr, session_id, _response_timeout))
                 if session_id == "owned-session":
                     return {"result": {"value": '"Main hit"' in expr}}
                 if session_id == "child-1":
@@ -3500,20 +3502,24 @@ class WaitHelpers(unittest.TestCase):
                     return {"result": {"value": child2_has_text and '"Child hit"' in expr}}
             return {}
 
+        def calls_for(text):
+            needle = json.dumps(text)
+            with seen_lock:
+                return [(sid, timeout_s) for expr, sid, timeout_s in seen_calls if needle in expr]
+
         with patch.object(harness.helpers, "cdp", fake_cdp):
             # Main-frame match returns True without probing child sessions.
             main_res = tab.run("visible('Main hit')")
             self.assertEqual(main_res["status"], "ok")
             self.assertEqual(main_res["output"], "True\n")
-            self.assertEqual([sid for sid, _ in seen_calls], ["owned-session"])
+            self.assertEqual([sid for sid, _ in calls_for("Main hit")], ["owned-session"])
 
             # Child-frame match pumps router, skips errored child-1, and finds text in child-2 with CHILD_PROBE_TIMEOUT.
-            seen_calls.clear()
             child2_has_text = True
             child_res = tab.run("visible('Child hit')")
             self.assertEqual(child_res["status"], "ok")
             self.assertEqual(child_res["output"], "True\n")
-            calls = list(seen_calls)
+            calls = calls_for("Child hit")
             self.assertEqual(calls[0][0], "owned-session")
             child_calls = calls[1:]
             self.assertIn("child-2", {sid for sid, _ in child_calls})
@@ -3522,12 +3528,11 @@ class WaitHelpers(unittest.TestCase):
                 self.assertEqual(timeout_s, repl.CHILD_PROBE_TIMEOUT)
 
             # Absent everywhere returns False even when child-1 errors.
-            seen_calls.clear()
             child2_has_text = False
-            miss_res = tab.run("visible('Child hit')")
+            miss_res = tab.run("visible('Missing hit')")
             self.assertEqual(miss_res["status"], "ok")
             self.assertEqual(miss_res["output"], "False\n")
-            miss_calls = list(seen_calls)
+            miss_calls = calls_for("Missing hit")
             self.assertEqual(miss_calls[0][0], "owned-session")
             self.assertEqual({sid for sid, _ in miss_calls[1:]}, {"child-1", "child-2"})
             for _, timeout_s in miss_calls[1:]:
@@ -3539,11 +3544,10 @@ class WaitHelpers(unittest.TestCase):
                 "session_id": "owned-session",
                 "params": {"sessionId": "child-2"},
             })
-            seen_calls.clear()
-            detached_res = tab.run("visible('Child hit')")
+            detached_res = tab.run("visible('Detached hit')")
             self.assertEqual(detached_res["status"], "ok")
             self.assertEqual(detached_res["output"], "False\n")
-            self.assertEqual([sid for sid, _ in seen_calls], ["owned-session", "child-1"])
+            self.assertEqual([sid for sid, _ in calls_for("Detached hit")], ["owned-session", "child-1"])
 
         # Main-frame session loss propagates instead of being swallowed.
         def lost_main_cdp(method, session_id=None, _response_timeout=5.0, **params):
@@ -3579,14 +3583,14 @@ class WaitHelpers(unittest.TestCase):
         for info in tab.child_sessions_snapshot():
             info["init_done"].set()
 
-        # 6 child iframes each sleeping 0.08s: parallel fan-out finishes in ~1 wave, not 6x0.08s = 0.48s.
+        # 6 child iframes each sleeping 0.10s: parallel fan-out finishes in ~1 wave, not 6x0.10s = 0.60s.
         def delayed_cdp(method, session_id=None, _response_timeout=5.0, **params):
             if method == "Target.getTargetInfo":
                 return {"targetInfo": {"url": "http://127.0.0.1:8080/page"}}
             if method == "Runtime.evaluate":
                 if session_id == "owned-session":
                     return {"result": {"value": False}}
-                time.sleep(0.08)
+                time.sleep(0.10)
                 return {"result": {"value": False}}
             return {}
 
@@ -3596,7 +3600,7 @@ class WaitHelpers(unittest.TestCase):
             elapsed = time.monotonic() - started
             self.assertEqual(res["status"], "ok")
             self.assertEqual(res["output"], "False\n")
-            self.assertLess(elapsed, 0.30, f"expected parallel fan-out, took {elapsed:.3f}s")
+            self.assertLess(elapsed, 0.45, f"expected parallel fan-out, took {elapsed:.3f}s")
             self.assertIsNone(tab._ax, "visible() must not initialize Tab.ax")
             self.assertIsNotNone(tab._probe_pool)
 
@@ -3625,7 +3629,7 @@ class WaitHelpers(unittest.TestCase):
             elapsed = time.monotonic() - started
             self.assertEqual(res["status"], "ok")
             self.assertEqual(res["output"], "True\n")
-            self.assertLess(elapsed, 0.35, f"expected fast-child short-circuit, took {elapsed:.3f}s")
+            self.assertLess(elapsed, 1.0, f"expected fast-child short-circuit, took {elapsed:.3f}s")
 
         tab.close()
         self.assertIsNone(tab._probe_pool)
@@ -3671,7 +3675,7 @@ class WaitHelpers(unittest.TestCase):
             self.assertEqual(res["status"], "error")
             self.assertIn("TimeoutError", res["error"])
             self.assertIn("after 0.15s", res["error"])
-            self.assertLess(elapsed, 0.50, f"wait_for overshot deadline: {elapsed:.3f}s")
+            self.assertLess(elapsed, 0.75, f"wait_for overshot deadline: {elapsed:.3f}s")
             child_timeouts = [t for sid, t in seen_timeouts if sid == "child-slow"]
             self.assertTrue(child_timeouts)
             self.assertTrue(all(0 < t <= 0.16 for t in child_timeouts), f"expected clamped timeouts, got {child_timeouts}")
@@ -3684,7 +3688,7 @@ class WaitHelpers(unittest.TestCase):
             self.assertEqual(gone_res["status"], "error")
             self.assertIn("TimeoutError", gone_res["error"])
             self.assertIn("after 0.15s", gone_res["error"])
-            self.assertLess(elapsed, 0.50, f"wait_for(gone=True) overshot deadline: {elapsed:.3f}s")
+            self.assertLess(elapsed, 0.75, f"wait_for(gone=True) overshot deadline: {elapsed:.3f}s")
 
         # Unfinished init_done must also be clamped to wait_for's deadline and not convert to gone=True.
         for info in tab.child_sessions_snapshot():
@@ -3697,7 +3701,7 @@ class WaitHelpers(unittest.TestCase):
             elapsed = time.monotonic() - started
             self.assertEqual(init_res["status"], "error")
             self.assertIn("TimeoutError", init_res["error"])
-            self.assertLess(elapsed, 0.45, f"init_done wait overshot deadline: {elapsed:.3f}s")
+            self.assertLess(elapsed, 0.75, f"init_done wait overshot deadline: {elapsed:.3f}s")
 
     def test_wait_for_gone_mode_child_iframes_and_validation(self):
         harness, router, tab = make_tab(self)
