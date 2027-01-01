@@ -87,18 +87,6 @@ class HeapSnapshotCapture(DedicatedCDPSession):
         with self.lock:
             self._close_file_locked()
 
-    def _abort_stream(self, message):
-        with self.lock:
-            if self.error is None:
-                self.error = message
-            self._close_file_locked()
-            ws = self.ws
-        if ws is not None:
-            try:
-                ws.close()
-            except Exception:
-                pass
-
     def _on_event(self, message):
         if message.get("method") != "HeapProfiler.addHeapSnapshotChunk":
             return
