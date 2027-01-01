@@ -98,6 +98,75 @@ describe('Transparent OOPIF auto-attach and unified frame routing', () => {
 
     mainServer = createServer((req, res) => {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      if (req.url === '/same-origin-frame') {
+        res.end(`<!doctype html>
+<html>
+<body style="margin:8px;font-family:sans-serif;background:#fdf2f8">
+  <h2>Same Origin Frame</h2>
+  <p id="so-visible">Same-origin visible</p>
+  <p id="so-spinner">Same-origin spinner</p>
+  <p style="display:none">Same-origin display none</p>
+  <p style="visibility:hidden">Same-origin visibility hidden</p>
+  <p style="opacity:0">Same-origin opacity zero</p>
+  <script>window.__soHidden = "Same-origin script text";</script>
+  <style>.so-unused::after { content: "Same-origin style text"; }</style>
+  <noscript>Same-origin noscript text</noscript>
+  <template><p>Same-origin template text</p></template>
+  <button id="clear-so-spinner" onclick="setTimeout(() => { document.getElementById('so-spinner').style.display = 'none'; }, 250)">Clear SO Spinner</button>
+</body>
+</html>`);
+        return;
+      }
+      if (req.url === '/shadow-and-same-origin') {
+        res.end(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Shadow and Same-Origin Host</title>
+  <style>.host-unused::after { content: "Host style text"; }</style>
+</head>
+<body style="margin:16px;font-family:sans-serif">
+  <h1>Shadow and Same-Origin Host</h1>
+  <div style="display:contents"><span>Contents visible</span></div>
+  <p style="display:none">Host display none</p>
+  <p style="visibility:hidden">Host visibility hidden</p>
+  <p style="opacity:0">Host opacity zero</p>
+  <script>window.__hostHidden = "Host script text";</script>
+  <noscript>Host noscript text</noscript>
+  <template><p>Host template text</p></template>
+  <div id="shadow-host"></div>
+  <button id="clear-shadow-spinner">Clear Shadow Spinner</button>
+  <iframe id="same-origin-iframe" src="/same-origin-frame" style="width:420px;height:200px;border:2px solid #db2777"></iframe>
+  <iframe id="cross-origin-iframe" src="${childBase}/async-wait" style="width:420px;height:200px;border:2px solid #2563eb"></iframe>
+  <script>
+    const host = document.getElementById('shadow-host');
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = \`
+      <p id="shadow-text">Shadow root visible</p>
+      <p id="shadow-spinner">Shadow spinner</p>
+      <p style="display:none">Shadow display none</p>
+      <p style="visibility:hidden">Shadow visibility hidden</p>
+      <p style="opacity:0">Shadow opacity zero</p>
+      <div style="display:contents"><span>Shadow contents visible</span></div>
+      <div id="nested-shadow-host"></div>
+    \`;
+    const nestedHost = root.getElementById('nested-shadow-host');
+    const nestedRoot = nestedHost.attachShadow({ mode: 'open' });
+    nestedRoot.innerHTML = \`
+      <p>Nested shadow visible</p>
+      <p style="opacity:0">Nested shadow hidden</p>
+    \`;
+    document.getElementById('clear-shadow-spinner').addEventListener('click', () => {
+      setTimeout(() => {
+        const el = root.getElementById('shadow-spinner');
+        if (el) el.remove();
+      }, 250);
+    });
+  </script>
+</body>
+</html>`);
+        return;
+      }
       if (req.url === '/async-host') {
         res.end(`<!doctype html>
 <html>
@@ -245,5 +314,95 @@ print(js("(async () => { const i = new Image(); i.src = 'data:image/png;base64,"
       `click(${clearBtnId})\nassert wait_for("Iframe loading...", timeout=5, gone=True) is True\nassert wait_for("Iframe complete", timeout=5) is True\nassert visible("Iframe loading...") is False\nassert visible("Iframe complete") is True\n"gone"`,
     );
     assert.match(disappearCheck, /'gone'/);
+  });
+
+  test('visible and wait_for traverse open Shadow DOM, nested Shadow DOM, same-origin iframes, exclude hidden nodes, and report descriptive timeouts', async () => {
+    const opened = await controller.execute({ action: 'open', endpoint, url: `${mainBase}/shadow-and-same-origin` });
+    assert.equal(opened.isError, false, JSON.stringify(opened.value));
+    const tab = opened.value.tab;
+    tabs.push(tab);
+
+    const visibilityCheck = await execCell(
+      tab,
+      `for shown_text in (
+    "Contents visible",
+    "Shadow root visible",
+    "Shadow contents visible",
+    "Nested shadow visible",
+    "Same-origin visible",
+    "Same-origin spinner",
+    "Iframe initial",
+):
+    assert visible(shown_text) is True, f"expected visible: {shown_text}"
+
+for hidden_text in (
+    "Host display none",
+    "Host visibility hidden",
+    "Host opacity zero",
+    "Host script text",
+    "Host style text",
+    "Host noscript text",
+    "Host template text",
+    "Shadow display none",
+    "Shadow visibility hidden",
+    "Shadow opacity zero",
+    "Nested shadow hidden",
+    "Same-origin display none",
+    "Same-origin visibility hidden",
+    "Same-origin opacity zero",
+    "Same-origin script text",
+    "Same-origin style text",
+    "Same-origin noscript text",
+    "Same-origin template text",
+):
+    assert visible(hidden_text) is False, f"expected hidden: {hidden_text}"
+"visibility-ok"`,
+    );
+    assert.match(visibilityCheck, /'visibility-ok'/);
+
+    const shadowGone = await execCell(
+      tab,
+      `import time
+js("document.getElementById('clear-shadow-spinner').click()")
+t0 = time.monotonic()
+assert wait_for("Shadow spinner", timeout=5, gone=True) is True
+elapsed = time.monotonic() - t0
+assert elapsed >= 0.15, f"returned too early: {elapsed}"
+assert visible("Shadow spinner") is False
+"shadow-gone-ok"`,
+    );
+    assert.match(shadowGone, /'shadow-gone-ok'/);
+
+    const sameOriginGone = await execCell(
+      tab,
+      `import time
+js("document.getElementById('same-origin-iframe').contentDocument.getElementById('clear-so-spinner').click()")
+t0 = time.monotonic()
+assert wait_for("Same-origin spinner", timeout=5, gone=True) is True
+elapsed = time.monotonic() - t0
+assert elapsed >= 0.15, f"returned too early: {elapsed}"
+assert visible("Same-origin spinner") is False
+"so-gone-ok"`,
+    );
+    assert.match(sameOriginGone, /'so-gone-ok'/);
+
+    const timeoutCheck = await execCell(
+      tab,
+      `try:
+    wait_for("Missing", timeout=0.1)
+    assert False, "expected TimeoutError"
+except TimeoutError as exc:
+    msg = str(exc)
+    assert "'Missing'" in msg and "appear" in msg and "gone=True" not in msg, msg
+
+try:
+    wait_for("Shadow root visible", timeout=0.1, gone=True)
+    assert False, "expected TimeoutError"
+except TimeoutError as exc:
+    msg = str(exc)
+    assert "'Shadow root visible'" in msg and "gone=True" in msg, msg
+"timeouts-ok"`,
+    );
+    assert.match(timeoutCheck, /'timeouts-ok'/);
   });
 });

@@ -20,7 +20,7 @@ import threading
 import time
 import traceback
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -1573,6 +1573,97 @@ _VISIBLE_JS = r"""() => {
 }"""
 
 
+_VISIBLE_MATCH_JS = r"""(needle) => {
+  if (!needle || !document) return false;
+  const normNeedle = needle.replace(/\s+/g, ' ');
+  const tailLen = Math.max(0, normNeedle.length - 1);
+  const shown = new Map();
+  const blockByElement = new Map();
+  const roots = [document];
+  const seen = new Set([document]);
+  const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+  const styleOf = (el) => ((el.ownerDocument && el.ownerDocument.defaultView) || window).getComputedStyle(el);
+  const parentOf = (n) => n.parentElement || (n.parentNode && n.parentNode.host) || null;
+  function textBlock(el) {
+    if (blockByElement.has(el)) return blockByElement.get(el);
+    const display = styleOf(el).display;
+    const parent = parentOf(el);
+    const block = parent && (display === 'contents' || display.startsWith('inline')) ? textBlock(parent) : el;
+    blockByElement.set(el, block);
+    return block;
+  }
+  const filter = {
+    acceptNode(n) {
+      if (n.parentElement?.shadowRoot && !n.assignedSlot) return NodeFilter.FILTER_REJECT;
+      if (n.nodeType === Node.ELEMENT_NODE) {
+        const tag = n.tagName.toUpperCase();
+        if (skip.has(tag)) return NodeFilter.FILTER_REJECT;
+        if (tag === 'SLOT' && typeof n.assignedNodes === 'function' && n.assignedNodes().length > 0) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        if (n.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) {
+          shown.set(n, true);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        if (n.checkVisibility({checkOpacity: true})) {
+          shown.set(n, false);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        if (styleOf(n).display === 'contents') {
+          let p = parentOf(n);
+          while (p && !shown.has(p)) p = parentOf(p);
+          shown.set(n, p ? shown.get(p) : false);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  };
+  for (let i = 0; i < roots.length; i++) {
+    const root = roots[i];
+    const owner = root.ownerDocument || root;
+    const walk = owner.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, filter);
+    let buf = '';
+    let block = null;
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      if (n.nodeType === Node.ELEMENT_NODE) {
+        if (n.tagName === 'BR' && shown.get(n)) buf = `${buf.trimEnd()} `;
+        if (n.shadowRoot && !seen.has(n.shadowRoot)) {
+          seen.add(n.shadowRoot);
+          roots.push(n.shadowRoot);
+        }
+        if (shown.get(n)) {
+          let doc = null;
+          try { doc = n.contentDocument; } catch {}
+          if (doc && !seen.has(doc)) {
+            seen.add(doc);
+            roots.push(doc);
+          }
+        }
+        continue;
+      }
+      let e = parentOf(n);
+      if (!e) continue;
+      if (!shown.has(e)) {
+        while (e && !shown.has(e) && styleOf(e).display === 'contents') e = parentOf(e);
+        if (!e) continue;
+        if (!shown.has(e)) shown.set(e, e.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}));
+      }
+      if (!shown.get(e)) continue;
+      if (n.data.includes(needle)) return true;
+      const nextBlock = textBlock(e);
+      const separator = block && block !== nextBlock ? ' ' : '';
+      block = nextBlock;
+      buf = `${buf}${separator}${n.data}`.replace(/\s+/g, ' ');
+      if (buf.includes(normNeedle)) return true;
+      buf = tailLen > 0 ? buf.slice(-tailLen) : '';
+    }
+  }
+  return false;
+}"""
+
+
 class _VisibleTextMatcher:
     """Cursor-assisted substring matcher for flattened VISIBLE_JS text with exact str.__contains__ semantics."""
 
@@ -2545,6 +2636,7 @@ class Tab:
         self.lock = threading.RLock()
         self._ax_factory = ax_factory
         self._ax = None
+        self._probe_pool = None
         self.scripted_at = 0.0
         self.awaited = 0.0
         self.deadline = math.inf
@@ -3030,6 +3122,12 @@ class Tab:
             self._ax = factory(self._ax_cdp, self._emit, None)
         return self._ax
 
+    def _get_probe_pool(self):
+        with self.lock:
+            if self._probe_pool is None:
+                self._probe_pool = ThreadPoolExecutor(max_workers=AX_POOL_WORKERS)
+            return self._probe_pool
+
     # --- CDP ---
 
     def _raw(self, method, params, session_id=None):
@@ -3466,50 +3564,119 @@ class Tab:
         def webmcp_call(name, args=None):
             return tab._webmcp_call(name, args)
 
-        def visible(text):
+        def _visible(text, deadline=None):
             if not isinstance(text, str) or not text:
                 raise ValueError("visible(text) requires a non-empty string")
-            expr = f"document.body && document.body.innerText.includes({json.dumps(text)})"
-            found = tab._read("Runtime.evaluate", expression=expr, returnByValue=True)
+            expr = f"({_VISIBLE_MATCH_JS})({json.dumps(text)})"
+            effective_deadline = tab.deadline if deadline is None else min(deadline, tab.deadline)
+            options = {}
+            if deadline is not None:
+                remaining = effective_deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                options["_response_timeout"] = min(PAGE_TIMEOUT, remaining)
+            try:
+                found = tab._read("Runtime.evaluate", expression=expr, returnByValue=True, **options)
+            except TimeoutError:
+                if deadline is not None:
+                    return None
+                raise
             if bool((found.get("result") or {}).get("value")):
                 return True
             with contextlib.suppress(Exception):
                 tab.router.pump()
-            for info in tab.child_sessions_snapshot():
+            children = tab.child_sessions_snapshot()
+            if not children:
+                return False
+
+            def probe_child(info):
                 sid = info["session_id"]
                 init_done = info.get("init_done")
                 if init_done is not None and not init_done.is_set():
-                    wait_s = min(CHILD_PROBE_TIMEOUT, CHILD_INIT_TIMEOUT, max(0.0, tab.deadline - time.monotonic()))
-                    if wait_s > 0:
-                        init_done.wait(timeout=wait_s)
+                    remaining = effective_deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    wait_s = min(CHILD_PROBE_TIMEOUT, CHILD_INIT_TIMEOUT, remaining)
+                    init_done.wait(timeout=wait_s)
+                    if not init_done.is_set() and effective_deadline - time.monotonic() <= 0:
+                        return None
                 if not tab.is_owned_session(sid):
-                    continue
+                    return False
+                remaining = effective_deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                timeout_s = min(CHILD_PROBE_TIMEOUT, remaining)
                 try:
                     child_found = tab._read(
                         "Runtime.evaluate",
                         session_id=sid,
-                        _response_timeout=CHILD_PROBE_TIMEOUT,
+                        _response_timeout=timeout_s,
                         expression=expr,
                         returnByValue=True,
                     )
+                except TimeoutError:
+                    return None if deadline is not None else False
                 except Exception:
-                    continue
-                if bool((child_found.get("result") or {}).get("value")):
-                    return True
-            return False
+                    return False
+                return bool((child_found.get("result") or {}).get("value"))
+
+            if len(children) == 1:
+                if effective_deadline - time.monotonic() <= 0:
+                    return None
+                return probe_child(children[0])
+
+            if effective_deadline - time.monotonic() <= 0:
+                return None
+            pool = tab._get_probe_pool()
+            futures = [pool.submit(probe_child, info) for info in children]
+            as_completed_timeout = (
+                max(0.0, effective_deadline - time.monotonic())
+                if math.isfinite(effective_deadline)
+                else None
+            )
+            incomplete = False
+            try:
+                for future in as_completed(futures, timeout=as_completed_timeout):
+                    result = future.result()
+                    if result is True:
+                        for pending in futures:
+                            pending.cancel()
+                        return True
+                    if result is None:
+                        incomplete = True
+            except TimeoutError:
+                for pending in futures:
+                    pending.cancel()
+                return None
+            return None if incomplete else False
+
+        def visible(text):
+            return bool(_visible(text))
 
         def wait_for(condition, timeout=10.0, gone=False):
             if not isinstance(gone, bool):
                 raise ValueError("wait_for(gone=...) must be a boolean")
             if not callable(condition) and (not isinstance(condition, str) or not condition):
                 raise ValueError("wait_for(condition, ...) requires a callable or a non-empty string")
+            timeout_s = _validate_finite_number(timeout, "timeout", "wait_for")
+            poll_deadline = min(time.monotonic() + timeout_s, tab.deadline)
+            if callable(condition):
+                name = getattr(condition, "__name__", None) or type(condition).__name__
+                suffix = f" waiting for {name} to become falsy (gone=True)" if gone else f" waiting for {name} to become truthy"
+            else:
+                suffix = f" waiting for {condition!r} to disappear (gone=True)" if gone else f" waiting for {condition!r} to appear"
 
             def check():
-                ok = bool(condition()) if callable(condition) else visible(condition)
+                if callable(condition):
+                    ok = bool(condition())
+                else:
+                    ok = _visible(condition, deadline=poll_deadline)
+                    if ok is None:
+                        return None
                 matched = (not ok) if gone else ok
                 return True if matched else None
 
-            return tab._poll_until(check, timeout=timeout, interval=0.1, helper_name="wait_for")
+            return tab._poll_until(check, timeout=timeout, interval=0.1, helper_name="wait_for", suffix=suffix)
 
         def wait_for_network_idle(timeout=10.0, idle_ms=500):
             _validate_finite_number(timeout, "timeout", "wait_for_network_idle")
@@ -4770,6 +4937,7 @@ class Tab:
                             info["init_done"].set()
                         self._child_sessions.clear()
                         helpers, self._ax = self._ax, None
+                        probe_pool, self._probe_pool = self._probe_pool, None
                         self.ax_queue.clear()
                     try:
                         if helpers is not None:
@@ -4783,7 +4951,11 @@ class Tab:
                                 if pool is not None:
                                     pool.shutdown(wait=True, cancel_futures=True)
                     finally:
-                        self.namespace.clear()
+                        try:
+                            if probe_pool is not None:
+                                probe_pool.shutdown(wait=False, cancel_futures=True)
+                        finally:
+                            self.namespace.clear()
 
 
 class _Writer(io.TextIOBase):
