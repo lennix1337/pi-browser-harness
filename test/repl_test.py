@@ -661,20 +661,18 @@ class Network(unittest.TestCase):
         self.assertEqual(stale["status"], "error")
         self.assertIn("TimeoutError", stale["error"])
 
-        # With action, traffic triggered before action() in the same turn is also ignored.
+        # An in-flight request started before action() must not win the wait.
         def trigger_new():
             harness.events.extend([
+                self.response("owned-session", "r-pre", "http://x/api/save", 200),
+                self.finished("owned-session", "r-pre", encoded_length=7),
                 self.request("owned-session", "r-new", "http://x/api/save", "POST"),
                 self.response("owned-session", "r-new", "http://x/api/save", 201),
                 self.finished("owned-session", "r-new", encoded_length=9),
             ])
 
         tab.namespace["_trigger_new"] = trigger_new
-        harness.events = [
-            self.request("owned-session", "r-pre", "http://x/api/save", "POST"),
-            self.response("owned-session", "r-pre", "http://x/api/save", 200),
-            self.finished("owned-session", "r-pre", encoded_length=7),
-        ]
+        harness.events = [self.request("owned-session", "r-pre", "http://x/api/save", "POST")]
         res = tab.run(
             "resp = wait_for_response('/api/save', timeout=1.0, action=_trigger_new)\n"
             "assert resp['requestId'] == 'r-new' and resp['status'] == 201"

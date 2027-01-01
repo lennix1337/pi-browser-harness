@@ -3759,6 +3759,7 @@ class Tab:
                 action=action,
             )
             method_upper = method.upper() if method is not None else None
+            seq_key = "_request_seq" if action is not None else "_response_seq"
             if action is not None:
                 tab.router.pump()
                 with tab.lock:
@@ -3775,7 +3776,7 @@ class Tab:
                     for rid, entry in tab.network_entries.items():
                         if rid in tab._waited_responses:
                             continue
-                        if entry.get("_response_seq", 0) <= cursor:
+                        if entry.get(seq_key, 0) <= cursor:
                             continue
                         failed = "errorText" in entry
                         finished = bool(entry.get("finished"))
