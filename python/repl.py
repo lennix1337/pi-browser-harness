@@ -3411,7 +3411,19 @@ class Tab:
             if not isinstance(text, str) or not text:
                 raise ValueError("visible(text) requires a non-empty string")
             expr = f"document.body && document.body.innerText.includes({json.dumps(text)})"
-            found = tab._read("Runtime.evaluate", expression=expr, returnByValue=True)
+            effective_deadline = tab.deadline if deadline is None else min(deadline, tab.deadline)
+            options = {}
+            if deadline is not None:
+                remaining = effective_deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                options["_response_timeout"] = min(PAGE_TIMEOUT, remaining)
+            try:
+                found = tab._read("Runtime.evaluate", expression=expr, returnByValue=True, **options)
+            except TimeoutError:
+                if deadline is not None:
+                    return None
+                raise
             if bool((found.get("result") or {}).get("value")):
                 return True
             with contextlib.suppress(Exception):
@@ -3419,7 +3431,6 @@ class Tab:
             children = tab.child_sessions_snapshot()
             if not children:
                 return False
-            effective_deadline = tab.deadline if deadline is None else min(deadline, tab.deadline)
 
             def probe_child(info):
                 sid = info["session_id"]
@@ -3447,9 +3458,7 @@ class Tab:
                         returnByValue=True,
                     )
                 except TimeoutError:
-                    if deadline is not None and effective_deadline - time.monotonic() <= 0:
-                        return None
-                    return False
+                    return None if deadline is not None else False
                 except Exception:
                     return False
                 return bool((child_found.get("result") or {}).get("value"))
