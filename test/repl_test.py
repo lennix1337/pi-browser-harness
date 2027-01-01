@@ -510,6 +510,291 @@ class Network(unittest.TestCase):
         self.assertEqual(detail_evicted["status"], "error")
         self.assertIn("RuntimeError", detail_evicted["error"])
 
+    def response(self, session, rid, url, status=200, kind="Fetch", mime="application/json"):
+        return {
+            "method": "Network.responseReceived",
+            "session_id": session,
+            "params": {"requestId": rid, "type": kind, "response": {"url": url, "status": status, "mimeType": mime}},
+        }
+
+    def finished(self, session, rid, encoded_length=None):
+        params = {"requestId": rid}
+        if encoded_length is not None:
+            params["encodedDataLength"] = encoded_length
+        return {"method": "Network.loadingFinished", "session_id": session, "params": params}
+
+    def failed(self, session, rid, error_text="net::ERR_FAILED"):
+        return {"method": "Network.loadingFailed", "session_id": session, "params": {"requestId": rid, "errorText": error_text}}
+
+    def test_apply_network_event_tracks_loading_finished_and_hides_internal_seq(self):
+        entries = {}
+        repl.apply_network_event(entries, self.request("owned-session", "r1", "http://x/api/save", "POST"))
+        repl.apply_network_event(entries, self.response("owned-session", "r1", "http://x/api/save", 200))
+        self.assertNotIn("finished", entries["r1"])
+
+        repl.apply_network_event(entries, self.finished("owned-session", "r1", encoded_length=42))
+        self.assertTrue(entries["r1"]["finished"])
+        self.assertEqual(entries["r1"]["encodedDataLength"], 42)
+
+        repl.apply_network_event(entries, self.request("owned-session", "r2", "http://x/api/empty", "GET"))
+        repl.apply_network_event(entries, self.finished("owned-session", "r2"))
+        self.assertTrue(entries["r2"]["finished"])
+        self.assertNotIn("encodedDataLength", entries["r2"])
+
+        harness, router, tab = make_tab(self)
+        harness.events = [
+            self.request("owned-session", "r1", "http://x/api/save", "POST"),
+            self.response("owned-session", "r1", "http://x/api/save", 200),
+            self.finished("owned-session", "r1", encoded_length=128),
+        ]
+        router.pump()
+        res = tab.run(
+            "items = network(urlContains='/api/save')\n"
+            "assert len(items) == 1\n"
+            "assert items[0]['finished'] is True\n"
+            "assert items[0]['encodedDataLength'] == 128\n"
+            "for k in ('_seq', '_request_seq', '_response_seq', 'childSession'):\n"
+            "    assert k not in items[0]\n"
+            "d = network_detail('r1')\n"
+            "for k in ('_seq', '_request_seq', '_response_seq', 'childSession'):\n"
+            "    assert k not in d"
+        )
+        self.assertEqual(res["status"], "ok", res.get("error"))
+
+    def test_wait_for_response_waits_for_loading_finished_and_fetches_body(self):
+        harness, router, tab = make_tab(self)
+        harness.answers["Network.getResponseBody"] = {"body": '{"saved":true}', "base64Encoded": False}
+        harness.events = [
+            self.request("owned-session", "r1", "http://x/api/save", "POST"),
+            self.response("owned-session", "r1", "http://x/api/save", 200),
+        ]
+        # Response received without loadingFinished must not resolve early.
+        early = tab.run("wait_for_response('/api/save', timeout=0.06, method='POST', status=200)")
+        self.assertEqual(early["status"], "error")
+        self.assertIn("TimeoutError", early["error"])
+
+        # Deliver loadingFinished on a subsequent pump during polling.
+        pumps = {"n": 0}
+        orig_pump = router.pump
+
+        def staged_pump():
+            pumps["n"] += 1
+            if pumps["n"] == 2:
+                harness.events.append(self.finished("owned-session", "r1", encoded_length=14))
+            return orig_pump()
+
+        router.pump = staged_pump
+        res = tab.run(
+            "resp = wait_for_response('/api/save', timeout=1.0, method='post', status=200, resource_type='Fetch', include_body=True, max_body=64)\n"
+            "assert resp['requestId'] == 'r1'\n"
+            "assert resp['status'] == 200\n"
+            "assert resp['finished'] is True\n"
+            "assert resp['encodedDataLength'] == 14\n"
+            "assert resp['responseBody'] == {'requestId': 'r1', 'body': '{\"saved\":true}', 'base64Encoded': False, 'truncated': False, 'totalLength': 14}\n"
+            "assert network_body(resp['requestId'])['body'] == '{\"saved\":true}'\n"
+            "for k in ('_seq', '_request_seq', '_response_seq', 'childSession'):\n"
+            "    assert k not in resp"
+        )
+        self.assertEqual(res["status"], "ok", res.get("error"))
+        self.assertGreaterEqual(pumps["n"], 2)
+
+    def test_wait_for_request_returns_immediately_without_waiting_for_response(self):
+        harness, _, tab = make_tab(self)
+        harness.events = [self.request("owned-session", "r-ev", "http://x/api/events", "POST", kind="Fetch")]
+        res = tab.run(
+            "req = wait_for_request('/api/events', timeout=1.0, method='post', resource_type='Fetch')\n"
+            "assert req['requestId'] == 'r-ev'\n"
+            "assert req['method'] == 'POST'\n"
+            "assert 'status' not in req\n"
+            "assert 'finished' not in req"
+        )
+        self.assertEqual(res["status"], "ok", res.get("error"))
+
+        # Consumed request is not matched again, while wait_for_response can still wait for its response.
+        again = tab.run("wait_for_request('/api/events', timeout=0.04)")
+        self.assertEqual(again["status"], "error")
+        self.assertIn("TimeoutError", again["error"])
+
+        harness.events = [
+            self.response("owned-session", "r-ev", "http://x/api/events", 204),
+            self.finished("owned-session", "r-ev", encoded_length=0),
+        ]
+        resp_res = tab.run("r = wait_for_response('/api/events', timeout=1.0, status=204)\nassert r['requestId'] == 'r-ev'")
+        self.assertEqual(resp_res["status"], "ok", resp_res.get("error"))
+
+    def test_wait_helpers_support_regex_and_predicate_matchers_without_holding_lock(self):
+        harness, _, tab = make_tab(self)
+        harness.events = [
+            self.request("owned-session", "r1", "http://x/api/v1/items/42", "GET", kind="XHR"),
+            self.response("owned-session", "r1", "http://x/api/v1/items/42", 200, kind="XHR"),
+            self.finished("owned-session", "r1", encoded_length=10),
+            self.request("owned-session", "r2", "http://x/api/v2/items/99", "POST", kind="Fetch"),
+            self.response("owned-session", "r2", "http://x/api/v2/items/99", 201, kind="Fetch"),
+            self.finished("owned-session", "r2", encoded_length=20),
+        ]
+        # Predicate receives a safe copy and can call network() (which acquires tab.lock) without deadlocking.
+        res = tab.run(
+            "req = wait_for_request(re.compile(r'/v\\d+/items/42$'), timeout=1.0, resource_type='XHR')\n"
+            "assert req['requestId'] == 'r1'\n"
+            "def pred(entry):\n"
+            "    _ = network()\n"
+            "    entry['url'] = 'mutated'\n"
+            "    return entry.get('status') == 201 and entry.get('method') == 'POST'\n"
+            "resp = wait_for_response(pred, timeout=1.0)\n"
+            "assert resp['requestId'] == 'r2'\n"
+            "assert resp['url'] == 'http://x/api/v2/items/99'"
+        )
+        self.assertEqual(res["status"], "ok", res.get("error"))
+
+    def test_wait_helpers_action_cursor_and_turn_isolation(self):
+        harness, router, tab = make_tab(self)
+        # Earlier stale traffic before turn starts.
+        harness.events = [
+            self.request("owned-session", "r-old", "http://x/api/save", "POST"),
+            self.response("owned-session", "r-old", "http://x/api/save", 200),
+            self.finished("owned-session", "r-old", encoded_length=5),
+        ]
+        router.pump()
+
+        # Without action, stale earlier traffic is ignored.
+        stale = tab.run("wait_for_response('/api/save', timeout=0.04)")
+        self.assertEqual(stale["status"], "error")
+        self.assertIn("TimeoutError", stale["error"])
+
+        # An in-flight request started before action() must not win the wait.
+        def trigger_new():
+            harness.events.extend([
+                self.response("owned-session", "r-pre", "http://x/api/save", 200),
+                self.finished("owned-session", "r-pre", encoded_length=7),
+                self.request("owned-session", "r-new", "http://x/api/save", "POST"),
+                self.response("owned-session", "r-new", "http://x/api/save", 201),
+                self.finished("owned-session", "r-new", encoded_length=9),
+            ])
+
+        tab.namespace["_trigger_new"] = trigger_new
+        harness.events = [self.request("owned-session", "r-pre", "http://x/api/save", "POST")]
+        res = tab.run(
+            "resp = wait_for_response('/api/save', timeout=1.0, action=_trigger_new)\n"
+            "assert resp['requestId'] == 'r-new' and resp['status'] == 201"
+        )
+        self.assertEqual(res["status"], "ok", res.get("error"))
+
+        # Same for wait_for_request with action.
+        def trigger_req():
+            harness.events.append(self.request("owned-session", "r-req2", "http://x/api/ping", "POST"))
+
+        tab.namespace["_trigger_req"] = trigger_req
+        harness.events = [self.request("owned-session", "r-req1", "http://x/api/ping", "POST")]
+        req_res = tab.run(
+            "req = wait_for_request('/api/ping', timeout=1.0, action=_trigger_req)\n"
+            "assert req['requestId'] == 'r-req2'"
+        )
+        self.assertEqual(req_res["status"], "ok", req_res.get("error"))
+
+    def test_wait_for_response_surfaces_loading_failed_and_does_not_poison_later_waits(self):
+        harness, _, tab = make_tab(self)
+        harness.events = [
+            self.request("owned-session", "r-other", "http://x/api/other", "GET"),
+            self.failed("owned-session", "r-other", "net::ERR_ABORTED"),
+            self.request("owned-session", "r-fail", "http://x/api/save", "POST"),
+            self.failed("owned-session", "r-fail", "net::ERR_CONNECTION_REFUSED"),
+        ]
+        started = time.monotonic()
+        res = tab.run("wait_for_response('/api/save', timeout=5.0, method='POST')")
+        self.assertLess(time.monotonic() - started, 0.5, "loadingFailed must fail immediately instead of timing out")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("RuntimeError", res["error"])
+        self.assertIn("ERR_CONNECTION_REFUSED", res["error"])
+
+        # Subsequent wait for a later successful request must succeed.
+        harness.events = [
+            self.request("owned-session", "r-ok", "http://x/api/save", "POST"),
+            self.response("owned-session", "r-ok", "http://x/api/save", 200),
+            self.finished("owned-session", "r-ok", encoded_length=2),
+        ]
+        ok = tab.run("r = wait_for_response('/api/save', timeout=1.0, method='POST')\nassert r['requestId'] == 'r-ok'")
+        self.assertEqual(ok["status"], "ok", ok.get("error"))
+
+    def test_wait_for_response_supports_child_iframe_session_routing(self):
+        harness, router, tab = make_tab(self)
+        harness.events.append({
+            "method": "Target.attachedToTarget",
+            "session_id": "owned-session",
+            "params": {"sessionId": "child-session-1", "targetInfo": {"targetId": "child-target-1", "type": "iframe", "url": "https://iframe.example/app"}},
+        })
+        router.pump()
+        harness.answers["Network.getResponseBody"] = {"body": '{"iframe":true}', "base64Encoded": False}
+        harness.events = [
+            self.request("child-session-1", "r-child", "https://iframe.example/api/data", "GET"),
+            self.response("child-session-1", "r-child", "https://iframe.example/api/data", 200),
+            self.finished("child-session-1", "r-child", encoded_length=15),
+        ]
+        res = tab.run(
+            "resp = wait_for_response('/api/data', timeout=1.0, include_body=True)\n"
+            "assert resp['requestId'] == 'r-child'\n"
+            "assert 'childSession' not in resp\n"
+            "assert resp['responseBody']['body'] == '{\"iframe\":true}'\n"
+            "assert network_body('r-child')['body'] == '{\"iframe\":true}'"
+        )
+        self.assertEqual(res["status"], "ok", res.get("error"))
+        body_calls = [c for c in harness.calls if c[0] == "Network.getResponseBody"]
+        self.assertEqual(len(body_calls), 2)
+        self.assertTrue(all(c[1] == "child-session-1" and c[2] == {"requestId": "r-child"} for c in body_calls))
+
+    def test_wait_for_response_and_request_clamp_deadline_preserve_state_and_validate_args(self):
+        _, _, tab = make_tab(self)
+        tab.run("saved = 'still here'")
+
+        bad_calls = [
+            "wait_for_request(timeout=0)",
+            "wait_for_request(timeout=-1)",
+            "wait_for_request(timeout=float('nan'))",
+            "wait_for_request(timeout=float('inf'))",
+            "wait_for_request(timeout=True)",
+            "wait_for_request(url_or_predicate='')",
+            "wait_for_request(url_or_predicate=123)",
+            "wait_for_request(url_or_predicate=re.compile(b'/api'))",
+            "wait_for_request(method='')",
+            "wait_for_request(resource_type=123)",
+            "wait_for_request(action='not-callable')",
+            "wait_for_response(timeout=0)",
+            "wait_for_response(timeout=float('nan'))",
+            "wait_for_response(timeout=float('inf'))",
+            "wait_for_response(status=99)",
+            "wait_for_response(status=600)",
+            "wait_for_response(status=True)",
+            "wait_for_response(include_body='yes')",
+            "wait_for_response(max_body=0)",
+            "wait_for_response(max_body=True)",
+            "wait_for_response(action=42)",
+        ]
+        for expr in bad_calls:
+            with self.subTest(expr=expr):
+                out = tab.run(expr)
+                self.assertEqual(out["status"], "error")
+                self.assertIn("ValueError", out["error"])
+
+        # Clamp wait_for_response to tab.deadline and preserve REPL variables.
+        started = time.monotonic()
+        tab.deadline = started + 0.08
+        resp_to = tab.run("wait_for_response('/never', timeout=30.0)")
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(resp_to["status"], "error")
+        self.assertIn("TimeoutError", resp_to["error"])
+        self.assertIn("cell deadline", resp_to["error"])
+
+        # Clamp wait_for_request to tab.deadline and preserve REPL variables.
+        started = time.monotonic()
+        tab.deadline = started + 0.08
+        req_to = tab.run("wait_for_request('/never', timeout=30.0)")
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(req_to["status"], "error")
+        self.assertIn("TimeoutError", req_to["error"])
+        self.assertIn("cell deadline", req_to["error"])
+
+        tab.deadline = float("inf")
+        self.assertEqual(tab.run("saved")["output"], "'still here'\n")
+
 
 class Output(unittest.TestCase):
     def test_close_drops_the_namespace_and_stops_serving_events(self):
@@ -2047,6 +2332,7 @@ class VisibleJsBrowserTests(unittest.TestCase):
         from websockets.sync.client import connect
 
         cls._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls._tmpdir.cleanup)
         args = [
             chrome,
             "--headless=new",
@@ -2057,56 +2343,52 @@ class VisibleJsBrowserTests(unittest.TestCase):
         ]
         if os.name != "nt":
             args.insert(2, "--no-sandbox")
-        cls._proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        port = None
+        profile = Path(cls._tmpdir.name)
+        log_path = profile / "browser.log"
+        with log_path.open("wb") as log:
+            cls._proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
+        cls.addClassCleanup(cls._stop_chrome)
+        active_port = profile / "DevToolsActivePort"
         deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            line = cls._proc.stderr.readline()
-            if not line:
-                break
-            if "DevTools listening on" in line:
-                ws_url = line.split("DevTools listening on ", 1)[1].strip()
-                port = ws_url.split(":", 2)[2].split("/", 1)[0]
-                break
-        if not port:
-            cls._proc.terminate()
-            cls._proc.wait(timeout=5)
-            cls._tmpdir.cleanup()
-            raise RuntimeError("Failed to start headless Chrome for VisibleJsBrowserTests")
-
-        targets = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=5).read())
-        page = next(t for t in targets if t.get("type") == "page")
-        cls._ws = connect(page["webSocketDebuggerUrl"])
+        page = None
+        while cls._proc.poll() is None and (remaining := deadline - time.monotonic()) > 0:
+            try:
+                port, *_ = active_port.read_text(encoding="ascii").splitlines()
+                if port.isdecimal():
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=min(0.5, remaining)) as response:
+                        page = next((target for target in json.load(response) if target.get("type") == "page"), None)
+                    if page:
+                        break
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.05)
+        if page is None:
+            log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            raise RuntimeError(f"Failed to start headless Chrome for VisibleJsBrowserTests: {log_tail}")
+        cls._ws = connect(page["webSocketDebuggerUrl"], open_timeout=5, close_timeout=1)
+        cls.addClassCleanup(cls._ws.close)
         cls._msg_id = 0
         cls._cdp("Page.enable")
         cls._frame_id = cls._cdp("Page.getFrameTree")["frameTree"]["frame"]["id"]
 
     @classmethod
-    def tearDownClass(cls):
-        ws = getattr(cls, "_ws", None)
-        if ws is not None:
-            with contextlib.suppress(Exception):
-                ws.close()
-        proc = getattr(cls, "_proc", None)
-        if proc is not None:
-            with contextlib.suppress(Exception):
-                proc.terminate()
-                proc.wait(timeout=5)
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    with contextlib.suppress(Exception):
-                        stream.close()
-        tmpdir = getattr(cls, "_tmpdir", None)
-        if tmpdir is not None:
-            tmpdir.cleanup()
+    def _stop_chrome(cls):
+        if cls._proc.poll() is None:
+            cls._proc.terminate()
+            try:
+                cls._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                cls._proc.kill()
+                cls._proc.wait(timeout=1)
 
     @classmethod
     def _cdp(cls, method, **params):
         cls._msg_id += 1
         mid = cls._msg_id
         cls._ws.send(json.dumps({"id": mid, "method": method, "params": params}))
+        deadline = time.monotonic() + 5.0
         while True:
-            msg = json.loads(cls._ws.recv())
+            msg = json.loads(cls._ws.recv(timeout=max(0.0, deadline - time.monotonic())))
             if msg.get("id") == mid:
                 if "error" in msg:
                     raise RuntimeError(f"CDP error for {method}: {msg['error']}")
@@ -3486,12 +3768,14 @@ class WaitHelpers(unittest.TestCase):
         })
 
         seen_calls = []
+        seen_lock = threading.Lock()
         child2_has_text = False
 
         def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
             if method == "Runtime.evaluate":
-                seen_calls.append((session_id, _response_timeout))
                 expr = params.get("expression", "")
+                with seen_lock:
+                    seen_calls.append((expr, session_id, _response_timeout))
                 if session_id == "owned-session":
                     return {"result": {"value": '"Main hit"' in expr}}
                 if session_id == "child-1":
@@ -3500,29 +3784,41 @@ class WaitHelpers(unittest.TestCase):
                     return {"result": {"value": child2_has_text and '"Child hit"' in expr}}
             return {}
 
+        def calls_for(text):
+            needle = json.dumps(text)
+            with seen_lock:
+                return [(sid, timeout_s) for expr, sid, timeout_s in seen_calls if needle in expr]
+
         with patch.object(harness.helpers, "cdp", fake_cdp):
             # Main-frame match returns True without probing child sessions.
             main_res = tab.run("visible('Main hit')")
             self.assertEqual(main_res["status"], "ok")
             self.assertEqual(main_res["output"], "True\n")
-            self.assertEqual([sid for sid, _ in seen_calls], ["owned-session"])
+            self.assertEqual([sid for sid, _ in calls_for("Main hit")], ["owned-session"])
 
             # Child-frame match pumps router, skips errored child-1, and finds text in child-2 with CHILD_PROBE_TIMEOUT.
-            seen_calls.clear()
             child2_has_text = True
             child_res = tab.run("visible('Child hit')")
             self.assertEqual(child_res["status"], "ok")
             self.assertEqual(child_res["output"], "True\n")
-            self.assertEqual([sid for sid, _ in seen_calls], ["owned-session", "child-1", "child-2"])
-            self.assertEqual(seen_calls[1][1], repl.CHILD_PROBE_TIMEOUT)
-            self.assertEqual(seen_calls[2][1], repl.CHILD_PROBE_TIMEOUT)
+            calls = calls_for("Child hit")
+            self.assertEqual(calls[0][0], "owned-session")
+            child_calls = calls[1:]
+            self.assertIn("child-2", {sid for sid, _ in child_calls})
+            self.assertTrue({sid for sid, _ in child_calls}.issubset({"child-1", "child-2"}))
+            for _, timeout_s in child_calls:
+                self.assertEqual(timeout_s, repl.CHILD_PROBE_TIMEOUT)
 
             # Absent everywhere returns False even when child-1 errors.
-            seen_calls.clear()
             child2_has_text = False
-            miss_res = tab.run("visible('Child hit')")
+            miss_res = tab.run("visible('Missing hit')")
             self.assertEqual(miss_res["status"], "ok")
             self.assertEqual(miss_res["output"], "False\n")
+            miss_calls = calls_for("Missing hit")
+            self.assertEqual(miss_calls[0][0], "owned-session")
+            self.assertEqual({sid for sid, _ in miss_calls[1:]}, {"child-1", "child-2"})
+            for _, timeout_s in miss_calls[1:]:
+                self.assertEqual(timeout_s, repl.CHILD_PROBE_TIMEOUT)
 
             # Detaching child-2 before evaluation skips it cleanly.
             harness.events.append({
@@ -3530,11 +3826,10 @@ class WaitHelpers(unittest.TestCase):
                 "session_id": "owned-session",
                 "params": {"sessionId": "child-2"},
             })
-            seen_calls.clear()
-            detached_res = tab.run("visible('Child hit')")
+            detached_res = tab.run("visible('Detached hit')")
             self.assertEqual(detached_res["status"], "ok")
             self.assertEqual(detached_res["output"], "False\n")
-            self.assertEqual([sid for sid, _ in seen_calls], ["owned-session", "child-1"])
+            self.assertEqual([sid for sid, _ in calls_for("Detached hit")], ["owned-session", "child-1"])
 
         # Main-frame session loss propagates instead of being swallowed.
         def lost_main_cdp(method, session_id=None, _response_timeout=5.0, **params):
@@ -3552,6 +3847,143 @@ class WaitHelpers(unittest.TestCase):
             res = tab.run(bad)
             self.assertEqual(res["status"], "error")
             self.assertIn("ValueError", res["error"])
+        tab.close()
+
+    def test_visible_parallel_fanout_and_short_circuit_past_hung_iframe(self):
+        harness, router, tab = make_tab(self)
+        self.addCleanup(tab.close)
+        for idx in range(6):
+            harness.events.append({
+                "method": "Target.attachedToTarget",
+                "session_id": "owned-session",
+                "params": {
+                    "sessionId": f"child-{idx}",
+                    "targetInfo": {"targetId": f"frame-{idx}", "type": "iframe", "url": f"https://f{idx}.test/"},
+                },
+            })
+        router.pump()
+        for info in tab.child_sessions_snapshot():
+            info["init_done"].set()
+
+        # 6 child iframes each sleeping 0.10s: parallel fan-out finishes in ~1 wave, not 6x0.10s = 0.60s.
+        def delayed_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"url": "http://127.0.0.1:8080/page"}}
+            if method == "Runtime.evaluate":
+                if session_id == "owned-session":
+                    return {"result": {"value": False}}
+                time.sleep(0.10)
+                return {"result": {"value": False}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", delayed_cdp):
+            started = time.monotonic()
+            res = tab.run("visible('Missing everywhere')")
+            elapsed = time.monotonic() - started
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["output"], "False\n")
+            self.assertLess(elapsed, 0.45, f"expected parallel fan-out, took {elapsed:.3f}s")
+            self.assertIsNone(tab._ax, "visible() must not initialize Tab.ax")
+            self.assertIsNotNone(tab._probe_pool)
+
+        # Fast-child short-circuiting past a hung iframe (child-0 blocks until released).
+        release_hung = threading.Event()
+        self.addCleanup(release_hung.set)
+
+        def hung_and_fast_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"url": "http://127.0.0.1:8080/page"}}
+            if method == "Runtime.evaluate":
+                if session_id == "owned-session":
+                    return {"result": {"value": False}}
+                if session_id == "child-0":
+                    release_hung.wait(timeout=5.0)
+                    return {"result": {"value": False}}
+                if session_id == "child-5":
+                    return {"result": {"value": True}}
+                time.sleep(0.05)
+                return {"result": {"value": False}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", hung_and_fast_cdp):
+            started = time.monotonic()
+            res = tab.run("visible('Fast child hit')")
+            elapsed = time.monotonic() - started
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["output"], "True\n")
+            self.assertLess(elapsed, 1.0, f"expected fast-child short-circuit, took {elapsed:.3f}s")
+
+        tab.close()
+        self.assertIsNone(tab._probe_pool)
+
+    def test_wait_for_clamps_child_probe_and_init_deadlines_and_gone_mode_times_out(self):
+        harness, router, tab = make_tab(self)
+        self.addCleanup(tab.close)
+        for sid, tid in (("child-slow", "frame-slow"), ("child-fast", "frame-fast")):
+            harness.events.append({
+                "method": "Target.attachedToTarget",
+                "session_id": "owned-session",
+                "params": {
+                    "sessionId": sid,
+                    "targetInfo": {"targetId": tid, "type": "iframe", "url": f"https://{tid}.test/"},
+                },
+            })
+        router.pump()
+        for info in tab.child_sessions_snapshot():
+            info["init_done"].set()
+
+        seen_timeouts = []
+        lock = threading.Lock()
+
+        def slow_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"url": "http://127.0.0.1:8080/page"}}
+            if method == "Runtime.evaluate":
+                if session_id == "owned-session":
+                    return {"result": {"value": False}}
+                with lock:
+                    seen_timeouts.append((session_id, _response_timeout))
+                if session_id == "child-slow":
+                    time.sleep(_response_timeout)
+                    raise TimeoutError(f"Runtime.evaluate timed out after {_response_timeout:.3f}s")
+                return {"result": {"value": False}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", slow_cdp):
+            # wait_for(gone=False) clamps _response_timeout to remaining timeout (~0.15s, well below 1.5s CHILD_PROBE_TIMEOUT).
+            started = time.monotonic()
+            res = tab.run("wait_for('Never appears', timeout=0.15)")
+            elapsed = time.monotonic() - started
+            self.assertEqual(res["status"], "error")
+            self.assertIn("TimeoutError", res["error"])
+            self.assertIn("after 0.15s", res["error"])
+            self.assertLess(elapsed, 0.75, f"wait_for overshot deadline: {elapsed:.3f}s")
+            child_timeouts = [t for sid, t in seen_timeouts if sid == "child-slow"]
+            self.assertTrue(child_timeouts)
+            self.assertTrue(all(0 < t <= 0.16 for t in child_timeouts), f"expected clamped timeouts, got {child_timeouts}")
+
+            # wait_for(gone=True) against a slow/hung child iframe must raise TimeoutError, never return True.
+            seen_timeouts.clear()
+            started = time.monotonic()
+            gone_res = tab.run("wait_for('Still loading', timeout=0.15, gone=True)")
+            elapsed = time.monotonic() - started
+            self.assertEqual(gone_res["status"], "error")
+            self.assertIn("TimeoutError", gone_res["error"])
+            self.assertIn("after 0.15s", gone_res["error"])
+            self.assertLess(elapsed, 0.75, f"wait_for(gone=True) overshot deadline: {elapsed:.3f}s")
+
+        # Unfinished init_done must also be clamped to wait_for's deadline and not convert to gone=True.
+        for info in tab.child_sessions_snapshot():
+            if info["session_id"] == "child-slow":
+                info["init_done"].clear()
+
+        with patch.object(harness.helpers, "cdp", slow_cdp):
+            started = time.monotonic()
+            init_res = tab.run("wait_for('Init pending', timeout=0.12, gone=True)")
+            elapsed = time.monotonic() - started
+            self.assertEqual(init_res["status"], "error")
+            self.assertIn("TimeoutError", init_res["error"])
+            self.assertLess(elapsed, 0.75, f"init_done wait overshot deadline: {elapsed:.3f}s")
 
     def test_wait_for_gone_mode_child_iframes_and_validation(self):
         harness, router, tab = make_tab(self)
@@ -3614,6 +4046,91 @@ class WaitHelpers(unittest.TestCase):
             self.assertEqual(timeout_res["status"], "error")
             self.assertIn("TimeoutError", timeout_res["error"])
             self.assertIn("after 0.04s", timeout_res["error"])
+            self.assertIn("'Still here'", timeout_res["error"])
+            self.assertIn("gone=True", timeout_res["error"])
+
+    def test_visible_probe_uses_shadow_dom_and_iframe_matcher(self):
+        harness, _, tab = make_tab(self)
+        captured = []
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate":
+                captured.append((session_id, params))
+                return {"result": {"value": True}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            res = tab.run("visible('Saved')")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["output"], "True\n")
+        self.assertEqual(len(captured), 1)
+        expr = captured[0][1]["expression"]
+        self.assertTrue(captured[0][1]["returnByValue"])
+        self.assertNotIn("document.body.innerText.includes", expr)
+        for token in (
+            "shadowRoot",
+            "contentDocument",
+            "checkVisibility",
+            "contents",
+            "SCRIPT",
+            "STYLE",
+            "NOSCRIPT",
+            "TEMPLATE",
+            '"Saved"',
+        ):
+            self.assertIn(token, expr)
+
+    def test_wait_for_timeout_messages_include_condition_and_gone_mode(self):
+        import time
+
+        harness, _, tab = make_tab(self)
+
+        def always_false(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate":
+                return {"result": {"value": False}}
+            return {}
+
+        def always_true(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate":
+                return {"result": {"value": True}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", always_false):
+            appear_timeout = tab.run("wait_for('Missing', timeout=0.04)")
+        self.assertEqual(appear_timeout["status"], "error")
+        self.assertIn("TimeoutError", appear_timeout["error"])
+        self.assertIn("'Missing'", appear_timeout["error"])
+        self.assertIn("appear", appear_timeout["error"])
+        self.assertNotIn("gone=True", appear_timeout["error"])
+
+        with patch.object(harness.helpers, "cdp", always_true):
+            gone_timeout = tab.run("wait_for('Still here', timeout=0.04, gone=True)")
+        self.assertEqual(gone_timeout["status"], "error")
+        self.assertIn("TimeoutError", gone_timeout["error"])
+        self.assertIn("'Still here'", gone_timeout["error"])
+        self.assertIn("disappear", gone_timeout["error"])
+        self.assertIn("gone=True", gone_timeout["error"])
+
+        fn_appear = tab.run("def ready_check():\n    return False\nwait_for(ready_check, timeout=0.04)")
+        self.assertEqual(fn_appear["status"], "error")
+        self.assertIn("TimeoutError", fn_appear["error"])
+        self.assertIn("ready_check", fn_appear["error"])
+        self.assertNotIn("gone=True", fn_appear["error"])
+
+        fn_gone = tab.run("def busy_check():\n    return True\nwait_for(busy_check, timeout=0.04, gone=True)")
+        self.assertEqual(fn_gone["status"], "error")
+        self.assertIn("TimeoutError", fn_gone["error"])
+        self.assertIn("busy_check", fn_gone["error"])
+        self.assertIn("gone=True", fn_gone["error"])
+
+        tab.deadline = time.monotonic() + 0.05
+        with patch.object(harness.helpers, "cdp", always_true):
+            deadline_gone = tab.run("wait_for('Deadline target', timeout=30.0, gone=True)")
+        self.assertEqual(deadline_gone["status"], "error")
+        self.assertIn("TimeoutError", deadline_gone["error"])
+        self.assertIn("cell deadline", deadline_gone["error"])
+        self.assertIn("'Deadline target'", deadline_gone["error"])
+        self.assertIn("gone=True", deadline_gone["error"])
 
     def test_wait_for_network_idle_clamps_to_tab_deadline_and_preserves_repl_state(self):
         import time

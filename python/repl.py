@@ -20,7 +20,7 @@ import threading
 import time
 import traceback
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -38,7 +38,7 @@ NETWORK_HEADER_NAME_LIMIT = 256
 NETWORK_HEADER_VALUE_LIMIT = 4096
 NETWORK_BODY_DEFAULT_LIMIT = 65536
 SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key"})
-NETWORK_DETAIL_ONLY_KEYS = frozenset({"requestHeaders", "responseHeaders", "childSession"})
+NETWORK_DETAIL_ONLY_KEYS = frozenset({"requestHeaders", "responseHeaders", "childSession", "_seq", "_request_seq", "_response_seq"})
 DOWNLOAD_STATES = frozenset({"inProgress", "completed", "canceled", "failed"})
 _DOWNLOAD_UNSAFE_CHARS = re.compile(r'[<>:"|?*]')
 _DOWNLOAD_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
@@ -324,10 +324,65 @@ def apply_network_event(entries, event):
     elif method == "Network.responseReceivedExtraInfo":
         if isinstance(params.get("headers"), dict):
             entry["responseHeaders"] = _merge_headers(entry.get("responseHeaders"), params["headers"])
+    elif method == "Network.loadingFinished":
+        entry["finished"] = True
+        if "encodedDataLength" in params and params["encodedDataLength"] is not None:
+            entry["encodedDataLength"] = params["encodedDataLength"]
     elif method == "Network.loadingFailed":
         entry["errorText"] = params.get("errorText", "loadingFailed")
     while len(entries) > NETWORK_LIMIT:
         entries.pop(next(iter(entries)))
+
+
+_UNSET = object()
+
+
+def _public_network_entry(entry):
+    return {k: v for k, v in entry.items() if k not in NETWORK_DETAIL_ONLY_KEYS}
+
+
+def _validate_network_wait_args(helper_name, *, url_or_predicate, timeout, method, resource_type, action, status=_UNSET, include_body=_UNSET, max_body=_UNSET):
+    _validate_finite_number(timeout, "timeout", helper_name)
+    if url_or_predicate is not None:
+        if isinstance(url_or_predicate, str):
+            if not 0 < len(url_or_predicate) <= 512:
+                raise ValueError(f"{helper_name}(url_or_predicate=...) string must be 1-512 characters")
+        elif isinstance(url_or_predicate, re.Pattern):
+            if not isinstance(url_or_predicate.pattern, str):
+                raise ValueError(f"{helper_name}(url_or_predicate=...) regex pattern must be a str pattern")
+        elif not callable(url_or_predicate):
+            raise ValueError(f"{helper_name}(url_or_predicate=...) must be a string, compiled regex, callable, or None")
+    if method is not None and (not isinstance(method, str) or not 0 < len(method) <= 512):
+        raise ValueError(f"{helper_name}(method=...) must be a string of 1-512 characters")
+    if resource_type is not None and (not isinstance(resource_type, str) or not 0 < len(resource_type) <= 512):
+        raise ValueError(f"{helper_name}(resource_type=...) must be a string of 1-512 characters")
+    if action is not None and not callable(action):
+        raise ValueError(f"{helper_name}(action=...) must be callable or None")
+    if status is not _UNSET and status is not None:
+        if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
+            raise ValueError(f"{helper_name}(status=...) must be an HTTP status, 100-599")
+    if include_body is not _UNSET and not isinstance(include_body, bool):
+        raise ValueError(f"{helper_name}(include_body=...) must be a boolean")
+    if max_body is not _UNSET:
+        _validate_body_limit(max_body, "max_body", helper_name)
+
+
+def _match_url_or_predicate(url_or_predicate, snapshot):
+    if url_or_predicate is None:
+        return True
+    if isinstance(url_or_predicate, str):
+        return url_or_predicate in snapshot.get("url", "")
+    if isinstance(url_or_predicate, re.Pattern):
+        return bool(url_or_predicate.search(snapshot.get("url", "")))
+    return bool(url_or_predicate(dict(snapshot)))
+
+
+def _wait_suffix(url_or_predicate):
+    if isinstance(url_or_predicate, str):
+        return f" matching {url_or_predicate!r}"
+    if isinstance(url_or_predicate, re.Pattern):
+        return f" matching /{url_or_predicate.pattern}/"
+    return ""
 
 
 def network_filter(criteria):
@@ -386,9 +441,6 @@ def _finite_number(value):
 
 def _positive_int(value, limit=VIEWPORT_MAX):
     return not isinstance(value, bool) and isinstance(value, int) and 1 <= value <= limit
-
-
-_UNSET = object()
 
 
 def validate_viewport(width=None, height=None, device_scale_factor=_UNSET, mobile=_UNSET, reset=False):
@@ -1521,6 +1573,97 @@ _VISIBLE_JS = r"""() => {
 }"""
 
 
+_VISIBLE_MATCH_JS = r"""(needle) => {
+  if (!needle || !document) return false;
+  const normNeedle = needle.replace(/\s+/g, ' ');
+  const tailLen = Math.max(0, normNeedle.length - 1);
+  const shown = new Map();
+  const blockByElement = new Map();
+  const roots = [document];
+  const seen = new Set([document]);
+  const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+  const styleOf = (el) => ((el.ownerDocument && el.ownerDocument.defaultView) || window).getComputedStyle(el);
+  const parentOf = (n) => n.parentElement || (n.parentNode && n.parentNode.host) || null;
+  function textBlock(el) {
+    if (blockByElement.has(el)) return blockByElement.get(el);
+    const display = styleOf(el).display;
+    const parent = parentOf(el);
+    const block = parent && (display === 'contents' || display.startsWith('inline')) ? textBlock(parent) : el;
+    blockByElement.set(el, block);
+    return block;
+  }
+  const filter = {
+    acceptNode(n) {
+      if (n.parentElement?.shadowRoot && !n.assignedSlot) return NodeFilter.FILTER_REJECT;
+      if (n.nodeType === Node.ELEMENT_NODE) {
+        const tag = n.tagName.toUpperCase();
+        if (skip.has(tag)) return NodeFilter.FILTER_REJECT;
+        if (tag === 'SLOT' && typeof n.assignedNodes === 'function' && n.assignedNodes().length > 0) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        if (n.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) {
+          shown.set(n, true);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        if (n.checkVisibility({checkOpacity: true})) {
+          shown.set(n, false);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        if (styleOf(n).display === 'contents') {
+          let p = parentOf(n);
+          while (p && !shown.has(p)) p = parentOf(p);
+          shown.set(n, p ? shown.get(p) : false);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  };
+  for (let i = 0; i < roots.length; i++) {
+    const root = roots[i];
+    const owner = root.ownerDocument || root;
+    const walk = owner.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, filter);
+    let buf = '';
+    let block = null;
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      if (n.nodeType === Node.ELEMENT_NODE) {
+        if (n.tagName === 'BR' && shown.get(n)) buf = `${buf.trimEnd()} `;
+        if (n.shadowRoot && !seen.has(n.shadowRoot)) {
+          seen.add(n.shadowRoot);
+          roots.push(n.shadowRoot);
+        }
+        if (shown.get(n)) {
+          let doc = null;
+          try { doc = n.contentDocument; } catch {}
+          if (doc && !seen.has(doc)) {
+            seen.add(doc);
+            roots.push(doc);
+          }
+        }
+        continue;
+      }
+      let e = parentOf(n);
+      if (!e) continue;
+      if (!shown.has(e)) {
+        while (e && !shown.has(e) && styleOf(e).display === 'contents') e = parentOf(e);
+        if (!e) continue;
+        if (!shown.has(e)) shown.set(e, e.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}));
+      }
+      if (!shown.get(e)) continue;
+      if (n.data.includes(needle)) return true;
+      const nextBlock = textBlock(e);
+      const separator = block && block !== nextBlock ? ' ' : '';
+      block = nextBlock;
+      buf = `${buf}${separator}${n.data}`.replace(/\s+/g, ' ');
+      if (buf.includes(normNeedle)) return true;
+      buf = tailLen > 0 ? buf.slice(-tailLen) : '';
+    }
+  }
+  return false;
+}"""
+
+
 class _VisibleTextMatcher:
     """Cursor-assisted substring matcher for flattened VISIBLE_JS text with exact str.__contains__ semantics."""
 
@@ -2470,6 +2613,10 @@ class Tab:
         self._needs_oopif_scan = False
         self.ax_queue = deque(maxlen=ax.EVENT_BUFFER)
         self.network_entries = {}
+        self._network_seq = 0
+        self._turn_network_seq = 0
+        self._waited_requests = set()
+        self._waited_responses = set()
         self.download_entries = {}
         self.download_reports = []
         self._waited_downloads = set()
@@ -2489,6 +2636,7 @@ class Tab:
         self.lock = threading.RLock()
         self._ax_factory = ax_factory
         self._ax = None
+        self._probe_pool = None
         self.scripted_at = 0.0
         self.awaited = 0.0
         self.deadline = math.inf
@@ -2813,9 +2961,19 @@ class Tab:
             else:
                 if method.startswith("Network."):
                     apply_network_event(self.network_entries, event)
-                    entry = self.network_entries.get(str(params.get("requestId", "")))
-                    if entry is not None and event_session != self.session:
-                        entry["childSession"] = event_session  # Chromium keeps the body in the session that made the request.
+                    rid_str = str(params.get("requestId", ""))
+                    entry = self.network_entries.get(rid_str) if rid_str else None
+                    if entry is not None:
+                        if event_session != self.session:
+                            entry["childSession"] = event_session  # Chromium keeps the body in the session that made the request.
+                        if method == "Network.requestWillBeSent":
+                            self._network_seq += 1
+                            entry["_seq"] = self._network_seq
+                            entry["_request_seq"] = self._network_seq
+                        elif method in ("Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed"):
+                            self._network_seq += 1
+                            entry["_seq"] = self._network_seq
+                            entry["_response_seq"] = self._network_seq
                     rid = params.get("requestId")
                     key = (event_session, rid)
                     if method == "Network.requestWillBeSent" and params.get("type") not in ("WebSocket", "EventSource", "Media", "Ping", "Manifest"):
@@ -2963,6 +3121,12 @@ class Tab:
             factory = self._ax_factory or self._make_ax
             self._ax = factory(self._ax_cdp, self._emit, None)
         return self._ax
+
+    def _get_probe_pool(self):
+        with self.lock:
+            if self._probe_pool is None:
+                self._probe_pool = ThreadPoolExecutor(max_workers=AX_POOL_WORKERS)
+            return self._probe_pool
 
     # --- CDP ---
 
@@ -3400,50 +3564,119 @@ class Tab:
         def webmcp_call(name, args=None):
             return tab._webmcp_call(name, args)
 
-        def visible(text):
+        def _visible(text, deadline=None):
             if not isinstance(text, str) or not text:
                 raise ValueError("visible(text) requires a non-empty string")
-            expr = f"document.body && document.body.innerText.includes({json.dumps(text)})"
-            found = tab._read("Runtime.evaluate", expression=expr, returnByValue=True)
+            expr = f"({_VISIBLE_MATCH_JS})({json.dumps(text)})"
+            effective_deadline = tab.deadline if deadline is None else min(deadline, tab.deadline)
+            options = {}
+            if deadline is not None:
+                remaining = effective_deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                options["_response_timeout"] = min(PAGE_TIMEOUT, remaining)
+            try:
+                found = tab._read("Runtime.evaluate", expression=expr, returnByValue=True, **options)
+            except TimeoutError:
+                if deadline is not None:
+                    return None
+                raise
             if bool((found.get("result") or {}).get("value")):
                 return True
             with contextlib.suppress(Exception):
                 tab.router.pump()
-            for info in tab.child_sessions_snapshot():
+            children = tab.child_sessions_snapshot()
+            if not children:
+                return False
+
+            def probe_child(info):
                 sid = info["session_id"]
                 init_done = info.get("init_done")
                 if init_done is not None and not init_done.is_set():
-                    wait_s = min(CHILD_PROBE_TIMEOUT, CHILD_INIT_TIMEOUT, max(0.0, tab.deadline - time.monotonic()))
-                    if wait_s > 0:
-                        init_done.wait(timeout=wait_s)
+                    remaining = effective_deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    wait_s = min(CHILD_PROBE_TIMEOUT, CHILD_INIT_TIMEOUT, remaining)
+                    init_done.wait(timeout=wait_s)
+                    if not init_done.is_set() and effective_deadline - time.monotonic() <= 0:
+                        return None
                 if not tab.is_owned_session(sid):
-                    continue
+                    return False
+                remaining = effective_deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                timeout_s = min(CHILD_PROBE_TIMEOUT, remaining)
                 try:
                     child_found = tab._read(
                         "Runtime.evaluate",
                         session_id=sid,
-                        _response_timeout=CHILD_PROBE_TIMEOUT,
+                        _response_timeout=timeout_s,
                         expression=expr,
                         returnByValue=True,
                     )
+                except TimeoutError:
+                    return None if deadline is not None else False
                 except Exception:
-                    continue
-                if bool((child_found.get("result") or {}).get("value")):
-                    return True
-            return False
+                    return False
+                return bool((child_found.get("result") or {}).get("value"))
+
+            if len(children) == 1:
+                if effective_deadline - time.monotonic() <= 0:
+                    return None
+                return probe_child(children[0])
+
+            if effective_deadline - time.monotonic() <= 0:
+                return None
+            pool = tab._get_probe_pool()
+            futures = [pool.submit(probe_child, info) for info in children]
+            as_completed_timeout = (
+                max(0.0, effective_deadline - time.monotonic())
+                if math.isfinite(effective_deadline)
+                else None
+            )
+            incomplete = False
+            try:
+                for future in as_completed(futures, timeout=as_completed_timeout):
+                    result = future.result()
+                    if result is True:
+                        for pending in futures:
+                            pending.cancel()
+                        return True
+                    if result is None:
+                        incomplete = True
+            except TimeoutError:
+                for pending in futures:
+                    pending.cancel()
+                return None
+            return None if incomplete else False
+
+        def visible(text):
+            return bool(_visible(text))
 
         def wait_for(condition, timeout=10.0, gone=False):
             if not isinstance(gone, bool):
                 raise ValueError("wait_for(gone=...) must be a boolean")
             if not callable(condition) and (not isinstance(condition, str) or not condition):
                 raise ValueError("wait_for(condition, ...) requires a callable or a non-empty string")
+            timeout_s = _validate_finite_number(timeout, "timeout", "wait_for")
+            poll_deadline = min(time.monotonic() + timeout_s, tab.deadline)
+            if callable(condition):
+                name = getattr(condition, "__name__", None) or type(condition).__name__
+                suffix = f" waiting for {name} to become falsy (gone=True)" if gone else f" waiting for {name} to become truthy"
+            else:
+                suffix = f" waiting for {condition!r} to disappear (gone=True)" if gone else f" waiting for {condition!r} to appear"
 
             def check():
-                ok = bool(condition()) if callable(condition) else visible(condition)
+                if callable(condition):
+                    ok = bool(condition())
+                else:
+                    ok = _visible(condition, deadline=poll_deadline)
+                    if ok is None:
+                        return None
                 matched = (not ok) if gone else ok
                 return True if matched else None
 
-            return tab._poll_until(check, timeout=timeout, interval=0.1, helper_name="wait_for")
+            return tab._poll_until(check, timeout=timeout, interval=0.1, helper_name="wait_for", suffix=suffix)
 
         def wait_for_network_idle(timeout=10.0, idle_ms=500):
             _validate_finite_number(timeout, "timeout", "wait_for_network_idle")
@@ -3456,6 +3689,132 @@ class Tab:
                 return None
 
             return tab._poll_until(check, timeout=timeout, interval=0.05, helper_name="wait_for_network_idle")
+
+        def wait_for_request(url_or_predicate=None, timeout=10.0, method=None, resource_type=None, action=None):
+            _validate_network_wait_args(
+                "wait_for_request",
+                url_or_predicate=url_or_predicate,
+                timeout=timeout,
+                method=method,
+                resource_type=resource_type,
+                action=action,
+            )
+            method_upper = method.upper() if method is not None else None
+            if action is not None:
+                tab.router.pump()
+                with tab.lock:
+                    cursor = tab._network_seq
+                action()
+            else:
+                with tab.lock:
+                    cursor = tab._turn_network_seq
+
+            def check():
+                tab.router.pump()
+                with tab.lock:
+                    candidates = [
+                        (rid, _public_network_entry(entry))
+                        for rid, entry in tab.network_entries.items()
+                        if rid not in tab._waited_requests
+                        and entry.get("_request_seq", 0) > cursor
+                        and (not method_upper or entry.get("method", "").upper() == method_upper)
+                        and (not resource_type or entry.get("resourceType") == resource_type)
+                    ]
+                for rid, snapshot in candidates:
+                    if _match_url_or_predicate(url_or_predicate, snapshot):
+                        with tab.lock:
+                            tab._waited_requests.add(rid)
+                            if len(tab._waited_requests) > NETWORK_LIMIT * 2:
+                                tab._waited_requests.intersection_update(tab.network_entries)
+                        return snapshot
+                return None
+
+            return tab._poll_until(
+                check,
+                timeout=timeout,
+                interval=0.05,
+                helper_name="wait_for_request",
+                suffix=_wait_suffix(url_or_predicate),
+            )
+
+        def wait_for_response(
+            url_or_predicate=None,
+            timeout=10.0,
+            method=None,
+            status=None,
+            resource_type=None,
+            include_body=False,
+            max_body=NETWORK_BODY_DEFAULT_LIMIT,
+            action=None,
+        ):
+            _validate_network_wait_args(
+                "wait_for_response",
+                url_or_predicate=url_or_predicate,
+                timeout=timeout,
+                method=method,
+                status=status,
+                resource_type=resource_type,
+                include_body=include_body,
+                max_body=max_body,
+                action=action,
+            )
+            method_upper = method.upper() if method is not None else None
+            seq_key = "_request_seq" if action is not None else "_response_seq"
+            if action is not None:
+                tab.router.pump()
+                with tab.lock:
+                    cursor = tab._network_seq
+                action()
+            else:
+                with tab.lock:
+                    cursor = tab._turn_network_seq
+
+            def check():
+                tab.router.pump()
+                with tab.lock:
+                    candidates = []
+                    for rid, entry in tab.network_entries.items():
+                        if rid in tab._waited_responses:
+                            continue
+                        if entry.get(seq_key, 0) <= cursor:
+                            continue
+                        failed = "errorText" in entry
+                        finished = bool(entry.get("finished"))
+                        if not finished and not failed:
+                            continue
+                        if method_upper and entry.get("method", "").upper() != method_upper:
+                            continue
+                        if resource_type and entry.get("resourceType") != resource_type:
+                            continue
+                        if status is not None:
+                            entry_status = entry.get("status")
+                            if failed:
+                                if entry_status is not None and entry_status != status:
+                                    continue
+                            elif entry_status != status:
+                                continue
+                        candidates.append((rid, failed, _public_network_entry(entry)))
+                for rid, failed, snapshot in candidates:
+                    if _match_url_or_predicate(url_or_predicate, snapshot):
+                        with tab.lock:
+                            tab._waited_responses.add(rid)
+                            if len(tab._waited_responses) > NETWORK_LIMIT * 2:
+                                tab._waited_responses.intersection_update(tab.network_entries)
+                        if failed:
+                            target = snapshot.get("url") or rid
+                            raise RuntimeError(f"wait_for_response failed for {target}: {snapshot.get('errorText', 'loadingFailed')}")
+                        if include_body:
+                            snapshot["responseBody"] = network_body(rid, max_chars=max_body)
+                        return snapshot
+                return None
+
+            return tab._poll_until(
+                check,
+                timeout=timeout,
+                interval=0.05,
+                helper_name="wait_for_response",
+                suffix=_wait_suffix(url_or_predicate),
+            )
 
         def network(urlContains=None, **criteria):
             if urlContains is not None:
@@ -3835,7 +4194,8 @@ class Tab:
                 "state": state, "find": find, "click": click, "type": type_, "press": press,
                 "scroll": scroll, "upload": upload, "downloads": downloads, "wait_for_download": wait_for_download,
                 "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
-                "visible": visible, "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
+                "visible": visible, "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle,
+                "wait_for_response": wait_for_response, "wait_for_request": wait_for_request, "network": network,
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
                 "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop,
                 "trace_start": trace_start, "trace_stop": trace_stop, "trace_status": trace_status,
@@ -4041,6 +4401,8 @@ class Tab:
         """`on_output` is told each piece of text the cell prints as it happens, so a cell that never ends still shows where it was."""
         self.effect = False
         self.buffer = []
+        with self.lock:
+            self._turn_network_seq = self._network_seq
         stdout = _Writer(self.buffer, on_output)
         try:
             check_code(code, self.namespace)
@@ -4576,6 +4938,7 @@ class Tab:
                             info["init_done"].set()
                         self._child_sessions.clear()
                         helpers, self._ax = self._ax, None
+                        probe_pool, self._probe_pool = self._probe_pool, None
                         self.ax_queue.clear()
                     try:
                         if helpers is not None:
@@ -4589,7 +4952,11 @@ class Tab:
                                 if pool is not None:
                                     pool.shutdown(wait=True, cancel_futures=True)
                     finally:
-                        self.namespace.clear()
+                        try:
+                            if probe_pool is not None:
+                                probe_pool.shutdown(wait=False, cancel_futures=True)
+                        finally:
+                            self.namespace.clear()
 
 
 class _Writer(io.TextIOBase):
