@@ -38,7 +38,7 @@ NETWORK_HEADER_NAME_LIMIT = 256
 NETWORK_HEADER_VALUE_LIMIT = 4096
 NETWORK_BODY_DEFAULT_LIMIT = 65536
 SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key"})
-NETWORK_DETAIL_ONLY_KEYS = frozenset({"requestHeaders", "responseHeaders", "childSession"})
+NETWORK_DETAIL_ONLY_KEYS = frozenset({"requestHeaders", "responseHeaders", "childSession", "_seq", "_request_seq", "_response_seq"})
 DOWNLOAD_STATES = frozenset({"inProgress", "completed", "canceled", "failed"})
 _DOWNLOAD_UNSAFE_CHARS = re.compile(r'[<>:"|?*]')
 _DOWNLOAD_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
@@ -324,10 +324,65 @@ def apply_network_event(entries, event):
     elif method == "Network.responseReceivedExtraInfo":
         if isinstance(params.get("headers"), dict):
             entry["responseHeaders"] = _merge_headers(entry.get("responseHeaders"), params["headers"])
+    elif method == "Network.loadingFinished":
+        entry["finished"] = True
+        if "encodedDataLength" in params and params["encodedDataLength"] is not None:
+            entry["encodedDataLength"] = params["encodedDataLength"]
     elif method == "Network.loadingFailed":
         entry["errorText"] = params.get("errorText", "loadingFailed")
     while len(entries) > NETWORK_LIMIT:
         entries.pop(next(iter(entries)))
+
+
+_UNSET = object()
+
+
+def _public_network_entry(entry):
+    return {k: v for k, v in entry.items() if k not in NETWORK_DETAIL_ONLY_KEYS}
+
+
+def _validate_network_wait_args(helper_name, *, url_or_predicate, timeout, method, resource_type, action, status=_UNSET, include_body=_UNSET, max_body=_UNSET):
+    _validate_finite_number(timeout, "timeout", helper_name)
+    if url_or_predicate is not None:
+        if isinstance(url_or_predicate, str):
+            if not 0 < len(url_or_predicate) <= 512:
+                raise ValueError(f"{helper_name}(url_or_predicate=...) string must be 1-512 characters")
+        elif isinstance(url_or_predicate, re.Pattern):
+            if not isinstance(url_or_predicate.pattern, str):
+                raise ValueError(f"{helper_name}(url_or_predicate=...) regex pattern must be a str pattern")
+        elif not callable(url_or_predicate):
+            raise ValueError(f"{helper_name}(url_or_predicate=...) must be a string, compiled regex, callable, or None")
+    if method is not None and (not isinstance(method, str) or not 0 < len(method) <= 512):
+        raise ValueError(f"{helper_name}(method=...) must be a string of 1-512 characters")
+    if resource_type is not None and (not isinstance(resource_type, str) or not 0 < len(resource_type) <= 512):
+        raise ValueError(f"{helper_name}(resource_type=...) must be a string of 1-512 characters")
+    if action is not None and not callable(action):
+        raise ValueError(f"{helper_name}(action=...) must be callable or None")
+    if status is not _UNSET and status is not None:
+        if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
+            raise ValueError(f"{helper_name}(status=...) must be an HTTP status, 100-599")
+    if include_body is not _UNSET and not isinstance(include_body, bool):
+        raise ValueError(f"{helper_name}(include_body=...) must be a boolean")
+    if max_body is not _UNSET:
+        _validate_body_limit(max_body, "max_body", helper_name)
+
+
+def _match_url_or_predicate(url_or_predicate, snapshot):
+    if url_or_predicate is None:
+        return True
+    if isinstance(url_or_predicate, str):
+        return url_or_predicate in snapshot.get("url", "")
+    if isinstance(url_or_predicate, re.Pattern):
+        return bool(url_or_predicate.search(snapshot.get("url", "")))
+    return bool(url_or_predicate(dict(snapshot)))
+
+
+def _wait_suffix(url_or_predicate):
+    if isinstance(url_or_predicate, str):
+        return f" matching {url_or_predicate!r}"
+    if isinstance(url_or_predicate, re.Pattern):
+        return f" matching /{url_or_predicate.pattern}/"
+    return ""
 
 
 def network_filter(criteria):
@@ -386,9 +441,6 @@ def _finite_number(value):
 
 def _positive_int(value, limit=VIEWPORT_MAX):
     return not isinstance(value, bool) and isinstance(value, int) and 1 <= value <= limit
-
-
-_UNSET = object()
 
 
 def validate_viewport(width=None, height=None, device_scale_factor=_UNSET, mobile=_UNSET, reset=False):
@@ -2342,6 +2394,10 @@ class Tab:
         self._needs_oopif_scan = False
         self.ax_queue = deque(maxlen=ax.EVENT_BUFFER)
         self.network_entries = {}
+        self._network_seq = 0
+        self._turn_network_seq = 0
+        self._waited_requests = set()
+        self._waited_responses = set()
         self.download_entries = {}
         self.download_reports = []
         self._waited_downloads = set()
@@ -2685,9 +2741,19 @@ class Tab:
             else:
                 if method.startswith("Network."):
                     apply_network_event(self.network_entries, event)
-                    entry = self.network_entries.get(str(params.get("requestId", "")))
-                    if entry is not None and event_session != self.session:
-                        entry["childSession"] = event_session  # Chromium keeps the body in the session that made the request.
+                    rid_str = str(params.get("requestId", ""))
+                    entry = self.network_entries.get(rid_str) if rid_str else None
+                    if entry is not None:
+                        if event_session != self.session:
+                            entry["childSession"] = event_session  # Chromium keeps the body in the session that made the request.
+                        if method == "Network.requestWillBeSent":
+                            self._network_seq += 1
+                            entry["_seq"] = self._network_seq
+                            entry["_request_seq"] = self._network_seq
+                        elif method in ("Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed"):
+                            self._network_seq += 1
+                            entry["_seq"] = self._network_seq
+                            entry["_response_seq"] = self._network_seq
                     rid = params.get("requestId")
                     key = (event_session, rid)
                     if method == "Network.requestWillBeSent" and params.get("type") not in ("WebSocket", "EventSource", "Media", "Ping", "Manifest"):
@@ -3318,6 +3384,131 @@ class Tab:
 
             return tab._poll_until(check, timeout=timeout, interval=0.05, helper_name="wait_for_network_idle")
 
+        def wait_for_request(url_or_predicate=None, timeout=10.0, method=None, resource_type=None, action=None):
+            _validate_network_wait_args(
+                "wait_for_request",
+                url_or_predicate=url_or_predicate,
+                timeout=timeout,
+                method=method,
+                resource_type=resource_type,
+                action=action,
+            )
+            method_upper = method.upper() if method is not None else None
+            if action is not None:
+                tab.router.pump()
+                with tab.lock:
+                    cursor = tab._network_seq
+                action()
+            else:
+                with tab.lock:
+                    cursor = tab._turn_network_seq
+
+            def check():
+                tab.router.pump()
+                with tab.lock:
+                    candidates = [
+                        (rid, _public_network_entry(entry))
+                        for rid, entry in tab.network_entries.items()
+                        if rid not in tab._waited_requests
+                        and entry.get("_request_seq", 0) > cursor
+                        and (not method_upper or entry.get("method", "").upper() == method_upper)
+                        and (not resource_type or entry.get("resourceType") == resource_type)
+                    ]
+                for rid, snapshot in candidates:
+                    if _match_url_or_predicate(url_or_predicate, snapshot):
+                        with tab.lock:
+                            tab._waited_requests.add(rid)
+                            if len(tab._waited_requests) > NETWORK_LIMIT * 2:
+                                tab._waited_requests.intersection_update(tab.network_entries)
+                        return snapshot
+                return None
+
+            return tab._poll_until(
+                check,
+                timeout=timeout,
+                interval=0.05,
+                helper_name="wait_for_request",
+                suffix=_wait_suffix(url_or_predicate),
+            )
+
+        def wait_for_response(
+            url_or_predicate=None,
+            timeout=10.0,
+            method=None,
+            status=None,
+            resource_type=None,
+            include_body=False,
+            max_body=NETWORK_BODY_DEFAULT_LIMIT,
+            action=None,
+        ):
+            _validate_network_wait_args(
+                "wait_for_response",
+                url_or_predicate=url_or_predicate,
+                timeout=timeout,
+                method=method,
+                status=status,
+                resource_type=resource_type,
+                include_body=include_body,
+                max_body=max_body,
+                action=action,
+            )
+            method_upper = method.upper() if method is not None else None
+            if action is not None:
+                tab.router.pump()
+                with tab.lock:
+                    cursor = tab._network_seq
+                action()
+            else:
+                with tab.lock:
+                    cursor = tab._turn_network_seq
+
+            def check():
+                tab.router.pump()
+                with tab.lock:
+                    candidates = []
+                    for rid, entry in tab.network_entries.items():
+                        if rid in tab._waited_responses:
+                            continue
+                        if entry.get("_response_seq", 0) <= cursor:
+                            continue
+                        failed = "errorText" in entry
+                        finished = bool(entry.get("finished"))
+                        if not finished and not failed:
+                            continue
+                        if method_upper and entry.get("method", "").upper() != method_upper:
+                            continue
+                        if resource_type and entry.get("resourceType") != resource_type:
+                            continue
+                        if status is not None:
+                            entry_status = entry.get("status")
+                            if failed:
+                                if entry_status is not None and entry_status != status:
+                                    continue
+                            elif entry_status != status:
+                                continue
+                        candidates.append((rid, failed, _public_network_entry(entry)))
+                for rid, failed, snapshot in candidates:
+                    if _match_url_or_predicate(url_or_predicate, snapshot):
+                        with tab.lock:
+                            tab._waited_responses.add(rid)
+                            if len(tab._waited_responses) > NETWORK_LIMIT * 2:
+                                tab._waited_responses.intersection_update(tab.network_entries)
+                        if failed:
+                            target = snapshot.get("url") or rid
+                            raise RuntimeError(f"wait_for_response failed for {target}: {snapshot.get('errorText', 'loadingFailed')}")
+                        if include_body:
+                            snapshot["responseBody"] = network_body(rid, max_chars=max_body)
+                        return snapshot
+                return None
+
+            return tab._poll_until(
+                check,
+                timeout=timeout,
+                interval=0.05,
+                helper_name="wait_for_response",
+                suffix=_wait_suffix(url_or_predicate),
+            )
+
         def network(urlContains=None, **criteria):
             if urlContains is not None:
                 criteria["urlContains"] = urlContains
@@ -3696,7 +3887,8 @@ class Tab:
                 "state": state, "find": find, "click": click, "type": type_, "press": press,
                 "scroll": scroll, "upload": upload, "downloads": downloads, "wait_for_download": wait_for_download,
                 "js": js, "webmcp_tools": webmcp_tools, "webmcp_call": webmcp_call,
-                "visible": visible, "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle, "network": network,
+                "visible": visible, "wait_for": wait_for, "wait_for_network_idle": wait_for_network_idle,
+                "wait_for_response": wait_for_response, "wait_for_request": wait_for_request, "network": network,
                 "network_detail": network_detail, "network_body": network_body, "dialog": dialog,
                 "intercept": intercept, "intercept_status": intercept_status, "intercept_stop": intercept_stop,
                 "trace_start": trace_start, "trace_stop": trace_stop, "trace_status": trace_status,
@@ -3902,6 +4094,8 @@ class Tab:
         """`on_output` is told each piece of text the cell prints as it happens, so a cell that never ends still shows where it was."""
         self.effect = False
         self.buffer = []
+        with self.lock:
+            self._turn_network_seq = self._network_seq
         stdout = _Writer(self.buffer, on_output)
         try:
             check_code(code, self.namespace)
