@@ -20,7 +20,7 @@ import threading
 import time
 import traceback
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -2361,6 +2361,7 @@ class Tab:
         self.lock = threading.RLock()
         self._ax_factory = ax_factory
         self._ax = None
+        self._probe_pool = None
         self.scripted_at = 0.0
         self.awaited = 0.0
         self.deadline = math.inf
@@ -2836,6 +2837,12 @@ class Tab:
             self._ax = factory(self._ax_cdp, self._emit, None)
         return self._ax
 
+    def _get_probe_pool(self):
+        with self.lock:
+            if self._probe_pool is None:
+                self._probe_pool = ThreadPoolExecutor(max_workers=AX_POOL_WORKERS)
+            return self._probe_pool
+
     # --- CDP ---
 
     def _raw(self, method, params, session_id=None):
@@ -3261,7 +3268,7 @@ class Tab:
         def webmcp_call(name, args=None):
             return tab._webmcp_call(name, args)
 
-        def visible(text):
+        def _visible(text, deadline=None):
             if not isinstance(text, str) or not text:
                 raise ValueError("visible(text) requires a non-empty string")
             expr = f"document.body && document.body.innerText.includes({json.dumps(text)})"
@@ -3270,37 +3277,92 @@ class Tab:
                 return True
             with contextlib.suppress(Exception):
                 tab.router.pump()
-            for info in tab.child_sessions_snapshot():
+            children = tab.child_sessions_snapshot()
+            if not children:
+                return False
+            effective_deadline = tab.deadline if deadline is None else min(deadline, tab.deadline)
+
+            def probe_child(info):
                 sid = info["session_id"]
                 init_done = info.get("init_done")
                 if init_done is not None and not init_done.is_set():
-                    wait_s = min(CHILD_PROBE_TIMEOUT, CHILD_INIT_TIMEOUT, max(0.0, tab.deadline - time.monotonic()))
-                    if wait_s > 0:
-                        init_done.wait(timeout=wait_s)
+                    remaining = effective_deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    wait_s = min(CHILD_PROBE_TIMEOUT, CHILD_INIT_TIMEOUT, remaining)
+                    init_done.wait(timeout=wait_s)
+                    if not init_done.is_set() and effective_deadline - time.monotonic() <= 0:
+                        return None
                 if not tab.is_owned_session(sid):
-                    continue
+                    return False
+                remaining = effective_deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                timeout_s = min(CHILD_PROBE_TIMEOUT, remaining)
                 try:
                     child_found = tab._read(
                         "Runtime.evaluate",
                         session_id=sid,
-                        _response_timeout=CHILD_PROBE_TIMEOUT,
+                        _response_timeout=timeout_s,
                         expression=expr,
                         returnByValue=True,
                     )
+                except TimeoutError:
+                    if deadline is not None and effective_deadline - time.monotonic() <= 0:
+                        return None
+                    return False
                 except Exception:
-                    continue
-                if bool((child_found.get("result") or {}).get("value")):
-                    return True
-            return False
+                    return False
+                return bool((child_found.get("result") or {}).get("value"))
+
+            if len(children) == 1:
+                if effective_deadline - time.monotonic() <= 0:
+                    return None
+                return probe_child(children[0])
+
+            if effective_deadline - time.monotonic() <= 0:
+                return None
+            pool = tab._get_probe_pool()
+            futures = [pool.submit(probe_child, info) for info in children]
+            as_completed_timeout = (
+                max(0.0, effective_deadline - time.monotonic())
+                if math.isfinite(effective_deadline)
+                else None
+            )
+            incomplete = False
+            try:
+                for future in as_completed(futures, timeout=as_completed_timeout):
+                    result = future.result()
+                    if result is True:
+                        for pending in futures:
+                            pending.cancel()
+                        return True
+                    if result is None:
+                        incomplete = True
+            except TimeoutError:
+                for pending in futures:
+                    pending.cancel()
+                return None
+            return None if incomplete else False
+
+        def visible(text):
+            return bool(_visible(text))
 
         def wait_for(condition, timeout=10.0, gone=False):
             if not isinstance(gone, bool):
                 raise ValueError("wait_for(gone=...) must be a boolean")
             if not callable(condition) and (not isinstance(condition, str) or not condition):
                 raise ValueError("wait_for(condition, ...) requires a callable or a non-empty string")
+            timeout_s = _validate_finite_number(timeout, "timeout", "wait_for")
+            poll_deadline = min(time.monotonic() + timeout_s, tab.deadline)
 
             def check():
-                ok = bool(condition()) if callable(condition) else visible(condition)
+                if callable(condition):
+                    ok = bool(condition())
+                else:
+                    ok = _visible(condition, deadline=poll_deadline)
+                    if ok is None:
+                        return None
                 matched = (not ok) if gone else ok
                 return True if matched else None
 
@@ -4397,6 +4459,7 @@ class Tab:
                             info["init_done"].set()
                         self._child_sessions.clear()
                         helpers, self._ax = self._ax, None
+                        probe_pool, self._probe_pool = self._probe_pool, None
                         self.ax_queue.clear()
                     try:
                         if helpers is not None:
@@ -4410,7 +4473,11 @@ class Tab:
                                 if pool is not None:
                                     pool.shutdown(wait=True, cancel_futures=True)
                     finally:
-                        self.namespace.clear()
+                        try:
+                            if probe_pool is not None:
+                                probe_pool.shutdown(wait=False, cancel_futures=True)
+                        finally:
+                            self.namespace.clear()
 
 
 class _Writer(io.TextIOBase):
