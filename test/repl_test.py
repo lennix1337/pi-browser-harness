@@ -2334,6 +2334,7 @@ class VisibleJsBrowserTests(unittest.TestCase):
         from websockets.sync.client import connect
 
         cls._tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls._tmpdir.cleanup)
         args = [
             chrome,
             "--headless=new",
@@ -2344,56 +2345,52 @@ class VisibleJsBrowserTests(unittest.TestCase):
         ]
         if os.name != "nt":
             args.insert(2, "--no-sandbox")
-        cls._proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        port = None
+        profile = Path(cls._tmpdir.name)
+        log_path = profile / "browser.log"
+        with log_path.open("wb") as log:
+            cls._proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
+        cls.addClassCleanup(cls._stop_chrome)
+        active_port = profile / "DevToolsActivePort"
         deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            line = cls._proc.stderr.readline()
-            if not line:
-                break
-            if "DevTools listening on" in line:
-                ws_url = line.split("DevTools listening on ", 1)[1].strip()
-                port = ws_url.split(":", 2)[2].split("/", 1)[0]
-                break
-        if not port:
-            cls._proc.terminate()
-            cls._proc.wait(timeout=5)
-            cls._tmpdir.cleanup()
-            raise RuntimeError("Failed to start headless Chrome for VisibleJsBrowserTests")
-
-        targets = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=5).read())
-        page = next(t for t in targets if t.get("type") == "page")
-        cls._ws = connect(page["webSocketDebuggerUrl"])
+        page = None
+        while cls._proc.poll() is None and (remaining := deadline - time.monotonic()) > 0:
+            try:
+                port, *_ = active_port.read_text(encoding="ascii").splitlines()
+                if port.isdecimal():
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=min(0.5, remaining)) as response:
+                        page = next((target for target in json.load(response) if target.get("type") == "page"), None)
+                    if page:
+                        break
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.05)
+        if page is None:
+            log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            raise RuntimeError(f"Failed to start headless Chrome for VisibleJsBrowserTests: {log_tail}")
+        cls._ws = connect(page["webSocketDebuggerUrl"], open_timeout=5, close_timeout=1)
+        cls.addClassCleanup(cls._ws.close)
         cls._msg_id = 0
         cls._cdp("Page.enable")
         cls._frame_id = cls._cdp("Page.getFrameTree")["frameTree"]["frame"]["id"]
 
     @classmethod
-    def tearDownClass(cls):
-        ws = getattr(cls, "_ws", None)
-        if ws is not None:
-            with contextlib.suppress(Exception):
-                ws.close()
-        proc = getattr(cls, "_proc", None)
-        if proc is not None:
-            with contextlib.suppress(Exception):
-                proc.terminate()
-                proc.wait(timeout=5)
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    with contextlib.suppress(Exception):
-                        stream.close()
-        tmpdir = getattr(cls, "_tmpdir", None)
-        if tmpdir is not None:
-            tmpdir.cleanup()
+    def _stop_chrome(cls):
+        if cls._proc.poll() is None:
+            cls._proc.terminate()
+            try:
+                cls._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                cls._proc.kill()
+                cls._proc.wait(timeout=1)
 
     @classmethod
     def _cdp(cls, method, **params):
         cls._msg_id += 1
         mid = cls._msg_id
         cls._ws.send(json.dumps({"id": mid, "method": method, "params": params}))
+        deadline = time.monotonic() + 5.0
         while True:
-            msg = json.loads(cls._ws.recv())
+            msg = json.loads(cls._ws.recv(timeout=max(0.0, deadline - time.monotonic())))
             if msg.get("id") == mid:
                 if "error" in msg:
                     raise RuntimeError(f"CDP error for {method}: {msg['error']}")
