@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 import traceback
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlparse
@@ -42,6 +42,7 @@ WS_FRAME_LIMIT = 256
 SSE_STREAM_LIMIT = 64
 SSE_EVENT_LIMIT = 256
 STREAM_PAYLOAD_STORE_LIMIT = 65536
+STREAM_PAYLOAD_TAB_BYTES = WS_FRAME_LIMIT * STREAM_PAYLOAD_STORE_LIMIT
 STREAM_PAYLOAD_DEFAULT_LIMIT = 4096
 STREAM_LIST_DEFAULT_LIMIT = 100
 WS_STATES = frozenset({"open", "closed", "error"})
@@ -358,7 +359,30 @@ def apply_network_event(entries, event):
         entries.pop(next(iter(entries)))
 
 
-def apply_websocket_event(entries, event):
+class _StreamPayloads:
+    """Retain payloads across all WebSocket and SSE queues within one tab budget."""
+
+    def __init__(self):
+        self._records = OrderedDict()
+        self._bytes = 0
+
+    def keep(self, record, key):
+        if record[key]:
+            size = sys.getsizeof(record[key])
+            self._records[id(record)] = (record, key, size)
+            self._bytes += size
+        while self._bytes > STREAM_PAYLOAD_TAB_BYTES:
+            _, (old, field, size) = self._records.popitem(last=False)
+            old[field] = ""
+            self._bytes -= size
+
+    def discard(self, record):
+        entry = self._records.pop(id(record), None)
+        if entry is not None:
+            self._bytes -= entry[2]
+
+
+def apply_websocket_event(entries, event, payloads):
     method, params = event.get("method", ""), event.get("params") or {}
     if method not in WS_EVENTS:
         return
@@ -405,17 +429,19 @@ def apply_websocket_event(entries, event):
         payload = raw_payload if isinstance(raw_payload, str) else ""
         seq = entry["nextSeq"]
         entry["nextSeq"] = seq + 1
-        entry["frames"].append({
+        frame = {
             "seq": seq,
             "direction": direction,
             "opcode": frame_obj.get("opcode"),
             "timestamp": params.get("timestamp"),
             "payloadData": payload[:STREAM_PAYLOAD_STORE_LIMIT],
             "totalLength": len(payload),
-        })
+        }
+        entry["frames"].append(frame)
         while len(entry["frames"]) > WS_FRAME_LIMIT:
-            entry["frames"].popleft()
+            payloads.discard(entry["frames"].popleft())
             entry["droppedFrames"] += 1
+        payloads.keep(frame, "payloadData")
     elif method == "Network.webSocketFrameError":
         entry["state"] = "error"
         raw_err = params.get("errorMessage")
@@ -423,10 +449,11 @@ def apply_websocket_event(entries, event):
     elif method == "Network.webSocketClosed":
         entry["state"] = "closed"
     while len(entries) > WS_CONNECTION_LIMIT:
-        entries.pop(next(iter(entries)))
+        for frame in entries.pop(next(iter(entries)))["frames"]:
+            payloads.discard(frame)
 
 
-def apply_sse_event(entries, event, next_seq_fn, network_entries=None):
+def apply_sse_event(entries, event, next_seq_fn, payloads, network_entries=None):
     method, params = event.get("method", ""), event.get("params") or {}
     rid = str(params.get("requestId", ""))
     if not rid:
@@ -478,21 +505,24 @@ def apply_sse_event(entries, event, next_seq_fn, network_entries=None):
         data = raw_data if isinstance(raw_data, str) else ""
         event_name = params.get("eventName")
         event_id = params.get("eventId")
-        stream["events"].append({
+        message = {
             "seq": next_seq_fn(),
             "eventName": event_name if isinstance(event_name, str) else "",
             "eventId": event_id if isinstance(event_id, str) else "",
             "timestamp": params.get("timestamp"),
             "data": data[:STREAM_PAYLOAD_STORE_LIMIT],
             "totalLength": len(data),
-        })
+        }
+        stream["events"].append(message)
         while len(stream["events"]) > SSE_EVENT_LIMIT:
-            stream["events"].popleft()
+            payloads.discard(stream["events"].popleft())
             stream["droppedEvents"] += 1
+        payloads.keep(message, "data")
     else:
         return
     while len(entries) > SSE_STREAM_LIMIT:
-        entries.pop(next(iter(entries)))
+        for message in entries.pop(next(iter(entries)))["events"]:
+            payloads.discard(message)
 
 
 def _validate_optional_filter_str(value, param_name, helper_name):
@@ -2793,6 +2823,7 @@ class Tab:
         self.websocket_entries = {}
         self.sse_entries = {}
         self._sse_next_seq = 1
+        self._stream_payloads = _StreamPayloads()
         self._network_seq = 0
         self._turn_network_seq = 0
         self._waited_requests = set()
@@ -3141,13 +3172,13 @@ class Tab:
             else:
                 if method.startswith("Network."):
                     if method in WS_EVENTS:
-                        apply_websocket_event(self.websocket_entries, event)
+                        apply_websocket_event(self.websocket_entries, event, self._stream_payloads)
                     elif method == "Network.eventSourceMessageReceived":
-                        apply_sse_event(self.sse_entries, event, self._next_sse_seq, self.network_entries)
+                        apply_sse_event(self.sse_entries, event, self._next_sse_seq, self._stream_payloads, self.network_entries)
                     else:
                         apply_network_event(self.network_entries, event)
                         if method in ("Network.requestWillBeSent", "Network.responseReceived"):
-                            apply_sse_event(self.sse_entries, event, self._next_sse_seq, self.network_entries)
+                            apply_sse_event(self.sse_entries, event, self._next_sse_seq, self._stream_payloads, self.network_entries)
                         rid_str = str(params.get("requestId", ""))
                         entry = self.network_entries.get(rid_str) if rid_str else None
                         if entry is not None:
@@ -4118,7 +4149,7 @@ class Tab:
                 }
                 req_headers = dict(entry.get("requestHeaders") or {})
                 resp_headers = dict(entry.get("responseHeaders") or {})
-                raw_frames = list(entry["frames"])
+                raw_frames = [dict(frame) for frame in entry["frames"]]
             frames = []
             for frame in raw_frames:
                 if since is not None and frame["seq"] <= since:
