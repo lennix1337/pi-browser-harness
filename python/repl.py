@@ -1382,6 +1382,84 @@ _VISIBLE_JS = r"""() => {
 }"""
 
 
+_VISIBLE_MATCH_JS = r"""(needle) => {
+  if (!needle || !document) return false;
+  const normNeedle = needle.replace(/\s+/g, ' ');
+  const tailLen = Math.max(0, normNeedle.length - 1);
+  const shown = new Map();
+  const roots = [document];
+  const seen = new Set([document]);
+  const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+  const styleOf = (el) => ((el.ownerDocument && el.ownerDocument.defaultView) || window).getComputedStyle(el);
+  const parentOf = (n) => n.parentElement || (n.parentNode && n.parentNode.host) || null;
+  const filter = {
+    acceptNode(n) {
+      if (n.nodeType === Node.ELEMENT_NODE) {
+        const tag = n.tagName.toUpperCase();
+        if (skip.has(tag)) return NodeFilter.FILTER_REJECT;
+        if (tag === 'SLOT' && typeof n.assignedNodes === 'function' && n.assignedNodes().length > 0) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        if (n.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) {
+          shown.set(n, true);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        if (n.checkVisibility({checkOpacity: true})) {
+          shown.set(n, false);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        if (styleOf(n).display === 'contents') {
+          let p = parentOf(n);
+          while (p && !shown.has(p)) p = parentOf(p);
+          shown.set(n, p ? shown.get(p) : false);
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        return NodeFilter.FILTER_REJECT;
+      }
+      return /\S/.test(n.data) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+    },
+  };
+  for (let i = 0; i < roots.length; i++) {
+    const root = roots[i];
+    const owner = root.ownerDocument || root;
+    const walk = owner.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, filter);
+    let buf = '';
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      if (n.nodeType === Node.ELEMENT_NODE) {
+        if (n.shadowRoot && !seen.has(n.shadowRoot)) {
+          seen.add(n.shadowRoot);
+          roots.push(n.shadowRoot);
+        }
+        if (shown.get(n)) {
+          let doc = null;
+          try { doc = n.contentDocument; } catch {}
+          if (doc && !seen.has(doc)) {
+            seen.add(doc);
+            roots.push(doc);
+          }
+        }
+        continue;
+      }
+      let e = parentOf(n);
+      if (!e) continue;
+      if (!shown.has(e)) {
+        while (e && !shown.has(e) && styleOf(e).display === 'contents') e = parentOf(e);
+        if (!e) continue;
+        if (!shown.has(e)) shown.set(e, e.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}));
+      }
+      if (!shown.get(e)) continue;
+      if (n.data.includes(needle)) return true;
+      const chunk = n.data.replace(/\s+/g, ' ').trim();
+      if (!chunk) continue;
+      buf = buf ? `${buf} ${chunk}` : chunk;
+      if (buf.includes(normNeedle)) return true;
+      buf = tailLen > 0 ? buf.slice(-tailLen) : '';
+    }
+  }
+  return false;
+}"""
+
+
 class _VisibleTextMatcher:
     """Cursor-assisted substring matcher for flattened VISIBLE_JS text with exact str.__contains__ semantics."""
 
@@ -3264,7 +3342,7 @@ class Tab:
         def visible(text):
             if not isinstance(text, str) or not text:
                 raise ValueError("visible(text) requires a non-empty string")
-            expr = f"document.body && document.body.innerText.includes({json.dumps(text)})"
+            expr = f"({_VISIBLE_MATCH_JS})({json.dumps(text)})"
             found = tab._read("Runtime.evaluate", expression=expr, returnByValue=True)
             if bool((found.get("result") or {}).get("value")):
                 return True
@@ -3298,13 +3376,18 @@ class Tab:
                 raise ValueError("wait_for(gone=...) must be a boolean")
             if not callable(condition) and (not isinstance(condition, str) or not condition):
                 raise ValueError("wait_for(condition, ...) requires a callable or a non-empty string")
+            if callable(condition):
+                name = getattr(condition, "__name__", None) or type(condition).__name__
+                suffix = f" waiting for {name} to become falsy (gone=True)" if gone else f" waiting for {name} to become truthy"
+            else:
+                suffix = f" waiting for {condition!r} to disappear (gone=True)" if gone else f" waiting for {condition!r} to appear"
 
             def check():
                 ok = bool(condition()) if callable(condition) else visible(condition)
                 matched = (not ok) if gone else ok
                 return True if matched else None
 
-            return tab._poll_until(check, timeout=timeout, interval=0.1, helper_name="wait_for")
+            return tab._poll_until(check, timeout=timeout, interval=0.1, helper_name="wait_for", suffix=suffix)
 
         def wait_for_network_idle(timeout=10.0, idle_ms=500):
             _validate_finite_number(timeout, "timeout", "wait_for_network_idle")

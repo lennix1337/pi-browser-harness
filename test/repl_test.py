@@ -3614,6 +3614,91 @@ class WaitHelpers(unittest.TestCase):
             self.assertEqual(timeout_res["status"], "error")
             self.assertIn("TimeoutError", timeout_res["error"])
             self.assertIn("after 0.04s", timeout_res["error"])
+            self.assertIn("'Still here'", timeout_res["error"])
+            self.assertIn("gone=True", timeout_res["error"])
+
+    def test_visible_probe_uses_shadow_dom_and_iframe_matcher(self):
+        harness, _, tab = make_tab(self)
+        captured = []
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate":
+                captured.append((session_id, params))
+                return {"result": {"value": True}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            res = tab.run("visible('Saved')")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["output"], "True\n")
+        self.assertEqual(len(captured), 1)
+        expr = captured[0][1]["expression"]
+        self.assertTrue(captured[0][1]["returnByValue"])
+        self.assertNotIn("document.body.innerText.includes", expr)
+        for token in (
+            "shadowRoot",
+            "contentDocument",
+            "checkVisibility",
+            "contents",
+            "SCRIPT",
+            "STYLE",
+            "NOSCRIPT",
+            "TEMPLATE",
+            '"Saved"',
+        ):
+            self.assertIn(token, expr)
+
+    def test_wait_for_timeout_messages_include_condition_and_gone_mode(self):
+        import time
+
+        harness, _, tab = make_tab(self)
+
+        def always_false(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate":
+                return {"result": {"value": False}}
+            return {}
+
+        def always_true(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Runtime.evaluate":
+                return {"result": {"value": True}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", always_false):
+            appear_timeout = tab.run("wait_for('Missing', timeout=0.04)")
+        self.assertEqual(appear_timeout["status"], "error")
+        self.assertIn("TimeoutError", appear_timeout["error"])
+        self.assertIn("'Missing'", appear_timeout["error"])
+        self.assertIn("appear", appear_timeout["error"])
+        self.assertNotIn("gone=True", appear_timeout["error"])
+
+        with patch.object(harness.helpers, "cdp", always_true):
+            gone_timeout = tab.run("wait_for('Still here', timeout=0.04, gone=True)")
+        self.assertEqual(gone_timeout["status"], "error")
+        self.assertIn("TimeoutError", gone_timeout["error"])
+        self.assertIn("'Still here'", gone_timeout["error"])
+        self.assertIn("disappear", gone_timeout["error"])
+        self.assertIn("gone=True", gone_timeout["error"])
+
+        fn_appear = tab.run("def ready_check():\n    return False\nwait_for(ready_check, timeout=0.04)")
+        self.assertEqual(fn_appear["status"], "error")
+        self.assertIn("TimeoutError", fn_appear["error"])
+        self.assertIn("ready_check", fn_appear["error"])
+        self.assertNotIn("gone=True", fn_appear["error"])
+
+        fn_gone = tab.run("def busy_check():\n    return True\nwait_for(busy_check, timeout=0.04, gone=True)")
+        self.assertEqual(fn_gone["status"], "error")
+        self.assertIn("TimeoutError", fn_gone["error"])
+        self.assertIn("busy_check", fn_gone["error"])
+        self.assertIn("gone=True", fn_gone["error"])
+
+        tab.deadline = time.monotonic() + 0.05
+        with patch.object(harness.helpers, "cdp", always_true):
+            deadline_gone = tab.run("wait_for('Deadline target', timeout=30.0, gone=True)")
+        self.assertEqual(deadline_gone["status"], "error")
+        self.assertIn("TimeoutError", deadline_gone["error"])
+        self.assertIn("cell deadline", deadline_gone["error"])
+        self.assertIn("'Deadline target'", deadline_gone["error"])
+        self.assertIn("gone=True", deadline_gone["error"])
 
     def test_wait_for_network_idle_clamps_to_tab_deadline_and_preserves_repl_state(self):
         import time
