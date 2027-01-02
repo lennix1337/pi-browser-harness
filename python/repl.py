@@ -382,6 +382,31 @@ class _StreamPayloads:
             self._bytes -= entry[2]
 
 
+def _append_stream_record(stream, record, items_key, dropped_key, payload_key, limit, payloads):
+    items = stream[items_key]
+    items.append(record)
+    while len(items) > limit:
+        payloads.discard(items.popleft())
+        stream[dropped_key] += 1
+    payloads.keep(record, payload_key)
+
+
+def _evict_oldest_streams(entries, limit, items_key, payloads):
+    while len(entries) > limit:
+        for record in entries.pop(next(iter(entries)))[items_key]:
+            payloads.discard(record)
+
+
+def _ensure_sse_stream(entries, rid):
+    return entries.setdefault(rid, {
+        "requestId": rid,
+        "url": "",
+        "status": None,
+        "droppedEvents": 0,
+        "events": deque(),
+    })
+
+
 def apply_websocket_event(entries, event, payloads):
     method, params = event.get("method", ""), event.get("params") or {}
     if method not in WS_EVENTS:
@@ -437,20 +462,14 @@ def apply_websocket_event(entries, event, payloads):
             "payloadData": payload[:STREAM_PAYLOAD_STORE_LIMIT],
             "totalLength": len(payload),
         }
-        entry["frames"].append(frame)
-        while len(entry["frames"]) > WS_FRAME_LIMIT:
-            payloads.discard(entry["frames"].popleft())
-            entry["droppedFrames"] += 1
-        payloads.keep(frame, "payloadData")
+        _append_stream_record(entry, frame, "frames", "droppedFrames", "payloadData", WS_FRAME_LIMIT, payloads)
     elif method == "Network.webSocketFrameError":
         entry["state"] = "error"
         raw_err = params.get("errorMessage")
         entry["errorMessage"] = raw_err if isinstance(raw_err, str) and raw_err else "webSocketFrameError"
     elif method == "Network.webSocketClosed":
         entry["state"] = "closed"
-    while len(entries) > WS_CONNECTION_LIMIT:
-        for frame in entries.pop(next(iter(entries)))["frames"]:
-            payloads.discard(frame)
+    _evict_oldest_streams(entries, WS_CONNECTION_LIMIT, "frames", payloads)
 
 
 def apply_sse_event(entries, event, next_seq_fn, payloads, network_entries=None):
@@ -462,38 +481,20 @@ def apply_sse_event(entries, event, next_seq_fn, payloads, network_entries=None)
         if params.get("type") != "EventSource" and rid not in entries:
             return
         req = params.get("request") or {}
-        stream = entries.setdefault(rid, {
-            "requestId": rid,
-            "url": "",
-            "status": None,
-            "droppedEvents": 0,
-            "events": deque(),
-        })
+        stream = _ensure_sse_stream(entries, rid)
         if isinstance(req.get("url"), str) and req["url"]:
             stream["url"] = req["url"]
     elif method == "Network.responseReceived":
         if params.get("type") != "EventSource" and rid not in entries:
             return
         resp = params.get("response") or {}
-        stream = entries.setdefault(rid, {
-            "requestId": rid,
-            "url": "",
-            "status": None,
-            "droppedEvents": 0,
-            "events": deque(),
-        })
+        stream = _ensure_sse_stream(entries, rid)
         if not stream["url"] and isinstance(resp.get("url"), str) and resp["url"]:
             stream["url"] = resp["url"]
         if "status" in resp:
             stream["status"] = resp.get("status")
     elif method == "Network.eventSourceMessageReceived":
-        stream = entries.setdefault(rid, {
-            "requestId": rid,
-            "url": "",
-            "status": None,
-            "droppedEvents": 0,
-            "events": deque(),
-        })
+        stream = _ensure_sse_stream(entries, rid)
         if network_entries is not None:
             net_entry = network_entries.get(rid)
             if isinstance(net_entry, dict):
@@ -513,16 +514,10 @@ def apply_sse_event(entries, event, next_seq_fn, payloads, network_entries=None)
             "data": data[:STREAM_PAYLOAD_STORE_LIMIT],
             "totalLength": len(data),
         }
-        stream["events"].append(message)
-        while len(stream["events"]) > SSE_EVENT_LIMIT:
-            payloads.discard(stream["events"].popleft())
-            stream["droppedEvents"] += 1
-        payloads.keep(message, "data")
+        _append_stream_record(stream, message, "events", "droppedEvents", "data", SSE_EVENT_LIMIT, payloads)
     else:
         return
-    while len(entries) > SSE_STREAM_LIMIT:
-        for message in entries.pop(next(iter(entries)))["events"]:
-            payloads.discard(message)
+    _evict_oldest_streams(entries, SSE_STREAM_LIMIT, "events", payloads)
 
 
 def _validate_optional_filter_str(value, param_name, helper_name):

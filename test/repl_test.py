@@ -5572,6 +5572,125 @@ class StreamingTraffic(unittest.TestCase):
         self.assertEqual(len(tab.sse_entries), repl.SSE_STREAM_LIMIT)
         self.assertIn(last_sse, tab.sse_entries)
 
+        surviving_ws_frames = [
+            frame
+            for conn in tab.websocket_entries.values()
+            for frame in conn["frames"]
+            if frame["payloadData"]
+        ]
+        surviving_sse_events = [
+            ev
+            for stream in tab.sse_entries.values()
+            for ev in stream["events"]
+            if ev["data"]
+        ]
+        expected_bytes = sum(sys.getsizeof(f["payloadData"]) for f in surviving_ws_frames) + sum(
+            sys.getsizeof(e["data"]) for e in surviving_sse_events
+        )
+        self.assertEqual(len(tab._stream_payloads._records), len(surviving_ws_frames) + len(surviving_sse_events))
+        self.assertEqual(tab._stream_payloads._bytes, expected_bytes)
+
+    def test_stream_payload_accounting_after_trimming_and_eviction(self):
+        harness, router, tab = make_tab(self)
+
+        # Populate WebSocket connections that will be evicted with non-empty frames,
+        # plus a surviving connection that trims frames beyond WS_FRAME_LIMIT.
+        for i in range(repl.WS_CONNECTION_LIMIT + 3):
+            rid = f"ws-{i}"
+            harness.events.append({
+                "method": "Network.webSocketCreated",
+                "session_id": "owned-session",
+                "params": {"requestId": rid, "url": f"wss://x/ws/{i}"},
+            })
+            harness.events.append({
+                "method": "Network.webSocketFrameReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": rid, "timestamp": float(i), "response": {"opcode": 1, "payloadData": f"ws-init-{i}"}},
+            })
+        last_ws = f"ws-{repl.WS_CONNECTION_LIMIT + 2}"
+        for i in range(repl.WS_FRAME_LIMIT + 4):
+            harness.events.append({
+                "method": "Network.webSocketFrameSent",
+                "session_id": "owned-session",
+                "params": {"requestId": last_ws, "timestamp": float(i), "response": {"opcode": 1, "payloadData": f"ws-trim-{i}"}},
+            })
+
+        # Populate SSE streams that will be evicted with non-empty events,
+        # plus a surviving stream that trims events beyond SSE_EVENT_LIMIT.
+        for i in range(repl.SSE_STREAM_LIMIT + 3):
+            rid = f"sse-{i}"
+            harness.events.append({
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {"requestId": rid, "type": "EventSource", "request": {"method": "GET", "url": f"https://x/sse/{i}"}},
+            })
+            harness.events.append({
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": rid, "timestamp": float(i), "eventName": "msg", "eventId": str(i), "data": f"sse-init-{i}"},
+            })
+        last_sse = f"sse-{repl.SSE_STREAM_LIMIT + 2}"
+        for i in range(repl.SSE_EVENT_LIMIT + 5):
+            harness.events.append({
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": last_sse, "timestamp": float(i), "eventName": "msg", "eventId": f"t-{i}", "data": f"sse-trim-{i}"},
+            })
+        router.pump()
+
+        surviving_ws = [
+            frame
+            for conn in tab.websocket_entries.values()
+            for frame in conn["frames"]
+            if frame["payloadData"]
+        ]
+        surviving_sse = [
+            ev
+            for stream in tab.sse_entries.values()
+            for ev in stream["events"]
+            if ev["data"]
+        ]
+        expected_ids = {id(f) for f in surviving_ws} | {id(e) for e in surviving_sse}
+        expected_bytes = sum(sys.getsizeof(f["payloadData"]) for f in surviving_ws) + sum(
+            sys.getsizeof(e["data"]) for e in surviving_sse
+        )
+        self.assertEqual(set(tab._stream_payloads._records), expected_ids)
+        self.assertEqual(len(tab._stream_payloads._records), len(surviving_ws) + len(surviving_sse))
+        self.assertEqual(tab._stream_payloads._bytes, expected_bytes)
+
+        # Verify trimmed records are discarded before payloads.keep enforces STREAM_PAYLOAD_TAB_BYTES.
+        payload_chunk = "x" * 100
+        two_chunk_budget = 2 * sys.getsizeof(payload_chunk)
+        ws_entries = {}
+        payloads = repl._StreamPayloads()
+        with patch.object(repl, "WS_FRAME_LIMIT", 2), patch.object(repl, "STREAM_PAYLOAD_TAB_BYTES", two_chunk_budget):
+            for seq in range(3):
+                repl.apply_websocket_event(
+                    ws_entries,
+                    {
+                        "method": "Network.webSocketFrameReceived",
+                        "params": {"requestId": "ws-budget", "timestamp": float(seq), "response": {"opcode": 1, "payloadData": payload_chunk}},
+                    },
+                    payloads,
+                )
+        kept_frames = list(ws_entries["ws-budget"]["frames"])
+        self.assertEqual(len(kept_frames), 2)
+        self.assertEqual([f["payloadData"] for f in kept_frames], [payload_chunk, payload_chunk])
+        self.assertEqual(payloads._bytes, two_chunk_budget)
+        self.assertEqual(len(payloads._records), 2)
+
+        # Verify unrecognized SSE methods do not create entries or trigger eviction.
+        sse_entries = {f"s-{i}": {"requestId": f"s-{i}", "url": "", "status": None, "droppedEvents": 0, "events": repl.deque()} for i in range(repl.SSE_STREAM_LIMIT + 1)}
+        sse_payloads = repl._StreamPayloads()
+        repl.apply_sse_event(
+            sse_entries,
+            {"method": "Network.loadingFinished", "params": {"requestId": "ignored"}},
+            lambda: 1,
+            sse_payloads,
+        )
+        self.assertNotIn("ignored", sse_entries)
+        self.assertEqual(len(sse_entries), repl.SSE_STREAM_LIMIT + 1)
+
     def test_streaming_helpers_are_read_only_validate_inputs_and_capture_child_iframes(self):
         harness, router, tab = make_tab(self)
         tab.on_child_attached("child-session", "owned-session", "frame-child", "https://iframe.example", 1)
