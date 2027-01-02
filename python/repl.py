@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ax  # noqa: E402  vendored from browser-use 1.0.12, never edited
 from harness_paths import harness_home  # noqa: E402
+from interception import CDP_RESOURCE_TYPES, CDP_RESOURCE_TYPES_BY_LOWER  # noqa: E402
 
 OUTPUT_LIMIT = 1_000_000
 PROGRESS_FLUSH_CHARS = 8192
@@ -542,6 +543,18 @@ def _validate_optional_since(value, helper_name):
 
 
 _UNSET = object()
+CDP_RESOURCE_TYPES_LIST = ", ".join(sorted(CDP_RESOURCE_TYPES))
+
+
+def _normalize_resource_type(value, param_name, helper_name):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not 0 < len(value) <= 512:
+        raise ValueError(f"{helper_name}({param_name}=...) must be a string of 1-512 characters")
+    canonical = CDP_RESOURCE_TYPES_BY_LOWER.get(value.lower())
+    if canonical is None:
+        raise ValueError(f"{helper_name}({param_name}=...) must be a valid CDP resource type; one of: {CDP_RESOURCE_TYPES_LIST}")
+    return canonical
 
 
 def _public_network_entry(entry):
@@ -561,8 +574,7 @@ def _validate_network_wait_args(helper_name, *, url_or_predicate, timeout, metho
             raise ValueError(f"{helper_name}(url_or_predicate=...) must be a string, compiled regex, callable, or None")
     if method is not None and (not isinstance(method, str) or not 0 < len(method) <= 512):
         raise ValueError(f"{helper_name}(method=...) must be a string of 1-512 characters")
-    if resource_type is not None and (not isinstance(resource_type, str) or not 0 < len(resource_type) <= 512):
-        raise ValueError(f"{helper_name}(resource_type=...) must be a string of 1-512 characters")
+    canonical_resource_type = _normalize_resource_type(resource_type, "resource_type", helper_name)
     if action is not None and not callable(action):
         raise ValueError(f"{helper_name}(action=...) must be callable or None")
     if status is not _UNSET and status is not None:
@@ -572,6 +584,7 @@ def _validate_network_wait_args(helper_name, *, url_or_predicate, timeout, metho
         raise ValueError(f"{helper_name}(include_body=...) must be a boolean")
     if max_body is not _UNSET:
         _validate_body_limit(max_body, "max_body", helper_name)
+    return canonical_resource_type
 
 
 def _match_url_or_predicate(url_or_predicate, snapshot):
@@ -596,9 +609,13 @@ def network_filter(criteria):
     unknown = set(criteria) - {"method", "urlContains", "resourceType", "status"}
     if unknown:
         raise ValueError(f"network() takes method, urlContains, resourceType, status; got {sorted(unknown)[0]}")
-    for key in ("method", "urlContains", "resourceType"):
+    for key in ("method", "urlContains"):
         if key in criteria and (not isinstance(criteria[key], str) or not 0 < len(criteria[key]) <= 512):
             raise ValueError(f"network({key}=...) must be a string of 1-512 characters")
+    if "resourceType" in criteria:
+        if criteria["resourceType"] is None:
+            raise ValueError("network(resourceType=...) must be a string of 1-512 characters")
+        criteria["resourceType"] = _normalize_resource_type(criteria["resourceType"], "resourceType", "network")
     status = criteria.get("status")
     if status is not None and (isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599):
         raise ValueError("network(status=...) must be an HTTP status, 100-599")
@@ -3915,7 +3932,7 @@ class Tab:
             return tab._poll_until(check, timeout=timeout, interval=0.05, helper_name="wait_for_network_idle")
 
         def wait_for_request(url_or_predicate=None, timeout=10.0, method=None, resource_type=None, action=None):
-            _validate_network_wait_args(
+            canonical_resource_type = _validate_network_wait_args(
                 "wait_for_request",
                 url_or_predicate=url_or_predicate,
                 timeout=timeout,
@@ -3942,7 +3959,7 @@ class Tab:
                         if rid not in tab._waited_requests
                         and entry.get("_request_seq", 0) > cursor
                         and (not method_upper or entry.get("method", "").upper() == method_upper)
-                        and (not resource_type or entry.get("resourceType") == resource_type)
+                        and (not canonical_resource_type or entry.get("resourceType") == canonical_resource_type)
                     ]
                 for rid, snapshot in candidates:
                     if _match_url_or_predicate(url_or_predicate, snapshot):
@@ -3971,7 +3988,7 @@ class Tab:
             max_body=NETWORK_BODY_DEFAULT_LIMIT,
             action=None,
         ):
-            _validate_network_wait_args(
+            canonical_resource_type = _validate_network_wait_args(
                 "wait_for_response",
                 url_or_predicate=url_or_predicate,
                 timeout=timeout,
@@ -4008,7 +4025,7 @@ class Tab:
                             continue
                         if method_upper and entry.get("method", "").upper() != method_upper:
                             continue
-                        if resource_type and entry.get("resourceType") != resource_type:
+                        if canonical_resource_type and entry.get("resourceType") != canonical_resource_type:
                             continue
                         if status is not None:
                             entry_status = entry.get("status")
@@ -4020,15 +4037,23 @@ class Tab:
                         candidates.append((rid, failed, _public_network_entry(entry)))
                 for rid, failed, snapshot in candidates:
                     if _match_url_or_predicate(url_or_predicate, snapshot):
+                        if failed:
+                            with tab.lock:
+                                tab._waited_responses.add(rid)
+                                if len(tab._waited_responses) > NETWORK_LIMIT * 2:
+                                    tab._waited_responses.intersection_update(tab.network_entries)
+                            target = snapshot.get("url") or rid
+                            raise RuntimeError(f"wait_for_response failed for {target}: {snapshot.get('errorText', 'loadingFailed')}")
+                        if include_body:
+                            try:
+                                snapshot["responseBody"] = network_body(rid, max_chars=max_body)
+                            except RuntimeError as error:
+                                snapshot["responseBody"] = None
+                                snapshot["responseBodyError"] = str(error)
                         with tab.lock:
                             tab._waited_responses.add(rid)
                             if len(tab._waited_responses) > NETWORK_LIMIT * 2:
                                 tab._waited_responses.intersection_update(tab.network_entries)
-                        if failed:
-                            target = snapshot.get("url") or rid
-                            raise RuntimeError(f"wait_for_response failed for {target}: {snapshot.get('errorText', 'loadingFailed')}")
-                        if include_body:
-                            snapshot["responseBody"] = network_body(rid, max_chars=max_body)
                         return snapshot
                 return None
 
@@ -4043,7 +4068,7 @@ class Tab:
         def network(urlContains=None, **criteria):
             if urlContains is not None:
                 criteria["urlContains"] = urlContains
-            network_filter(criteria)
+            criteria = network_filter(criteria)
             tab.router.pump()
             with tab.lock:
                 entries = list(tab.network_entries.values())
@@ -4091,7 +4116,11 @@ class Tab:
             detail["requestHeaders"] = _format_headers(req_headers, redact_sensitive=redact)
             detail["responseHeaders"] = _format_headers(resp_headers, redact_sensitive=redact)
             if include_body:
-                detail["responseBody"] = network_body(request_id, max_chars=max_body)
+                try:
+                    detail["responseBody"] = network_body(request_id, max_chars=max_body)
+                except RuntimeError as error:
+                    detail["responseBody"] = None
+                    detail["responseBodyError"] = str(error)
             return detail
 
         def websockets(urlContains=None, state=None):

@@ -480,7 +480,35 @@ class Network(unittest.TestCase):
 
     def test_network_detail_and_body_validate_inputs_and_handle_cdp_errors(self):
         harness, router, tab = make_tab(self)
-        harness.events = [self.request("owned-session", "r1", "http://x/evicted")]
+        harness.events = [
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {
+                    "requestId": "r1",
+                    "type": "Fetch",
+                    "request": {
+                        "method": "GET",
+                        "url": "http://x/evicted",
+                        "headers": {"Authorization": "Bearer top-secret", "Accept": "application/json"},
+                    },
+                },
+            },
+            {
+                "method": "Network.responseReceived",
+                "session_id": "owned-session",
+                "params": {
+                    "requestId": "r1",
+                    "type": "Fetch",
+                    "response": {
+                        "url": "http://x/evicted",
+                        "status": 200,
+                        "mimeType": "application/json",
+                        "headers": {"Set-Cookie": "sid=secret-cookie", "X-Trace": "trace-1"},
+                    },
+                },
+            },
+        ]
         router.pump()
 
         for expr in [
@@ -502,13 +530,27 @@ class Network(unittest.TestCase):
         harness.fail["Network.getResponseBody"] = "No resource with given identifier found"
         evicted = tab.run("network_body('r1')")
         self.assertEqual(evicted["status"], "error", "CDP body eviction must not mark tab.effect")
+        self.assertFalse(tab.effect)
         self.assertIn("RuntimeError", evicted["error"])
         self.assertIn("r1", evicted["error"])
         self.assertIn("No resource with given identifier found", evicted["error"])
 
-        detail_evicted = tab.run("network_detail('r1', include_body=True)")
-        self.assertEqual(detail_evicted["status"], "error")
-        self.assertIn("RuntimeError", detail_evicted["error"])
+        detail_evicted = tab.run(
+            "d = network_detail('r1', include_body=True)\n"
+            "assert d['requestId'] == 'r1'\n"
+            "assert d['url'] == 'http://x/evicted'\n"
+            "assert d['status'] == 200\n"
+            "assert d['requestHeaders']['Authorization'] == '[redacted]'\n"
+            "assert d['requestHeaders']['Accept'] == 'application/json'\n"
+            "assert d['responseHeaders']['Set-Cookie'] == '[redacted]'\n"
+            "assert d['responseHeaders']['X-Trace'] == 'trace-1'\n"
+            "assert d['responseBody'] is None\n"
+            "assert 'No resource with given identifier found' in d['responseBodyError']\n"
+            "assert 'top-secret' not in d['responseBodyError']\n"
+            "assert 'secret-cookie' not in d['responseBodyError']"
+        )
+        self.assertEqual(detail_evicted["status"], "ok", detail_evicted.get("error"))
+        self.assertFalse(tab.effect)
 
     def response(self, session, rid, url, status=200, kind="Fetch", mime="application/json"):
         return {
@@ -794,6 +836,105 @@ class Network(unittest.TestCase):
 
         tab.deadline = float("inf")
         self.assertEqual(tab.run("saved")["output"], "'still here'\n")
+
+    def test_wait_for_response_returns_partial_metadata_on_body_errors(self):
+        harness, _, tab = make_tab(self)
+        harness.fail["Network.getResponseBody"] = "No resource with given identifier found"
+        cases = [
+            ("r-204", "http://x/api/save", "POST", 204),
+            ("r-304", "http://x/api/etag", "GET", 304),
+            ("r-302", "http://x/api/redirect", "POST", 302),
+            ("r-evicted", "http://x/api/evicted", "GET", 200),
+        ]
+        for rid, url, method, status in cases:
+            with self.subTest(rid=rid, status=status):
+                harness.events = [
+                    self.request("owned-session", rid, url, method),
+                    self.response("owned-session", rid, url, status),
+                    self.finished("owned-session", rid, encoded_length=0),
+                ]
+                res = tab.run(
+                    f"resp = wait_for_response({url!r}, timeout=1.0, method={method!r}, status={status}, include_body=True)\n"
+                    f"assert resp['requestId'] == {rid!r}\n"
+                    f"assert resp['url'] == {url!r}\n"
+                    f"assert resp['status'] == {status}\n"
+                    "assert resp['finished'] is True\n"
+                    "assert resp['responseBody'] is None\n"
+                    "assert 'No resource with given identifier found' in resp['responseBodyError']"
+                )
+                self.assertEqual(res["status"], "ok", res.get("error"))
+                self.assertFalse(tab.effect)
+                self.assertIn(rid, tab._waited_responses)
+
+        # True transport failures (Network.loadingFailed) must still raise RuntimeError immediately even with include_body=True.
+        harness.events = [
+            self.request("owned-session", "r-fail", "http://x/api/fail", "POST"),
+            self.failed("owned-session", "r-fail", "net::ERR_CONNECTION_RESET"),
+        ]
+        failed = tab.run("wait_for_response('/api/fail', timeout=2.0, include_body=True)")
+        self.assertEqual(failed["status"], "error")
+        self.assertFalse(tab.effect)
+        self.assertIn("RuntimeError", failed["error"])
+        self.assertIn("ERR_CONNECTION_RESET", failed["error"])
+
+    def test_network_helpers_normalize_cdp_resource_types_and_reject_invalid_values(self):
+        harness, _, tab = make_tab(self)
+        harness.events = [
+            self.request("owned-session", "r-fetch", "http://x/api/items", "GET", kind="Fetch"),
+            self.response("owned-session", "r-fetch", "http://x/api/items", 200, kind="Fetch"),
+            self.finished("owned-session", "r-fetch", encoded_length=12),
+            self.request("owned-session", "r-xhr", "http://x/api/legacy", "POST", kind="XHR"),
+            self.response("owned-session", "r-xhr", "http://x/api/legacy", 201, kind="XHR"),
+            self.finished("owned-session", "r-xhr", encoded_length=8),
+            self.request("owned-session", "r-doc", "http://x/page", "GET", kind="Document"),
+            self.response("owned-session", "r-doc", "http://x/page", 200, kind="Document"),
+            self.finished("owned-session", "r-doc", encoded_length=100),
+        ]
+        res = tab.run(
+            "assert [e['requestId'] for e in network(resourceType='fetch')] == ['r-fetch']\n"
+            "assert [e['requestId'] for e in network(resourceType='xhr')] == ['r-xhr']\n"
+            "assert [e['requestId'] for e in network(resourceType='dOcUmEnT')] == ['r-doc']\n"
+            "req_fetch = wait_for_request('/api/items', timeout=1.0, resource_type='fEtCh')\n"
+            "assert req_fetch['requestId'] == 'r-fetch'\n"
+            "req_xhr = wait_for_request('/api/legacy', timeout=1.0, resource_type='xhr')\n"
+            "assert req_xhr['requestId'] == 'r-xhr'\n"
+            "resp_fetch = wait_for_response('/api/items', timeout=1.0, resource_type='fetch')\n"
+            "assert resp_fetch['requestId'] == 'r-fetch'\n"
+            "resp_doc = wait_for_response('/page', timeout=1.0, resource_type='document')\n"
+            "assert resp_doc['requestId'] == 'r-doc'"
+        )
+        self.assertEqual(res["status"], "ok", res.get("error"))
+        self.assertFalse(tab.effect)
+
+        # Invalid resource types must raise ValueError immediately before polling, calling CDP, or invoking action.
+        action_called = {"count": 0}
+
+        def should_not_run():
+            action_called["count"] += 1
+
+        tab.namespace["_should_not_run"] = should_not_run
+        invalid_calls = [
+            "network(resourceType='ajax')",
+            "wait_for_request('/api/items', timeout=5.0, resource_type='ajax', action=_should_not_run)",
+            "wait_for_response('/api/items', timeout=5.0, resource_type='ajax', action=_should_not_run)",
+        ]
+        for expr in invalid_calls:
+            with self.subTest(expr=expr):
+                started = time.monotonic()
+                out = tab.run(expr)
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertEqual(out["status"], "error")
+                self.assertIn("ValueError", out["error"])
+                self.assertIn("Fetch", out["error"])
+                self.assertIn("XHR", out["error"])
+                self.assertIn("Document", out["error"])
+                self.assertFalse(tab.effect)
+
+        none_res = tab.run("network(resourceType=None)")
+        self.assertEqual(none_res["status"], "error")
+        self.assertIn("ValueError", none_res["error"])
+        self.assertEqual(action_called["count"], 0)
+        self.assertFalse(any(m.startswith("Network.") for m in harness.methods()))
 
 
 class Output(unittest.TestCase):
