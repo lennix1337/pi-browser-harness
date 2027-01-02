@@ -480,7 +480,35 @@ class Network(unittest.TestCase):
 
     def test_network_detail_and_body_validate_inputs_and_handle_cdp_errors(self):
         harness, router, tab = make_tab(self)
-        harness.events = [self.request("owned-session", "r1", "http://x/evicted")]
+        harness.events = [
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {
+                    "requestId": "r1",
+                    "type": "Fetch",
+                    "request": {
+                        "method": "GET",
+                        "url": "http://x/evicted",
+                        "headers": {"Authorization": "Bearer top-secret", "Accept": "application/json"},
+                    },
+                },
+            },
+            {
+                "method": "Network.responseReceived",
+                "session_id": "owned-session",
+                "params": {
+                    "requestId": "r1",
+                    "type": "Fetch",
+                    "response": {
+                        "url": "http://x/evicted",
+                        "status": 200,
+                        "mimeType": "application/json",
+                        "headers": {"Set-Cookie": "sid=secret-cookie", "X-Trace": "trace-1"},
+                    },
+                },
+            },
+        ]
         router.pump()
 
         for expr in [
@@ -502,13 +530,27 @@ class Network(unittest.TestCase):
         harness.fail["Network.getResponseBody"] = "No resource with given identifier found"
         evicted = tab.run("network_body('r1')")
         self.assertEqual(evicted["status"], "error", "CDP body eviction must not mark tab.effect")
+        self.assertFalse(tab.effect)
         self.assertIn("RuntimeError", evicted["error"])
         self.assertIn("r1", evicted["error"])
         self.assertIn("No resource with given identifier found", evicted["error"])
 
-        detail_evicted = tab.run("network_detail('r1', include_body=True)")
-        self.assertEqual(detail_evicted["status"], "error")
-        self.assertIn("RuntimeError", detail_evicted["error"])
+        detail_evicted = tab.run(
+            "d = network_detail('r1', include_body=True)\n"
+            "assert d['requestId'] == 'r1'\n"
+            "assert d['url'] == 'http://x/evicted'\n"
+            "assert d['status'] == 200\n"
+            "assert d['requestHeaders']['Authorization'] == '[redacted]'\n"
+            "assert d['requestHeaders']['Accept'] == 'application/json'\n"
+            "assert d['responseHeaders']['Set-Cookie'] == '[redacted]'\n"
+            "assert d['responseHeaders']['X-Trace'] == 'trace-1'\n"
+            "assert d['responseBody'] is None\n"
+            "assert 'No resource with given identifier found' in d['responseBodyError']\n"
+            "assert 'top-secret' not in d['responseBodyError']\n"
+            "assert 'secret-cookie' not in d['responseBodyError']"
+        )
+        self.assertEqual(detail_evicted["status"], "ok", detail_evicted.get("error"))
+        self.assertFalse(tab.effect)
 
     def response(self, session, rid, url, status=200, kind="Fetch", mime="application/json"):
         return {
@@ -794,6 +836,155 @@ class Network(unittest.TestCase):
 
         tab.deadline = float("inf")
         self.assertEqual(tab.run("saved")["output"], "'still here'\n")
+
+    def test_wait_helpers_prune_waited_sets_above_limit(self):
+        harness, _, tab = make_tab(self)
+        stale_ids = {f"stale-{i}" for i in range(repl.NETWORK_LIMIT * 2)}
+        tab._waited_requests.update(stale_ids)
+        tab._waited_responses.update(stale_ids)
+        harness.events = [
+            self.request("owned-session", "r-live", "http://x/api/prune", "GET"),
+        ]
+        req = tab.run("r = wait_for_request('/api/prune', timeout=1.0)\nassert r['requestId'] == 'r-live'")
+        self.assertEqual(req["status"], "ok", req.get("error"))
+        self.assertEqual(tab._waited_requests, {"r-live"})
+
+        harness.events = [
+            self.response("owned-session", "r-live", "http://x/api/prune", 200),
+            self.finished("owned-session", "r-live", encoded_length=4),
+        ]
+        resp = tab.run("r = wait_for_response('/api/prune', timeout=1.0, status=200)\nassert r['requestId'] == 'r-live'")
+        self.assertEqual(resp["status"], "ok", resp.get("error"))
+        self.assertEqual(tab._waited_responses, {"r-live"})
+
+    def test_wait_for_response_status_filtering_on_failed_responses(self):
+        harness, _, tab = make_tab(self)
+        harness.events = [
+            self.request("owned-session", "r-fail-500", "http://x/api/fail", "POST"),
+            self.response("owned-session", "r-fail-500", "http://x/api/fail", 500),
+            self.failed("owned-session", "r-fail-500", "net::ERR_INCOMPLETE_CHUNKED_ENCODING"),
+        ]
+        skipped = tab.run("wait_for_response('/api/fail', timeout=0.05, status=200)")
+        self.assertEqual(skipped["status"], "error")
+        self.assertIn("TimeoutError", skipped["error"])
+
+        harness.events = [
+            self.request("owned-session", "r-fail-200", "http://x/api/fail", "POST"),
+            self.response("owned-session", "r-fail-200", "http://x/api/fail", 200),
+            self.failed("owned-session", "r-fail-200", "net::ERR_CONNECTION_RESET"),
+        ]
+        matched_status = tab.run("wait_for_response('/api/fail', timeout=1.0, status=200)")
+        self.assertEqual(matched_status["status"], "error")
+        self.assertIn("RuntimeError", matched_status["error"])
+        self.assertIn("ERR_CONNECTION_RESET", matched_status["error"])
+
+        harness.events = [
+            self.request("owned-session", "r-fail-nostatus", "http://x/api/fail", "POST"),
+            self.failed("owned-session", "r-fail-nostatus", "net::ERR_CONNECTION_REFUSED"),
+        ]
+        matched_no_status = tab.run("wait_for_response('/api/fail', timeout=1.0, status=200)")
+        self.assertEqual(matched_no_status["status"], "error")
+        self.assertIn("RuntimeError", matched_no_status["error"])
+        self.assertIn("ERR_CONNECTION_REFUSED", matched_no_status["error"])
+
+    def test_wait_for_response_returns_partial_metadata_on_body_errors(self):
+        harness, _, tab = make_tab(self)
+        harness.fail["Network.getResponseBody"] = "No resource with given identifier found"
+        cases = [
+            ("r-204", "http://x/api/save", "POST", 204),
+            ("r-304", "http://x/api/etag", "GET", 304),
+            ("r-302", "http://x/api/redirect", "POST", 302),
+            ("r-evicted", "http://x/api/evicted", "GET", 200),
+        ]
+        for rid, url, method, status in cases:
+            with self.subTest(rid=rid, status=status):
+                harness.events = [
+                    self.request("owned-session", rid, url, method),
+                    self.response("owned-session", rid, url, status),
+                    self.finished("owned-session", rid, encoded_length=0),
+                ]
+                res = tab.run(
+                    f"resp = wait_for_response({url!r}, timeout=1.0, method={method!r}, status={status}, include_body=True)\n"
+                    f"assert resp['requestId'] == {rid!r}\n"
+                    f"assert resp['url'] == {url!r}\n"
+                    f"assert resp['status'] == {status}\n"
+                    "assert resp['finished'] is True\n"
+                    "assert resp['responseBody'] is None\n"
+                    "assert 'No resource with given identifier found' in resp['responseBodyError']"
+                )
+                self.assertEqual(res["status"], "ok", res.get("error"))
+                self.assertFalse(tab.effect)
+                self.assertIn(rid, tab._waited_responses)
+
+        # True transport failures (Network.loadingFailed) must still raise RuntimeError immediately even with include_body=True.
+        harness.events = [
+            self.request("owned-session", "r-fail", "http://x/api/fail", "POST"),
+            self.failed("owned-session", "r-fail", "net::ERR_CONNECTION_RESET"),
+        ]
+        failed = tab.run("wait_for_response('/api/fail', timeout=2.0, include_body=True)")
+        self.assertEqual(failed["status"], "error")
+        self.assertFalse(tab.effect)
+        self.assertIn("RuntimeError", failed["error"])
+        self.assertIn("ERR_CONNECTION_RESET", failed["error"])
+
+    def test_network_helpers_normalize_cdp_resource_types_and_reject_invalid_values(self):
+        harness, _, tab = make_tab(self)
+        harness.events = [
+            self.request("owned-session", "r-fetch", "http://x/api/items", "GET", kind="Fetch"),
+            self.response("owned-session", "r-fetch", "http://x/api/items", 200, kind="Fetch"),
+            self.finished("owned-session", "r-fetch", encoded_length=12),
+            self.request("owned-session", "r-xhr", "http://x/api/legacy", "POST", kind="XHR"),
+            self.response("owned-session", "r-xhr", "http://x/api/legacy", 201, kind="XHR"),
+            self.finished("owned-session", "r-xhr", encoded_length=8),
+            self.request("owned-session", "r-doc", "http://x/page", "GET", kind="Document"),
+            self.response("owned-session", "r-doc", "http://x/page", 200, kind="Document"),
+            self.finished("owned-session", "r-doc", encoded_length=100),
+        ]
+        res = tab.run(
+            "assert [e['requestId'] for e in network(resourceType='fetch')] == ['r-fetch']\n"
+            "assert [e['requestId'] for e in network(resourceType='xhr')] == ['r-xhr']\n"
+            "assert [e['requestId'] for e in network(resourceType='dOcUmEnT')] == ['r-doc']\n"
+            "req_fetch = wait_for_request('/api/items', timeout=1.0, resource_type='fEtCh')\n"
+            "assert req_fetch['requestId'] == 'r-fetch'\n"
+            "req_xhr = wait_for_request('/api/legacy', timeout=1.0, resource_type='xhr')\n"
+            "assert req_xhr['requestId'] == 'r-xhr'\n"
+            "resp_fetch = wait_for_response('/api/items', timeout=1.0, resource_type='fetch')\n"
+            "assert resp_fetch['requestId'] == 'r-fetch'\n"
+            "resp_doc = wait_for_response('/page', timeout=1.0, resource_type='document')\n"
+            "assert resp_doc['requestId'] == 'r-doc'"
+        )
+        self.assertEqual(res["status"], "ok", res.get("error"))
+        self.assertFalse(tab.effect)
+
+        # Invalid resource types must raise ValueError immediately before polling, calling CDP, or invoking action.
+        action_called = {"count": 0}
+
+        def should_not_run():
+            action_called["count"] += 1
+
+        tab.namespace["_should_not_run"] = should_not_run
+        invalid_calls = [
+            "network(resourceType='ajax')",
+            "wait_for_request('/api/items', timeout=5.0, resource_type='ajax', action=_should_not_run)",
+            "wait_for_response('/api/items', timeout=5.0, resource_type='ajax', action=_should_not_run)",
+        ]
+        for expr in invalid_calls:
+            with self.subTest(expr=expr):
+                started = time.monotonic()
+                out = tab.run(expr)
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertEqual(out["status"], "error")
+                self.assertIn("ValueError", out["error"])
+                self.assertIn("Fetch", out["error"])
+                self.assertIn("XHR", out["error"])
+                self.assertIn("Document", out["error"])
+                self.assertFalse(tab.effect)
+
+        none_res = tab.run("network(resourceType=None)")
+        self.assertEqual(none_res["status"], "error")
+        self.assertIn("ValueError", none_res["error"])
+        self.assertEqual(action_called["count"], 0)
+        self.assertFalse(any(m.startswith("Network.") for m in harness.methods()))
 
 
 class Output(unittest.TestCase):
@@ -4788,6 +4979,110 @@ class StateCaptureConcurrency(unittest.TestCase):
         self.assertIn("--- frame https://late.test/ ---", res["output"])
         self.assertIn('button "LateBtn"', res["output"])
 
+    def test_tab_ax_helpers_capture_parity_and_cancellation(self):
+        harness, router, tab = self._make_real_ax_tab()
+        self._attach_ready_child(router, tab, "child-0", "frame-0", "https://child-0.test/")
+
+        def make_nodes(label, backend_id):
+            return [
+                {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
+                {"nodeId": "2", "role": {"value": "button"}, "name": {"value": label}, "backendDOMNodeId": backend_id},
+            ]
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Page.getFrameTree":
+                if session_id == "owned-session":
+                    return {
+                        "frameTree": {
+                            "frame": {"id": "owned-target", "url": "https://capture.test/"},
+                            "childFrames": [
+                                {"frame": {"id": "same-proc-sub", "url": "https://same-proc.test/"}, "childFrames": []},
+                                {"frame": {"id": "late-frame", "url": "https://late.test/"}, "childFrames": []},
+                            ],
+                        }
+                    }
+                if session_id == "child-0":
+                    return {
+                        "frameTree": {
+                            "frame": {"id": "frame-0", "url": "https://child-0.test/"},
+                            "childFrames": [
+                                {"frame": {"id": "child-sub-0", "url": "https://child-sub-0.test/"}, "childFrames": []},
+                            ],
+                        }
+                    }
+                if session_id == "child-late":
+                    return {"frameTree": {"frame": {"id": "late-frame", "url": "https://late.test/"}, "childFrames": []}}
+            if method == "Accessibility.getFullAXTree":
+                fid = params.get("frameId")
+                if session_id == "owned-session" and fid is None:
+                    return {"nodes": make_nodes("MainBtn", 1)}
+                if session_id == "owned-session" and fid == "same-proc-sub":
+                    return {"nodes": make_nodes("SameProcBtn", 2)}
+                if session_id == "owned-session" and fid == "late-frame":
+                    raise RuntimeError("frame is cross-origin")
+                if session_id == "child-0" and fid is None:
+                    return {"nodes": make_nodes("ChildBtn", 3)}
+                if session_id == "child-0" and fid == "child-sub-0":
+                    return {"nodes": make_nodes("ChildSubBtn", 4)}
+                if session_id == "child-late" and fid is None:
+                    return {"nodes": make_nodes("LateBtn", 5)}
+            if method == "Target.attachToTarget":
+                return {"sessionId": "child-late"}
+            if method == "Target.getTargets":
+                return {"targetInfos": []}
+            if method == "Runtime.evaluate":
+                if "createTreeWalker" in params.get("expression", ""):
+                    return {"result": {"value": "childbtn latebtn"}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            frames = tab.ax._capture()
+
+        self.assertEqual(
+            [(f["url"], f["session_id"]) for f in frames],
+            [
+                ("", None),
+                ("https://same-proc.test/", None),
+                ("https://child-0.test/", "child-0"),
+                ("https://child-sub-0.test/", "child-0"),
+                ("https://late.test/", "child-late"),
+            ],
+        )
+
+        # BaseException during _capture() cancels all submitted pending futures.
+        cancel_harness, cancel_router, cancel_tab = self._make_real_ax_tab()
+        self._attach_ready_child(cancel_router, cancel_tab, "child-0", "frame-0", "https://child-0.test/")
+
+        submitted = []
+        cancelled = []
+        orig_submit = cancel_tab.ax._pool.submit
+
+        def tracking_submit(*args, **kwargs):
+            fut = orig_submit(*args, **kwargs)
+            orig_cancel = fut.cancel
+
+            def record_cancel():
+                cancelled.append(fut)
+                return orig_cancel()
+
+            fut.cancel = record_cancel
+            submitted.append(fut)
+            return fut
+
+        def failing_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Accessibility.getFullAXTree" and session_id == "owned-session":
+                raise RuntimeError("fatal capture error")
+            time.sleep(0.05)
+            return {"nodes": [], "frameTree": {"frame": {"id": "f", "url": ""}, "childFrames": []}}
+
+        with patch.object(cancel_harness.helpers, "cdp", failing_cdp), patch.object(cancel_tab.ax._pool, "submit", side_effect=tracking_submit):
+            with self.assertRaisesRegex(RuntimeError, "fatal capture error"):
+                cancel_tab.ax._capture()
+
+        self.assertGreaterEqual(len(submitted), 5)
+        for fut in submitted:
+            self.assertIn(fut, cancelled)
+
 
 class ScrollHelper(unittest.TestCase):
     def _make_real_ax_tab(self):
@@ -5384,13 +5679,18 @@ class StreamingTraffic(unittest.TestCase):
             "assert websockets()[0]['state'] == 'open'\n"
             "f_all = websocket_frames('ws-1')\n"
             "assert 'requestHeaders' not in f_all and 'responseHeaders' not in f_all\n"
+            "assert f_all['sentCount'] == 1 and f_all['receivedCount'] == 2\n"
+            "assert f_all['hasMore'] is False and f_all['totalMatched'] == 3\n"
             "assert [f['seq'] for f in f_all['frames']] == [1, 2, 3]\n"
             "assert f_all['frames'][0]['direction'] == 'sent' and f_all['frames'][0]['opcode'] == 1\n"
             "assert f_all['frames'][2]['direction'] == 'received' and f_all['frames'][2]['opcode'] == 2 and f_all['frames'][2]['payloadData'] == '/+8A'\n"
             "f_recv = websocket_frames('ws-1', direction='received', since=1, limit=1, max_payload=4)\n"
             "assert len(f_recv['frames']) == 1\n"
-            "assert f_recv['frames'][0] == {'seq': 2, 'direction': 'received', 'opcode': 1, 'timestamp': 10.3, 'payloadData': '0123', 'truncated': True, 'totalLength': 10}\n"
+            "assert f_recv['hasMore'] is True and f_recv['totalMatched'] == 2\n"
+            "assert f_recv['sentCount'] == 1 and f_recv['receivedCount'] == 2\n"
+            "assert f_recv['frames'][0] == {'seq': 2, 'direction': 'received', 'opcode': 1, 'timestamp': 10.3, 'payloadData': '0123', 'truncated': True, 'evicted': False, 'totalLength': 10}\n"
             "f_next = websocket_frames('ws-1', direction='received', since=2)\n"
+            "assert f_next['hasMore'] is False and f_next['totalMatched'] == 1\n"
             "assert [f['seq'] for f in f_next['frames']] == [3]\n"
             "hs_redacted = websocket_frames('ws-1', include_handshake=True)\n"
             "assert hs_redacted['requestHeaders']['Authorization'] == '[redacted]'\n"
@@ -5410,6 +5710,12 @@ class StreamingTraffic(unittest.TestCase):
             "assert hs_raw['responseHeaders']['Set-Cookie'] == 'ws=1; HttpOnly'"
         )
         self.assertEqual(res["status"], "ok", res.get("error"))
+        self.assertIn("[websocket_frames] warning: output truncated (returned=1, totalMatched=2, limit=1)", res["output"])
+
+        # No warning when result fits within limit
+        no_warn = tab.run("f = websocket_frames('ws-1', limit=10)\nassert f['hasMore'] is False and f['totalMatched'] == 3")
+        self.assertEqual(no_warn["status"], "ok", no_warn.get("error"))
+        self.assertNotIn("[websocket_frames] warning:", no_warn["output"])
 
         # Error transition
         harness.events.append({
@@ -5494,12 +5800,31 @@ class StreamingTraffic(unittest.TestCase):
             "assert sse_events(request_id='sse-1')[0]['data'] == 'Hello world'\n"
             "by_url = sse_events(urlContains='/api/stream', event_name='delta', since=1, max_data=4)\n"
             "assert len(by_url) == 1\n"
-            "assert by_url[0] == {'requestId': 'sse-1', 'url': 'https://ai.example/api/stream', 'status': 200, 'seq': 3, 'eventName': 'delta', 'eventId': 'e2', 'timestamp': 2.0, 'data': '0123', 'truncated': True, 'totalLength': 10, 'droppedEvents': 0}\n"
+            "assert by_url[0] == {'requestId': 'sse-1', 'url': 'https://ai.example/api/stream', 'state': 'open', 'status': 200, 'seq': 3, 'eventName': 'delta', 'eventId': 'e2', 'timestamp': 2.0, 'data': '0123', 'truncated': True, 'evicted': False, 'totalLength': 10, 'droppedEvents': 0, 'errorMessage': None}\n"
             "by_limit = sse_events(limit=2)\n"
-            "assert [e['seq'] for e in by_limit] == [1, 2]\n"
-            "assert sse_events(request_id='missing') == []"
+            "assert isinstance(by_limit, list) and [e['seq'] for e in by_limit] == [1, 2]\n"
+            "meta = sse_events(limit=2, include_meta=True)\n"
+            "assert isinstance(meta, dict)\n"
+            "assert [e['seq'] for e in meta['events']] == [1, 2]\n"
+            "assert meta['hasMore'] is True and meta['totalMatched'] == 3\n"
+            "assert len(meta['streams']) == 2\n"
+            "assert meta['streams'][0] == {'requestId': 'sse-1', 'url': 'https://ai.example/api/stream', 'state': 'open', 'status': 200, 'eventCount': 2, 'droppedEvents': 0, 'errorMessage': None}\n"
+            "meta['streams'][0]['state'] = 'mutated'\n"
+            "assert sse_events(request_id='sse-1', include_meta=True)['streams'][0]['state'] == 'open'"
         )
         self.assertEqual(res["status"], "ok", res.get("error"))
+        self.assertIn("[sse_events] warning: output truncated (returned=2, totalMatched=3, limit=2)", res["output"])
+
+        # No warning when all matched events fit within limit
+        no_warn = tab.run("m = sse_events(limit=10, include_meta=True)\nassert m['hasMore'] is False and m['totalMatched'] == 3")
+        self.assertEqual(no_warn["status"], "ok", no_warn.get("error"))
+        self.assertNotIn("[sse_events] warning:", no_warn["output"])
+
+        # Explicit unknown request_id raises ValueError
+        missing = tab.run("sse_events(request_id='missing')")
+        self.assertEqual(missing["status"], "error")
+        self.assertIn("ValueError", missing["error"])
+        self.assertIn("Unknown SSE requestId", missing["error"])
 
     def test_streaming_ring_buffers_and_http_eviction_isolation(self):
         harness, router, tab = make_tab(self)
@@ -5572,6 +5897,125 @@ class StreamingTraffic(unittest.TestCase):
         self.assertEqual(len(tab.sse_entries), repl.SSE_STREAM_LIMIT)
         self.assertIn(last_sse, tab.sse_entries)
 
+        surviving_ws_frames = [
+            frame
+            for conn in tab.websocket_entries.values()
+            for frame in conn["frames"]
+            if frame["payloadData"]
+        ]
+        surviving_sse_events = [
+            ev
+            for stream in tab.sse_entries.values()
+            for ev in stream["events"]
+            if ev["data"]
+        ]
+        expected_bytes = sum(sys.getsizeof(f["payloadData"]) for f in surviving_ws_frames) + sum(
+            sys.getsizeof(e["data"]) for e in surviving_sse_events
+        )
+        self.assertEqual(len(tab._stream_payloads._records), len(surviving_ws_frames) + len(surviving_sse_events))
+        self.assertEqual(tab._stream_payloads._bytes, expected_bytes)
+
+    def test_stream_payload_accounting_after_trimming_and_eviction(self):
+        harness, router, tab = make_tab(self)
+
+        # Populate WebSocket connections that will be evicted with non-empty frames,
+        # plus a surviving connection that trims frames beyond WS_FRAME_LIMIT.
+        for i in range(repl.WS_CONNECTION_LIMIT + 3):
+            rid = f"ws-{i}"
+            harness.events.append({
+                "method": "Network.webSocketCreated",
+                "session_id": "owned-session",
+                "params": {"requestId": rid, "url": f"wss://x/ws/{i}"},
+            })
+            harness.events.append({
+                "method": "Network.webSocketFrameReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": rid, "timestamp": float(i), "response": {"opcode": 1, "payloadData": f"ws-init-{i}"}},
+            })
+        last_ws = f"ws-{repl.WS_CONNECTION_LIMIT + 2}"
+        for i in range(repl.WS_FRAME_LIMIT + 4):
+            harness.events.append({
+                "method": "Network.webSocketFrameSent",
+                "session_id": "owned-session",
+                "params": {"requestId": last_ws, "timestamp": float(i), "response": {"opcode": 1, "payloadData": f"ws-trim-{i}"}},
+            })
+
+        # Populate SSE streams that will be evicted with non-empty events,
+        # plus a surviving stream that trims events beyond SSE_EVENT_LIMIT.
+        for i in range(repl.SSE_STREAM_LIMIT + 3):
+            rid = f"sse-{i}"
+            harness.events.append({
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {"requestId": rid, "type": "EventSource", "request": {"method": "GET", "url": f"https://x/sse/{i}"}},
+            })
+            harness.events.append({
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": rid, "timestamp": float(i), "eventName": "msg", "eventId": str(i), "data": f"sse-init-{i}"},
+            })
+        last_sse = f"sse-{repl.SSE_STREAM_LIMIT + 2}"
+        for i in range(repl.SSE_EVENT_LIMIT + 5):
+            harness.events.append({
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": last_sse, "timestamp": float(i), "eventName": "msg", "eventId": f"t-{i}", "data": f"sse-trim-{i}"},
+            })
+        router.pump()
+
+        surviving_ws = [
+            frame
+            for conn in tab.websocket_entries.values()
+            for frame in conn["frames"]
+            if frame["payloadData"]
+        ]
+        surviving_sse = [
+            ev
+            for stream in tab.sse_entries.values()
+            for ev in stream["events"]
+            if ev["data"]
+        ]
+        expected_ids = {id(f) for f in surviving_ws} | {id(e) for e in surviving_sse}
+        expected_bytes = sum(sys.getsizeof(f["payloadData"]) for f in surviving_ws) + sum(
+            sys.getsizeof(e["data"]) for e in surviving_sse
+        )
+        self.assertEqual(set(tab._stream_payloads._records), expected_ids)
+        self.assertEqual(len(tab._stream_payloads._records), len(surviving_ws) + len(surviving_sse))
+        self.assertEqual(tab._stream_payloads._bytes, expected_bytes)
+
+        # Verify trimmed records are discarded before payloads.keep enforces STREAM_PAYLOAD_TAB_BYTES.
+        payload_chunk = "x" * 100
+        two_chunk_budget = 2 * sys.getsizeof(payload_chunk)
+        ws_entries = {}
+        payloads = repl._StreamPayloads()
+        with patch.object(repl, "WS_FRAME_LIMIT", 2), patch.object(repl, "STREAM_PAYLOAD_TAB_BYTES", two_chunk_budget):
+            for seq in range(3):
+                repl.apply_websocket_event(
+                    ws_entries,
+                    {
+                        "method": "Network.webSocketFrameReceived",
+                        "params": {"requestId": "ws-budget", "timestamp": float(seq), "response": {"opcode": 1, "payloadData": payload_chunk}},
+                    },
+                    payloads,
+                )
+        kept_frames = list(ws_entries["ws-budget"]["frames"])
+        self.assertEqual(len(kept_frames), 2)
+        self.assertEqual([f["payloadData"] for f in kept_frames], [payload_chunk, payload_chunk])
+        self.assertEqual(payloads._bytes, two_chunk_budget)
+        self.assertEqual(len(payloads._records), 2)
+
+        # Verify unrecognized SSE methods do not create entries or trigger eviction.
+        sse_entries = {f"s-{i}": {"requestId": f"s-{i}", "url": "", "status": None, "droppedEvents": 0, "events": repl.deque()} for i in range(repl.SSE_STREAM_LIMIT + 1)}
+        sse_payloads = repl._StreamPayloads()
+        repl.apply_sse_event(
+            sse_entries,
+            {"method": "Network.loadingFinished", "params": {"requestId": "ignored"}},
+            lambda: 1,
+            sse_payloads,
+        )
+        self.assertNotIn("ignored", sse_entries)
+        self.assertEqual(len(sse_entries), repl.SSE_STREAM_LIMIT + 1)
+
     def test_streaming_helpers_are_read_only_validate_inputs_and_capture_child_iframes(self):
         harness, router, tab = make_tab(self)
         tab.on_child_attached("child-session", "owned-session", "frame-child", "https://iframe.example", 1)
@@ -5612,6 +6056,8 @@ class StreamingTraffic(unittest.TestCase):
             "assert websocket_frames('ws-child')['frames'][0]['payloadData'] == 'from-iframe'\n"
             "ev = sse_events(urlContains='iframe.example')\n"
             "assert len(ev) == 1 and ev[0]['data'] == 'iframe-sse'\n"
+            "meta = sse_events(urlContains='iframe.example', include_meta=True)\n"
+            "assert meta['totalMatched'] == 1 and meta['hasMore'] is False and len(meta['streams']) == 1\n"
             "1/0"
         )
         self.assertEqual(ro["status"], "error", "streaming helpers are read-only and must not set tab.effect")
@@ -5634,6 +6080,7 @@ class StreamingTraffic(unittest.TestCase):
             "websocket_frames('ws-main', max_payload=False)",
             "sse_events(request_id='')",
             "sse_events(request_id=42)",
+            "sse_events(request_id='missing')",
             "sse_events(urlContains='')",
             "sse_events(event_name='')",
             "sse_events(limit=0)",
@@ -5642,6 +6089,8 @@ class StreamingTraffic(unittest.TestCase):
             "sse_events(since=False)",
             "sse_events(max_data=0)",
             "sse_events(max_data=True)",
+            "sse_events(include_meta='yes')",
+            "sse_events(include_meta=1)",
         ]
         for expr in invalid_exprs:
             with self.subTest(expr=expr):
@@ -5684,6 +6133,160 @@ class StreamingTraffic(unittest.TestCase):
         self.assertEqual(tab.last_net, baseline_last_net)
         self.assertEqual(tab.inflight, {})
         self.assertGreaterEqual(counter[0], 1)
+
+    def test_stream_payload_eviction_sets_evicted_and_not_truncated(self):
+        harness, router, tab = make_tab(self)
+        # Budget fits ~1 payload of 400 chars (sys.getsizeof("a" * 400) ~ 449 bytes) but not 2
+        with patch.object(repl, "STREAM_PAYLOAD_TAB_BYTES", 600):
+            harness.events = [
+                {
+                    "method": "Network.webSocketCreated",
+                    "session_id": "owned-session",
+                    "params": {"requestId": "ws-evict", "url": "wss://x/ws"},
+                },
+                {
+                    "method": "Network.webSocketFrameReceived",
+                    "session_id": "owned-session",
+                    "params": {"requestId": "ws-evict", "timestamp": 1.0, "response": {"opcode": 1, "payloadData": "W" * 400}},
+                },
+                {
+                    "method": "Network.requestWillBeSent",
+                    "session_id": "owned-session",
+                    "params": {"requestId": "sse-evict", "type": "EventSource", "request": {"method": "GET", "url": "https://x/sse"}},
+                },
+                {
+                    "method": "Network.eventSourceMessageReceived",
+                    "session_id": "owned-session",
+                    "params": {"requestId": "sse-evict", "timestamp": 2.0, "eventName": "msg", "eventId": "1", "data": "S" * 400},
+                },
+                {
+                    "method": "Network.webSocketFrameSent",
+                    "session_id": "owned-session",
+                    "params": {"requestId": "ws-evict", "timestamp": 3.0, "response": {"opcode": 1, "payloadData": "N" * 400}},
+                },
+            ]
+            router.pump()
+
+            res = tab.run(
+                "wf = websocket_frames('ws-evict', max_payload=100)\n"
+                "assert len(wf['frames']) == 2\n"
+                "old_ws, new_ws = wf['frames']\n"
+                "assert old_ws['evicted'] is True and old_ws['truncated'] is False\n"
+                "assert old_ws['payloadData'] == '' and old_ws['totalLength'] == 400\n"
+                "assert new_ws['evicted'] is False and new_ws['truncated'] is True\n"
+                "assert new_ws['payloadData'] == 'N' * 100 and new_ws['totalLength'] == 400\n"
+                "wf_full = websocket_frames('ws-evict', max_payload=1000)\n"
+                "assert wf_full['frames'][1]['evicted'] is False and wf_full['frames'][1]['truncated'] is False\n"
+                "assert wf_full['frames'][1]['payloadData'] == 'N' * 400\n"
+                "se = sse_events(request_id='sse-evict', max_data=100)\n"
+                "assert len(se) == 1\n"
+                "assert se[0]['evicted'] is True and se[0]['truncated'] is False\n"
+                "assert se[0]['data'] == '' and se[0]['totalLength'] == 400"
+            )
+            self.assertEqual(res["status"], "ok", res.get("error"))
+
+            # Push a new SSE event to verify retained vs clipped SSE payload
+            harness.events.append({
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-evict", "timestamp": 4.0, "eventName": "msg", "eventId": "2", "data": "Z" * 400},
+            })
+            res2 = tab.run(
+                "se_clipped = sse_events(request_id='sse-evict', max_data=50)\n"
+                "assert se_clipped[1]['evicted'] is False and se_clipped[1]['truncated'] is True\n"
+                "assert se_clipped[1]['data'] == 'Z' * 50 and se_clipped[1]['totalLength'] == 400\n"
+                "se_full = sse_events(request_id='sse-evict', max_data=1000)\n"
+                "assert se_full[1]['evicted'] is False and se_full[1]['truncated'] is False\n"
+                "assert se_full[1]['data'] == 'Z' * 400"
+            )
+            self.assertEqual(res2["status"], "ok", res2.get("error"))
+
+    def test_sse_lifecycle_loading_finished_and_loading_failed(self):
+        harness, router, tab = make_tab(self)
+        harness.events = [
+            # Non-EventSource requests must not create SSE entries on finish or fail
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {"requestId": "http-1", "type": "Fetch", "request": {"method": "GET", "url": "https://x/api"}},
+            },
+            {
+                "method": "Network.loadingFinished",
+                "session_id": "owned-session",
+                "params": {"requestId": "http-1", "timestamp": 1.0, "encodedDataLength": 12},
+            },
+            {
+                "method": "Network.loadingFailed",
+                "session_id": "owned-session",
+                "params": {"requestId": "http-2", "type": "Fetch", "timestamp": 1.1, "errorText": "net::ERR_FAILED"},
+            },
+            # SSE stream 1: receives a message, then closes cleanly via loadingFinished
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-close", "type": "EventSource", "request": {"method": "GET", "url": "https://x/sse/close"}},
+            },
+            {
+                "method": "Network.responseReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-close", "type": "EventSource", "response": {"url": "https://x/sse/close", "status": 200}},
+            },
+            {
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-close", "timestamp": 2.0, "eventName": "done", "eventId": "1", "data": "bye"},
+            },
+            {
+                "method": "Network.loadingFinished",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-close", "timestamp": 2.5, "encodedDataLength": 42},
+            },
+            # SSE stream 2: receives a message, then fails via loadingFailed
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-err", "type": "EventSource", "request": {"method": "GET", "url": "https://x/sse/err"}},
+            },
+            {
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-err", "timestamp": 3.0, "eventName": "delta", "eventId": "2", "data": "partial"},
+            },
+            {
+                "method": "Network.loadingFailed",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-err", "type": "EventSource", "timestamp": 3.5, "errorText": "net::ERR_CONNECTION_RESET"},
+            },
+            # SSE stream 3: fails before any message (canceled with empty errorText)
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-early-fail", "type": "EventSource", "request": {"method": "GET", "url": "https://x/sse/early"}},
+            },
+            {
+                "method": "Network.loadingFailed",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-early-fail", "type": "EventSource", "timestamp": 4.0, "errorText": "", "canceled": True},
+            },
+        ]
+        router.pump()
+
+        res = tab.run(
+            "meta = sse_events(include_meta=True)\n"
+            "by_id = {s['requestId']: s for s in meta['streams']}\n"
+            "assert set(by_id) == {'sse-close', 'sse-err', 'sse-early-fail'}\n"
+            "assert by_id['sse-close'] == {'requestId': 'sse-close', 'url': 'https://x/sse/close', 'state': 'closed', 'status': 200, 'eventCount': 1, 'droppedEvents': 0, 'errorMessage': None}\n"
+            "assert by_id['sse-err'] == {'requestId': 'sse-err', 'url': 'https://x/sse/err', 'state': 'error', 'status': None, 'eventCount': 1, 'droppedEvents': 0, 'errorMessage': 'net::ERR_CONNECTION_RESET'}\n"
+            "assert by_id['sse-early-fail'] == {'requestId': 'sse-early-fail', 'url': 'https://x/sse/early', 'state': 'error', 'status': None, 'eventCount': 0, 'droppedEvents': 0, 'errorMessage': 'canceled'}\n"
+            "close_evs = sse_events(request_id='sse-close')\n"
+            "assert len(close_evs) == 1 and close_evs[0]['state'] == 'closed' and close_evs[0]['errorMessage'] is None\n"
+            "err_evs = sse_events(request_id='sse-err')\n"
+            "assert len(err_evs) == 1 and err_evs[0]['state'] == 'error' and err_evs[0]['errorMessage'] == 'net::ERR_CONNECTION_RESET'\n"
+            "early = sse_events(request_id='sse-early-fail', include_meta=True)\n"
+            "assert early['events'] == [] and early['totalMatched'] == 0 and early['hasMore'] is False\n"
+            "assert early['streams'][0]['state'] == 'error' and early['streams'][0]['errorMessage'] == 'canceled'"
+        )
+        self.assertEqual(res["status"], "ok", res.get("error"))
 
 
 if __name__ == "__main__":

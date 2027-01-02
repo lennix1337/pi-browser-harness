@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ax  # noqa: E402  vendored from browser-use 1.0.12, never edited
 from harness_paths import harness_home  # noqa: E402
+from interception import CDP_RESOURCE_TYPES, CDP_RESOURCE_TYPES_BY_LOWER  # noqa: E402
 
 OUTPUT_LIMIT = 1_000_000
 PROGRESS_FLUSH_CHARS = 8192
@@ -374,12 +375,28 @@ class _StreamPayloads:
         while self._bytes > STREAM_PAYLOAD_TAB_BYTES:
             _, (old, field, size) = self._records.popitem(last=False)
             old[field] = ""
+            old["evicted"] = True
             self._bytes -= size
 
     def discard(self, record):
         entry = self._records.pop(id(record), None)
         if entry is not None:
             self._bytes -= entry[2]
+
+
+def _append_stream_record(stream, record, items_key, dropped_key, payload_key, limit, payloads):
+    items = stream[items_key]
+    items.append(record)
+    while len(items) > limit:
+        payloads.discard(items.popleft())
+        stream[dropped_key] += 1
+    payloads.keep(record, payload_key)
+
+
+def _evict_oldest_streams(entries, limit, items_key, payloads):
+    while len(entries) > limit:
+        for record in entries.pop(next(iter(entries)))[items_key]:
+            payloads.discard(record)
 
 
 def apply_websocket_event(entries, event, payloads):
@@ -436,21 +453,38 @@ def apply_websocket_event(entries, event, payloads):
             "timestamp": params.get("timestamp"),
             "payloadData": payload[:STREAM_PAYLOAD_STORE_LIMIT],
             "totalLength": len(payload),
+            "evicted": False,
         }
-        entry["frames"].append(frame)
-        while len(entry["frames"]) > WS_FRAME_LIMIT:
-            payloads.discard(entry["frames"].popleft())
-            entry["droppedFrames"] += 1
-        payloads.keep(frame, "payloadData")
+        _append_stream_record(entry, frame, "frames", "droppedFrames", "payloadData", WS_FRAME_LIMIT, payloads)
     elif method == "Network.webSocketFrameError":
         entry["state"] = "error"
         raw_err = params.get("errorMessage")
         entry["errorMessage"] = raw_err if isinstance(raw_err, str) and raw_err else "webSocketFrameError"
     elif method == "Network.webSocketClosed":
         entry["state"] = "closed"
-    while len(entries) > WS_CONNECTION_LIMIT:
-        for frame in entries.pop(next(iter(entries)))["frames"]:
-            payloads.discard(frame)
+    _evict_oldest_streams(entries, WS_CONNECTION_LIMIT, "frames", payloads)
+
+
+def _ensure_sse_stream(entries, rid):
+    return entries.setdefault(rid, {
+        "requestId": rid,
+        "url": "",
+        "state": "open",
+        "status": None,
+        "droppedEvents": 0,
+        "errorMessage": None,
+        "events": deque(),
+    })
+
+
+def _enrich_sse_stream(stream, rid, network_entries):
+    if network_entries is not None:
+        net_entry = network_entries.get(rid)
+        if isinstance(net_entry, dict):
+            if not stream["url"] and isinstance(net_entry.get("url"), str):
+                stream["url"] = net_entry["url"]
+            if stream["status"] is None and net_entry.get("status") is not None:
+                stream["status"] = net_entry["status"]
 
 
 def apply_sse_event(entries, event, next_seq_fn, payloads, network_entries=None):
@@ -462,45 +496,21 @@ def apply_sse_event(entries, event, next_seq_fn, payloads, network_entries=None)
         if params.get("type") != "EventSource" and rid not in entries:
             return
         req = params.get("request") or {}
-        stream = entries.setdefault(rid, {
-            "requestId": rid,
-            "url": "",
-            "status": None,
-            "droppedEvents": 0,
-            "events": deque(),
-        })
+        stream = _ensure_sse_stream(entries, rid)
         if isinstance(req.get("url"), str) and req["url"]:
             stream["url"] = req["url"]
     elif method == "Network.responseReceived":
         if params.get("type") != "EventSource" and rid not in entries:
             return
         resp = params.get("response") or {}
-        stream = entries.setdefault(rid, {
-            "requestId": rid,
-            "url": "",
-            "status": None,
-            "droppedEvents": 0,
-            "events": deque(),
-        })
+        stream = _ensure_sse_stream(entries, rid)
         if not stream["url"] and isinstance(resp.get("url"), str) and resp["url"]:
             stream["url"] = resp["url"]
         if "status" in resp:
             stream["status"] = resp.get("status")
     elif method == "Network.eventSourceMessageReceived":
-        stream = entries.setdefault(rid, {
-            "requestId": rid,
-            "url": "",
-            "status": None,
-            "droppedEvents": 0,
-            "events": deque(),
-        })
-        if network_entries is not None:
-            net_entry = network_entries.get(rid)
-            if isinstance(net_entry, dict):
-                if not stream["url"] and isinstance(net_entry.get("url"), str):
-                    stream["url"] = net_entry["url"]
-                if stream["status"] is None and net_entry.get("status") is not None:
-                    stream["status"] = net_entry["status"]
+        stream = _ensure_sse_stream(entries, rid)
+        _enrich_sse_stream(stream, rid, network_entries)
         raw_data = params.get("data")
         data = raw_data if isinstance(raw_data, str) else ""
         event_name = params.get("eventName")
@@ -512,17 +522,29 @@ def apply_sse_event(entries, event, next_seq_fn, payloads, network_entries=None)
             "timestamp": params.get("timestamp"),
             "data": data[:STREAM_PAYLOAD_STORE_LIMIT],
             "totalLength": len(data),
+            "evicted": False,
         }
-        stream["events"].append(message)
-        while len(stream["events"]) > SSE_EVENT_LIMIT:
-            payloads.discard(stream["events"].popleft())
-            stream["droppedEvents"] += 1
-        payloads.keep(message, "data")
+        _append_stream_record(stream, message, "events", "droppedEvents", "data", SSE_EVENT_LIMIT, payloads)
+    elif method == "Network.loadingFinished":
+        if rid not in entries:
+            return
+        entries[rid]["state"] = "closed"
+    elif method == "Network.loadingFailed":
+        if params.get("type") != "EventSource" and rid not in entries:
+            return
+        stream = _ensure_sse_stream(entries, rid)
+        _enrich_sse_stream(stream, rid, network_entries)
+        stream["state"] = "error"
+        raw_err = params.get("errorText")
+        if isinstance(raw_err, str) and raw_err:
+            stream["errorMessage"] = raw_err
+        elif params.get("canceled"):
+            stream["errorMessage"] = "canceled"
+        else:
+            stream["errorMessage"] = "loadingFailed"
     else:
         return
-    while len(entries) > SSE_STREAM_LIMIT:
-        for message in entries.pop(next(iter(entries)))["events"]:
-            payloads.discard(message)
+    _evict_oldest_streams(entries, SSE_STREAM_LIMIT, "events", payloads)
 
 
 def _validate_optional_filter_str(value, param_name, helper_name):
@@ -542,6 +564,18 @@ def _validate_optional_since(value, helper_name):
 
 
 _UNSET = object()
+CDP_RESOURCE_TYPES_LIST = ", ".join(sorted(CDP_RESOURCE_TYPES))
+
+
+def _normalize_resource_type(value, param_name, helper_name):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not 0 < len(value) <= 512:
+        raise ValueError(f"{helper_name}({param_name}=...) must be a string of 1-512 characters")
+    canonical = CDP_RESOURCE_TYPES_BY_LOWER.get(value.lower())
+    if canonical is None:
+        raise ValueError(f"{helper_name}({param_name}=...) must be a valid CDP resource type; one of: {CDP_RESOURCE_TYPES_LIST}")
+    return canonical
 
 
 def _public_network_entry(entry):
@@ -559,10 +593,8 @@ def _validate_network_wait_args(helper_name, *, url_or_predicate, timeout, metho
                 raise ValueError(f"{helper_name}(url_or_predicate=...) regex pattern must be a str pattern")
         elif not callable(url_or_predicate):
             raise ValueError(f"{helper_name}(url_or_predicate=...) must be a string, compiled regex, callable, or None")
-    if method is not None and (not isinstance(method, str) or not 0 < len(method) <= 512):
-        raise ValueError(f"{helper_name}(method=...) must be a string of 1-512 characters")
-    if resource_type is not None and (not isinstance(resource_type, str) or not 0 < len(resource_type) <= 512):
-        raise ValueError(f"{helper_name}(resource_type=...) must be a string of 1-512 characters")
+    _validate_optional_filter_str(method, "method", helper_name)
+    canonical_resource_type = _normalize_resource_type(resource_type, "resource_type", helper_name)
     if action is not None and not callable(action):
         raise ValueError(f"{helper_name}(action=...) must be callable or None")
     if status is not _UNSET and status is not None:
@@ -572,6 +604,7 @@ def _validate_network_wait_args(helper_name, *, url_or_predicate, timeout, metho
         raise ValueError(f"{helper_name}(include_body=...) must be a boolean")
     if max_body is not _UNSET:
         _validate_body_limit(max_body, "max_body", helper_name)
+    return canonical_resource_type
 
 
 def _match_url_or_predicate(url_or_predicate, snapshot):
@@ -596,9 +629,13 @@ def network_filter(criteria):
     unknown = set(criteria) - {"method", "urlContains", "resourceType", "status"}
     if unknown:
         raise ValueError(f"network() takes method, urlContains, resourceType, status; got {sorted(unknown)[0]}")
-    for key in ("method", "urlContains", "resourceType"):
+    for key in ("method", "urlContains"):
         if key in criteria and (not isinstance(criteria[key], str) or not 0 < len(criteria[key]) <= 512):
             raise ValueError(f"network({key}=...) must be a string of 1-512 characters")
+    if "resourceType" in criteria:
+        if criteria["resourceType"] is None:
+            raise ValueError("network(resourceType=...) must be a string of 1-512 characters")
+        criteria["resourceType"] = _normalize_resource_type(criteria["resourceType"], "resourceType", "network")
     status = criteria.get("status")
     if status is not None and (isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599):
         raise ValueError("network(status=...) must be an HTTP status, 100-599")
@@ -2309,33 +2346,39 @@ class _TabAxHelpers(ax.AxHelpers):
                 main_ft_fut = self._pool.submit(self.cdp, "Page.getFrameTree")
         raise AssertionError("unreachable")
 
-    def _capture(self):
-        children, oopif_target_ids = self._prep_capture()
+    def _capture_waves(self, children, oopif_target_ids, pending_futs):
         captured_sids = set()
         main_ax_fut = self._pool.submit(self.cdp, "Accessibility.getFullAXTree")
         main_ft_fut = self._pool.submit(self.cdp, "Page.getFrameTree")
+        pending_futs.extend((main_ax_fut, main_ft_fut))
         child_wave1 = self._submit_child_wave1(children, captured_sids)
-        pending_futs = [main_ax_fut, main_ft_fut] + [
-            f for _, _, ax_f, ft_f, vis_f in child_wave1 for f in (ax_f, ft_f, vis_f)
-        ]
+        pending_futs.extend(f for _, _, ax_f, ft_f, vis_f in child_wave1 for f in (ax_f, ft_f, vis_f))
+
+        main_nodes, main_sub_futs = self._resolve_main_wave1_and_submit_wave2(main_ax_fut, main_ft_fut, oopif_target_ids)
+        pending_futs.extend(main_sub_futs)
+        child_wave2 = self._collect_child_wave1_and_submit_wave2(child_wave1)
+        pending_futs.extend(f for _, sub_futs in child_wave2 for f in sub_futs)
+
+        mapped = [f for f in (fut.result() for fut in main_sub_futs) if f is not None]
+        main_frames = [{"url": "", "nodes": main_nodes, "session_id": None}, *mapped]
+        child_frames = self._finish_child_wave2(child_wave2)
+
+        while True:
+            pending_children = [c for c in self._child_sessions() if c["session_id"] not in captured_sids]
+            if not pending_children:
+                break
+            batch_wave1 = self._submit_child_wave1(pending_children, captured_sids)
+            pending_futs.extend(f for _, _, ax_f, ft_f, vis_f in batch_wave1 for f in (ax_f, ft_f, vis_f))
+            batch_wave2 = self._collect_child_wave1_and_submit_wave2(batch_wave1)
+            pending_futs.extend(f for _, sub_futs in batch_wave2 for f in sub_futs)
+            child_frames.extend(self._finish_child_wave2(batch_wave2))
+        return [*main_frames, *child_frames]
+
+    def _capture(self):
+        children, oopif_target_ids = self._prep_capture()
+        pending_futs = []
         try:
-            main_nodes, main_sub_futs = self._resolve_main_wave1_and_submit_wave2(main_ax_fut, main_ft_fut, oopif_target_ids)
-            child_wave2 = self._collect_child_wave1_and_submit_wave2(child_wave1)
-            pending_futs.extend(main_sub_futs)
-            pending_futs.extend(f for _, sub_futs in child_wave2 for f in sub_futs)
-
-            mapped = [f for f in (fut.result() for fut in main_sub_futs) if f is not None]
-            main_frames = [{"url": "", "nodes": main_nodes, "session_id": None}, *mapped]
-            child_frames = self._finish_child_wave2(child_wave2)
-
-            while True:
-                pending_children = [c for c in self._child_sessions() if c["session_id"] not in captured_sids]
-                if not pending_children:
-                    break
-                batch_wave1 = self._submit_child_wave1(pending_children, captured_sids)
-                batch_wave2 = self._collect_child_wave1_and_submit_wave2(batch_wave1)
-                child_frames.extend(self._finish_child_wave2(batch_wave2))
-            return [*main_frames, *child_frames]
+            return self._capture_waves(children, oopif_target_ids, pending_futs)
         except BaseException:
             for fut in pending_futs:
                 fut.cancel()
@@ -2392,47 +2435,20 @@ class _TabAxHelpers(ax.AxHelpers):
         pending_futs = []
         try:
             if custom_capture:
-                info_fut = None if probe else self._pool.submit(self._info)
-                visible_fut = self._pool.submit(self._visible_text)
-                post_settle_fut = self._pool.submit(post_settle) if post_settle is not None else None
-                file_id_futs = self._submit_file_input_ids(self._child_sessions()) if need_files else []
-                pending_futs = [f for f in (info_fut, visible_fut, post_settle_fut) if f is not None] + [f for _, _, f in file_id_futs]
-                frames = self._capture()
+                children = self._child_sessions() if need_files else []
+                oopif_target_ids = None
             else:
                 children, oopif_target_ids = self._prep_capture()
-                captured_sids = set()
-                main_ax_fut = self._pool.submit(self.cdp, "Accessibility.getFullAXTree")
-                main_ft_fut = self._pool.submit(self.cdp, "Page.getFrameTree")
-                info_fut = None if probe else self._pool.submit(self._info)
-                visible_fut = self._pool.submit(self._visible_text)
-                post_settle_fut = self._pool.submit(post_settle) if post_settle is not None else None
-                file_id_futs = self._submit_file_input_ids(children) if need_files else []
-                child_wave1 = self._submit_child_wave1(children, captured_sids)
-                pending_futs = (
-                    [main_ax_fut, main_ft_fut]
-                    + [f for f in (info_fut, visible_fut, post_settle_fut) if f is not None]
-                    + [f for _, _, f in file_id_futs]
-                    + [f for _, _, ax_f, ft_f, vis_f in child_wave1 for f in (ax_f, ft_f, vis_f)]
-                )
-
-                main_nodes, main_sub_futs = self._resolve_main_wave1_and_submit_wave2(main_ax_fut, main_ft_fut, oopif_target_ids)
-                child_wave2 = self._collect_child_wave1_and_submit_wave2(child_wave1)
-                pending_futs.extend(main_sub_futs)
-                pending_futs.extend(f for _, sub_futs in child_wave2 for f in sub_futs)
-
-                mapped = [f for f in (fut.result() for fut in main_sub_futs) if f is not None]
-                main_frames = [{"url": "", "nodes": main_nodes, "session_id": None}, *mapped]
-                child_frames = self._finish_child_wave2(child_wave2)
-
-                while True:
-                    pending_children = [c for c in self._child_sessions() if c["session_id"] not in captured_sids]
-                    if not pending_children:
-                        break
-                    batch_wave1 = self._submit_child_wave1(pending_children, captured_sids)
-                    batch_wave2 = self._collect_child_wave1_and_submit_wave2(batch_wave1)
-                    child_frames.extend(self._finish_child_wave2(batch_wave2))
-
-                frames = [*main_frames, *child_frames]
+            info_fut = None if probe else self._pool.submit(self._info)
+            visible_fut = self._pool.submit(self._visible_text)
+            post_settle_fut = self._pool.submit(post_settle) if post_settle is not None else None
+            pending_futs.extend(f for f in (info_fut, visible_fut, post_settle_fut) if f is not None)
+            file_id_futs = self._submit_file_input_ids(children) if need_files else []
+            pending_futs.extend(f for _, _, f in file_id_futs)
+            if custom_capture:
+                frames = self._capture()
+            else:
+                frames = self._capture_waves(children, oopif_target_ids, pending_futs)
 
             info = probe or info_fut.result()
             url = info.get("url") if isinstance(info, dict) else ""
@@ -3177,7 +3193,12 @@ class Tab:
                         apply_sse_event(self.sse_entries, event, self._next_sse_seq, self._stream_payloads, self.network_entries)
                     else:
                         apply_network_event(self.network_entries, event)
-                        if method in ("Network.requestWillBeSent", "Network.responseReceived"):
+                        if method in (
+                            "Network.requestWillBeSent",
+                            "Network.responseReceived",
+                            "Network.loadingFinished",
+                            "Network.loadingFailed",
+                        ):
                             apply_sse_event(self.sse_entries, event, self._next_sse_seq, self._stream_payloads, self.network_entries)
                         rid_str = str(params.get("requestId", ""))
                         entry = self.network_entries.get(rid_str) if rid_str else None
@@ -3914,15 +3935,21 @@ class Tab:
 
             return tab._poll_until(check, timeout=timeout, interval=0.05, helper_name="wait_for_network_idle")
 
-        def wait_for_request(url_or_predicate=None, timeout=10.0, method=None, resource_type=None, action=None):
-            _validate_network_wait_args(
-                "wait_for_request",
-                url_or_predicate=url_or_predicate,
-                timeout=timeout,
-                method=method,
-                resource_type=resource_type,
-                action=action,
-            )
+        def _wait_for_network_entry(
+            helper_name,
+            waited_set,
+            seq_key,
+            *,
+            url_or_predicate,
+            timeout,
+            method,
+            resource_type,
+            action,
+            require_response=False,
+            status=None,
+            include_body=False,
+            max_body=NETWORK_BODY_DEFAULT_LIMIT,
+        ):
             method_upper = method.upper() if method is not None else None
             if action is not None:
                 tab.router.pump()
@@ -3933,23 +3960,51 @@ class Tab:
                 with tab.lock:
                     cursor = tab._turn_network_seq
 
+            def mark_waited(rid):
+                with tab.lock:
+                    waited_set.add(rid)
+                    if len(waited_set) > NETWORK_LIMIT * 2:
+                        waited_set.intersection_update(tab.network_entries)
+
             def check():
                 tab.router.pump()
                 with tab.lock:
-                    candidates = [
-                        (rid, _public_network_entry(entry))
-                        for rid, entry in tab.network_entries.items()
-                        if rid not in tab._waited_requests
-                        and entry.get("_request_seq", 0) > cursor
-                        and (not method_upper or entry.get("method", "").upper() == method_upper)
-                        and (not resource_type or entry.get("resourceType") == resource_type)
-                    ]
-                for rid, snapshot in candidates:
+                    candidates = []
+                    for rid, entry in tab.network_entries.items():
+                        if rid in waited_set:
+                            continue
+                        if entry.get(seq_key, 0) <= cursor:
+                            continue
+                        failed = False
+                        if require_response:
+                            failed = "errorText" in entry
+                            if not entry.get("finished") and not failed:
+                                continue
+                        if method_upper and entry.get("method", "").upper() != method_upper:
+                            continue
+                        if resource_type and entry.get("resourceType") != resource_type:
+                            continue
+                        if require_response and status is not None:
+                            entry_status = entry.get("status")
+                            if failed:
+                                if entry_status is not None and entry_status != status:
+                                    continue
+                            elif entry_status != status:
+                                continue
+                        candidates.append((rid, failed, _public_network_entry(entry)))
+                for rid, failed, snapshot in candidates:
                     if _match_url_or_predicate(url_or_predicate, snapshot):
-                        with tab.lock:
-                            tab._waited_requests.add(rid)
-                            if len(tab._waited_requests) > NETWORK_LIMIT * 2:
-                                tab._waited_requests.intersection_update(tab.network_entries)
+                        if failed:
+                            mark_waited(rid)
+                            target = snapshot.get("url") or rid
+                            raise RuntimeError(f"{helper_name} failed for {target}: {snapshot.get('errorText', 'loadingFailed')}")
+                        if include_body:
+                            try:
+                                snapshot["responseBody"] = network_body(rid, max_chars=max_body)
+                            except RuntimeError as error:
+                                snapshot["responseBody"] = None
+                                snapshot["responseBodyError"] = str(error)
+                        mark_waited(rid)
                         return snapshot
                 return None
 
@@ -3957,8 +4012,28 @@ class Tab:
                 check,
                 timeout=timeout,
                 interval=0.05,
-                helper_name="wait_for_request",
+                helper_name=helper_name,
                 suffix=_wait_suffix(url_or_predicate),
+            )
+
+        def wait_for_request(url_or_predicate=None, timeout=10.0, method=None, resource_type=None, action=None):
+            canonical_resource_type = _validate_network_wait_args(
+                "wait_for_request",
+                url_or_predicate=url_or_predicate,
+                timeout=timeout,
+                method=method,
+                resource_type=resource_type,
+                action=action,
+            )
+            return _wait_for_network_entry(
+                "wait_for_request",
+                tab._waited_requests,
+                "_request_seq",
+                url_or_predicate=url_or_predicate,
+                timeout=timeout,
+                method=method,
+                resource_type=canonical_resource_type,
+                action=action,
             )
 
         def wait_for_response(
@@ -3971,7 +4046,7 @@ class Tab:
             max_body=NETWORK_BODY_DEFAULT_LIMIT,
             action=None,
         ):
-            _validate_network_wait_args(
+            canonical_resource_type = _validate_network_wait_args(
                 "wait_for_response",
                 url_or_predicate=url_or_predicate,
                 timeout=timeout,
@@ -3982,72 +4057,29 @@ class Tab:
                 max_body=max_body,
                 action=action,
             )
-            method_upper = method.upper() if method is not None else None
-            seq_key = "_request_seq" if action is not None else "_response_seq"
-            if action is not None:
-                tab.router.pump()
-                with tab.lock:
-                    cursor = tab._network_seq
-                action()
-            else:
-                with tab.lock:
-                    cursor = tab._turn_network_seq
-
-            def check():
-                tab.router.pump()
-                with tab.lock:
-                    candidates = []
-                    for rid, entry in tab.network_entries.items():
-                        if rid in tab._waited_responses:
-                            continue
-                        if entry.get(seq_key, 0) <= cursor:
-                            continue
-                        failed = "errorText" in entry
-                        finished = bool(entry.get("finished"))
-                        if not finished and not failed:
-                            continue
-                        if method_upper and entry.get("method", "").upper() != method_upper:
-                            continue
-                        if resource_type and entry.get("resourceType") != resource_type:
-                            continue
-                        if status is not None:
-                            entry_status = entry.get("status")
-                            if failed:
-                                if entry_status is not None and entry_status != status:
-                                    continue
-                            elif entry_status != status:
-                                continue
-                        candidates.append((rid, failed, _public_network_entry(entry)))
-                for rid, failed, snapshot in candidates:
-                    if _match_url_or_predicate(url_or_predicate, snapshot):
-                        with tab.lock:
-                            tab._waited_responses.add(rid)
-                            if len(tab._waited_responses) > NETWORK_LIMIT * 2:
-                                tab._waited_responses.intersection_update(tab.network_entries)
-                        if failed:
-                            target = snapshot.get("url") or rid
-                            raise RuntimeError(f"wait_for_response failed for {target}: {snapshot.get('errorText', 'loadingFailed')}")
-                        if include_body:
-                            snapshot["responseBody"] = network_body(rid, max_chars=max_body)
-                        return snapshot
-                return None
-
-            return tab._poll_until(
-                check,
+            return _wait_for_network_entry(
+                "wait_for_response",
+                tab._waited_responses,
+                "_request_seq" if action is not None else "_response_seq",
+                url_or_predicate=url_or_predicate,
                 timeout=timeout,
-                interval=0.05,
-                helper_name="wait_for_response",
-                suffix=_wait_suffix(url_or_predicate),
+                method=method,
+                resource_type=canonical_resource_type,
+                action=action,
+                require_response=True,
+                status=status,
+                include_body=include_body,
+                max_body=max_body,
             )
 
         def network(urlContains=None, **criteria):
             if urlContains is not None:
                 criteria["urlContains"] = urlContains
-            network_filter(criteria)
+            criteria = network_filter(criteria)
             tab.router.pump()
             with tab.lock:
                 entries = list(tab.network_entries.values())
-            return [{k: v for k, v in item.items() if k not in NETWORK_DETAIL_ONLY_KEYS}
+            return [_public_network_entry(item)
                     for item in entries
                     if (not criteria.get("method") or item.get("method", "").upper() == criteria["method"].upper())
                     and (not criteria.get("urlContains") or criteria["urlContains"] in item.get("url", ""))
@@ -4086,12 +4118,16 @@ class Tab:
                 snapshot = dict(entry)
                 req_headers = dict(entry.get("requestHeaders") or {})
                 resp_headers = dict(entry.get("responseHeaders") or {})
-            detail = {k: v for k, v in snapshot.items() if k not in NETWORK_DETAIL_ONLY_KEYS}
+            detail = _public_network_entry(snapshot)
             redact = bool(redact_sensitive)
             detail["requestHeaders"] = _format_headers(req_headers, redact_sensitive=redact)
             detail["responseHeaders"] = _format_headers(resp_headers, redact_sensitive=redact)
             if include_body:
-                detail["responseBody"] = network_body(request_id, max_chars=max_body)
+                try:
+                    detail["responseBody"] = network_body(request_id, max_chars=max_body)
+                except RuntimeError as error:
+                    detail["responseBody"] = None
+                    detail["responseBodyError"] = str(error)
             return detail
 
         def websockets(urlContains=None, state=None):
@@ -4144,6 +4180,8 @@ class Tab:
                     "url": entry["url"],
                     "state": entry["state"],
                     "status": entry["status"],
+                    "sentCount": entry["sentCount"],
+                    "receivedCount": entry["receivedCount"],
                     "droppedFrames": entry["droppedFrames"],
                     "errorMessage": entry["errorMessage"],
                 }
@@ -4151,25 +4189,35 @@ class Tab:
                 resp_headers = dict(entry.get("responseHeaders") or {})
                 raw_frames = [dict(frame) for frame in entry["frames"]]
             frames = []
+            total_matched = 0
             for frame in raw_frames:
                 if since is not None and frame["seq"] <= since:
                     continue
                 if direction is not None and frame["direction"] != direction:
                     continue
-                payload = frame["payloadData"][:max_payload]
-                total_len = frame["totalLength"]
-                frames.append({
-                    "seq": frame["seq"],
-                    "direction": frame["direction"],
-                    "opcode": frame["opcode"],
-                    "timestamp": frame["timestamp"],
-                    "payloadData": payload,
-                    "truncated": total_len > len(payload),
-                    "totalLength": total_len,
-                })
-                if len(frames) >= limit:
-                    break
+                total_matched += 1
+                if len(frames) < limit:
+                    payload = frame["payloadData"][:max_payload]
+                    total_len = frame["totalLength"]
+                    evicted = bool(frame.get("evicted", False))
+                    frames.append({
+                        "seq": frame["seq"],
+                        "direction": frame["direction"],
+                        "opcode": frame["opcode"],
+                        "timestamp": frame["timestamp"],
+                        "payloadData": payload,
+                        "truncated": (not evicted) and (total_len > len(payload)),
+                        "evicted": evicted,
+                        "totalLength": total_len,
+                    })
+            has_more = total_matched > len(frames)
+            if has_more:
+                print(
+                    f"[websocket_frames] warning: output truncated (returned={len(frames)}, totalMatched={total_matched}, limit={limit})"
+                )
             snapshot["frames"] = frames
+            snapshot["hasMore"] = has_more
+            snapshot["totalMatched"] = total_matched
             if include_handshake:
                 redact = bool(redact_sensitive)
                 snapshot["requestHeaders"] = _format_headers(req_headers, redact_sensitive=redact)
@@ -4183,6 +4231,7 @@ class Tab:
             limit=STREAM_LIST_DEFAULT_LIMIT,
             since=None,
             max_data=STREAM_PAYLOAD_DEFAULT_LIMIT,
+            include_meta=False,
         ):
             if request_id is not None:
                 _validate_request_id(request_id, "sse_events")
@@ -4191,12 +4240,17 @@ class Tab:
             _validate_body_limit(limit, "limit", "sse_events")
             _validate_optional_since(since, "sse_events")
             _validate_body_limit(max_data, "max_data", "sse_events")
+            if not isinstance(include_meta, bool):
+                raise ValueError("sse_events(include_meta=...) must be a boolean")
             tab.router.pump()
             matched = []
+            stream_summaries = []
             with tab.lock:
                 if request_id is not None:
                     stream = tab.sse_entries.get(request_id)
-                    streams = [stream] if stream is not None else []
+                    if stream is None:
+                        raise ValueError(f"Unknown SSE requestId: {request_id!r}")
+                    streams = [stream]
                 else:
                     streams = list(tab.sse_entries.values())
                 for stream in streams:
@@ -4204,8 +4258,19 @@ class Tab:
                         continue
                     rid = stream["requestId"]
                     url = stream["url"]
+                    state = stream["state"]
                     status = stream["status"]
                     dropped = stream["droppedEvents"]
+                    error_message = stream["errorMessage"]
+                    stream_summaries.append({
+                        "requestId": rid,
+                        "url": url,
+                        "state": state,
+                        "status": status,
+                        "eventCount": len(stream["events"]),
+                        "droppedEvents": dropped,
+                        "errorMessage": error_message,
+                    })
                     for ev in stream["events"]:
                         if since is not None and ev["seq"] <= since:
                             continue
@@ -4213,21 +4278,39 @@ class Tab:
                             continue
                         data = ev["data"][:max_data]
                         total_len = ev["totalLength"]
+                        evicted = bool(ev.get("evicted", False))
                         matched.append({
                             "requestId": rid,
                             "url": url,
+                            "state": state,
                             "status": status,
                             "seq": ev["seq"],
                             "eventName": ev["eventName"],
                             "eventId": ev["eventId"],
                             "timestamp": ev["timestamp"],
                             "data": data,
-                            "truncated": total_len > len(data),
+                            "truncated": (not evicted) and (total_len > len(data)),
+                            "evicted": evicted,
                             "totalLength": total_len,
                             "droppedEvents": dropped,
+                            "errorMessage": error_message,
                         })
             matched.sort(key=lambda item: item["seq"])
-            return matched[:limit]
+            total_matched = len(matched)
+            events = matched[:limit]
+            has_more = total_matched > len(events)
+            if has_more:
+                print(
+                    f"[sse_events] warning: output truncated (returned={len(events)}, totalMatched={total_matched}, limit={limit})"
+                )
+            if include_meta:
+                return {
+                    "events": events,
+                    "hasMore": has_more,
+                    "totalMatched": total_matched,
+                    "streams": stream_summaries,
+                }
+            return events
 
         def dialog(accept=True):
             tab.dialog_accept = bool(accept)
