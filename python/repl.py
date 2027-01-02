@@ -554,10 +554,8 @@ def _validate_network_wait_args(helper_name, *, url_or_predicate, timeout, metho
                 raise ValueError(f"{helper_name}(url_or_predicate=...) regex pattern must be a str pattern")
         elif not callable(url_or_predicate):
             raise ValueError(f"{helper_name}(url_or_predicate=...) must be a string, compiled regex, callable, or None")
-    if method is not None and (not isinstance(method, str) or not 0 < len(method) <= 512):
-        raise ValueError(f"{helper_name}(method=...) must be a string of 1-512 characters")
-    if resource_type is not None and (not isinstance(resource_type, str) or not 0 < len(resource_type) <= 512):
-        raise ValueError(f"{helper_name}(resource_type=...) must be a string of 1-512 characters")
+    _validate_optional_filter_str(method, "method", helper_name)
+    _validate_optional_filter_str(resource_type, "resource_type", helper_name)
     if action is not None and not callable(action):
         raise ValueError(f"{helper_name}(action=...) must be callable or None")
     if status is not _UNSET and status is not None:
@@ -3909,15 +3907,21 @@ class Tab:
 
             return tab._poll_until(check, timeout=timeout, interval=0.05, helper_name="wait_for_network_idle")
 
-        def wait_for_request(url_or_predicate=None, timeout=10.0, method=None, resource_type=None, action=None):
-            _validate_network_wait_args(
-                "wait_for_request",
-                url_or_predicate=url_or_predicate,
-                timeout=timeout,
-                method=method,
-                resource_type=resource_type,
-                action=action,
-            )
+        def _wait_for_network_entry(
+            helper_name,
+            waited_set,
+            seq_key,
+            *,
+            url_or_predicate,
+            timeout,
+            method,
+            resource_type,
+            action,
+            require_response=False,
+            status=None,
+            include_body=False,
+            max_body=NETWORK_BODY_DEFAULT_LIMIT,
+        ):
             method_upper = method.upper() if method is not None else None
             if action is not None:
                 tab.router.pump()
@@ -3931,20 +3935,40 @@ class Tab:
             def check():
                 tab.router.pump()
                 with tab.lock:
-                    candidates = [
-                        (rid, _public_network_entry(entry))
-                        for rid, entry in tab.network_entries.items()
-                        if rid not in tab._waited_requests
-                        and entry.get("_request_seq", 0) > cursor
-                        and (not method_upper or entry.get("method", "").upper() == method_upper)
-                        and (not resource_type or entry.get("resourceType") == resource_type)
-                    ]
-                for rid, snapshot in candidates:
+                    candidates = []
+                    for rid, entry in tab.network_entries.items():
+                        if rid in waited_set:
+                            continue
+                        if entry.get(seq_key, 0) <= cursor:
+                            continue
+                        failed = False
+                        if require_response:
+                            failed = "errorText" in entry
+                            if not entry.get("finished") and not failed:
+                                continue
+                        if method_upper and entry.get("method", "").upper() != method_upper:
+                            continue
+                        if resource_type and entry.get("resourceType") != resource_type:
+                            continue
+                        if require_response and status is not None:
+                            entry_status = entry.get("status")
+                            if failed:
+                                if entry_status is not None and entry_status != status:
+                                    continue
+                            elif entry_status != status:
+                                continue
+                        candidates.append((rid, failed, _public_network_entry(entry)))
+                for rid, failed, snapshot in candidates:
                     if _match_url_or_predicate(url_or_predicate, snapshot):
                         with tab.lock:
-                            tab._waited_requests.add(rid)
-                            if len(tab._waited_requests) > NETWORK_LIMIT * 2:
-                                tab._waited_requests.intersection_update(tab.network_entries)
+                            waited_set.add(rid)
+                            if len(waited_set) > NETWORK_LIMIT * 2:
+                                waited_set.intersection_update(tab.network_entries)
+                        if failed:
+                            target = snapshot.get("url") or rid
+                            raise RuntimeError(f"{helper_name} failed for {target}: {snapshot.get('errorText', 'loadingFailed')}")
+                        if include_body:
+                            snapshot["responseBody"] = network_body(rid, max_chars=max_body)
                         return snapshot
                 return None
 
@@ -3952,8 +3976,28 @@ class Tab:
                 check,
                 timeout=timeout,
                 interval=0.05,
-                helper_name="wait_for_request",
+                helper_name=helper_name,
                 suffix=_wait_suffix(url_or_predicate),
+            )
+
+        def wait_for_request(url_or_predicate=None, timeout=10.0, method=None, resource_type=None, action=None):
+            _validate_network_wait_args(
+                "wait_for_request",
+                url_or_predicate=url_or_predicate,
+                timeout=timeout,
+                method=method,
+                resource_type=resource_type,
+                action=action,
+            )
+            return _wait_for_network_entry(
+                "wait_for_request",
+                tab._waited_requests,
+                "_request_seq",
+                url_or_predicate=url_or_predicate,
+                timeout=timeout,
+                method=method,
+                resource_type=resource_type,
+                action=action,
             )
 
         def wait_for_response(
@@ -3977,62 +4021,19 @@ class Tab:
                 max_body=max_body,
                 action=action,
             )
-            method_upper = method.upper() if method is not None else None
-            seq_key = "_request_seq" if action is not None else "_response_seq"
-            if action is not None:
-                tab.router.pump()
-                with tab.lock:
-                    cursor = tab._network_seq
-                action()
-            else:
-                with tab.lock:
-                    cursor = tab._turn_network_seq
-
-            def check():
-                tab.router.pump()
-                with tab.lock:
-                    candidates = []
-                    for rid, entry in tab.network_entries.items():
-                        if rid in tab._waited_responses:
-                            continue
-                        if entry.get(seq_key, 0) <= cursor:
-                            continue
-                        failed = "errorText" in entry
-                        finished = bool(entry.get("finished"))
-                        if not finished and not failed:
-                            continue
-                        if method_upper and entry.get("method", "").upper() != method_upper:
-                            continue
-                        if resource_type and entry.get("resourceType") != resource_type:
-                            continue
-                        if status is not None:
-                            entry_status = entry.get("status")
-                            if failed:
-                                if entry_status is not None and entry_status != status:
-                                    continue
-                            elif entry_status != status:
-                                continue
-                        candidates.append((rid, failed, _public_network_entry(entry)))
-                for rid, failed, snapshot in candidates:
-                    if _match_url_or_predicate(url_or_predicate, snapshot):
-                        with tab.lock:
-                            tab._waited_responses.add(rid)
-                            if len(tab._waited_responses) > NETWORK_LIMIT * 2:
-                                tab._waited_responses.intersection_update(tab.network_entries)
-                        if failed:
-                            target = snapshot.get("url") or rid
-                            raise RuntimeError(f"wait_for_response failed for {target}: {snapshot.get('errorText', 'loadingFailed')}")
-                        if include_body:
-                            snapshot["responseBody"] = network_body(rid, max_chars=max_body)
-                        return snapshot
-                return None
-
-            return tab._poll_until(
-                check,
+            return _wait_for_network_entry(
+                "wait_for_response",
+                tab._waited_responses,
+                "_request_seq" if action is not None else "_response_seq",
+                url_or_predicate=url_or_predicate,
                 timeout=timeout,
-                interval=0.05,
-                helper_name="wait_for_response",
-                suffix=_wait_suffix(url_or_predicate),
+                method=method,
+                resource_type=resource_type,
+                action=action,
+                require_response=True,
+                status=status,
+                include_body=include_body,
+                max_body=max_body,
             )
 
         def network(urlContains=None, **criteria):
@@ -4042,7 +4043,7 @@ class Tab:
             tab.router.pump()
             with tab.lock:
                 entries = list(tab.network_entries.values())
-            return [{k: v for k, v in item.items() if k not in NETWORK_DETAIL_ONLY_KEYS}
+            return [_public_network_entry(item)
                     for item in entries
                     if (not criteria.get("method") or item.get("method", "").upper() == criteria["method"].upper())
                     and (not criteria.get("urlContains") or criteria["urlContains"] in item.get("url", ""))
@@ -4081,7 +4082,7 @@ class Tab:
                 snapshot = dict(entry)
                 req_headers = dict(entry.get("requestHeaders") or {})
                 resp_headers = dict(entry.get("responseHeaders") or {})
-            detail = {k: v for k, v in snapshot.items() if k not in NETWORK_DETAIL_ONLY_KEYS}
+            detail = _public_network_entry(snapshot)
             redact = bool(redact_sensitive)
             detail["requestHeaders"] = _format_headers(req_headers, redact_sensitive=redact)
             detail["responseHeaders"] = _format_headers(resp_headers, redact_sensitive=redact)

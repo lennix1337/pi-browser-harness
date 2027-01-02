@@ -795,6 +795,56 @@ class Network(unittest.TestCase):
         tab.deadline = float("inf")
         self.assertEqual(tab.run("saved")["output"], "'still here'\n")
 
+    def test_wait_helpers_prune_waited_sets_above_limit(self):
+        harness, _, tab = make_tab(self)
+        stale_ids = {f"stale-{i}" for i in range(repl.NETWORK_LIMIT * 2)}
+        tab._waited_requests.update(stale_ids)
+        tab._waited_responses.update(stale_ids)
+        harness.events = [
+            self.request("owned-session", "r-live", "http://x/api/prune", "GET"),
+        ]
+        req = tab.run("r = wait_for_request('/api/prune', timeout=1.0)\nassert r['requestId'] == 'r-live'")
+        self.assertEqual(req["status"], "ok", req.get("error"))
+        self.assertEqual(tab._waited_requests, {"r-live"})
+
+        harness.events = [
+            self.response("owned-session", "r-live", "http://x/api/prune", 200),
+            self.finished("owned-session", "r-live", encoded_length=4),
+        ]
+        resp = tab.run("r = wait_for_response('/api/prune', timeout=1.0, status=200)\nassert r['requestId'] == 'r-live'")
+        self.assertEqual(resp["status"], "ok", resp.get("error"))
+        self.assertEqual(tab._waited_responses, {"r-live"})
+
+    def test_wait_for_response_status_filtering_on_failed_responses(self):
+        harness, _, tab = make_tab(self)
+        harness.events = [
+            self.request("owned-session", "r-fail-500", "http://x/api/fail", "POST"),
+            self.response("owned-session", "r-fail-500", "http://x/api/fail", 500),
+            self.failed("owned-session", "r-fail-500", "net::ERR_INCOMPLETE_CHUNKED_ENCODING"),
+        ]
+        skipped = tab.run("wait_for_response('/api/fail', timeout=0.05, status=200)")
+        self.assertEqual(skipped["status"], "error")
+        self.assertIn("TimeoutError", skipped["error"])
+
+        harness.events = [
+            self.request("owned-session", "r-fail-200", "http://x/api/fail", "POST"),
+            self.response("owned-session", "r-fail-200", "http://x/api/fail", 200),
+            self.failed("owned-session", "r-fail-200", "net::ERR_CONNECTION_RESET"),
+        ]
+        matched_status = tab.run("wait_for_response('/api/fail', timeout=1.0, status=200)")
+        self.assertEqual(matched_status["status"], "error")
+        self.assertIn("RuntimeError", matched_status["error"])
+        self.assertIn("ERR_CONNECTION_RESET", matched_status["error"])
+
+        harness.events = [
+            self.request("owned-session", "r-fail-nostatus", "http://x/api/fail", "POST"),
+            self.failed("owned-session", "r-fail-nostatus", "net::ERR_CONNECTION_REFUSED"),
+        ]
+        matched_no_status = tab.run("wait_for_response('/api/fail', timeout=1.0, status=200)")
+        self.assertEqual(matched_no_status["status"], "error")
+        self.assertIn("RuntimeError", matched_no_status["error"])
+        self.assertIn("ERR_CONNECTION_REFUSED", matched_no_status["error"])
+
 
 class Output(unittest.TestCase):
     def test_close_drops_the_namespace_and_stops_serving_events(self):
