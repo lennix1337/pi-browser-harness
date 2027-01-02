@@ -4788,6 +4788,110 @@ class StateCaptureConcurrency(unittest.TestCase):
         self.assertIn("--- frame https://late.test/ ---", res["output"])
         self.assertIn('button "LateBtn"', res["output"])
 
+    def test_tab_ax_helpers_capture_parity_and_cancellation(self):
+        harness, router, tab = self._make_real_ax_tab()
+        self._attach_ready_child(router, tab, "child-0", "frame-0", "https://child-0.test/")
+
+        def make_nodes(label, backend_id):
+            return [
+                {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
+                {"nodeId": "2", "role": {"value": "button"}, "name": {"value": label}, "backendDOMNodeId": backend_id},
+            ]
+
+        def fake_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Page.getFrameTree":
+                if session_id == "owned-session":
+                    return {
+                        "frameTree": {
+                            "frame": {"id": "owned-target", "url": "https://capture.test/"},
+                            "childFrames": [
+                                {"frame": {"id": "same-proc-sub", "url": "https://same-proc.test/"}, "childFrames": []},
+                                {"frame": {"id": "late-frame", "url": "https://late.test/"}, "childFrames": []},
+                            ],
+                        }
+                    }
+                if session_id == "child-0":
+                    return {
+                        "frameTree": {
+                            "frame": {"id": "frame-0", "url": "https://child-0.test/"},
+                            "childFrames": [
+                                {"frame": {"id": "child-sub-0", "url": "https://child-sub-0.test/"}, "childFrames": []},
+                            ],
+                        }
+                    }
+                if session_id == "child-late":
+                    return {"frameTree": {"frame": {"id": "late-frame", "url": "https://late.test/"}, "childFrames": []}}
+            if method == "Accessibility.getFullAXTree":
+                fid = params.get("frameId")
+                if session_id == "owned-session" and fid is None:
+                    return {"nodes": make_nodes("MainBtn", 1)}
+                if session_id == "owned-session" and fid == "same-proc-sub":
+                    return {"nodes": make_nodes("SameProcBtn", 2)}
+                if session_id == "owned-session" and fid == "late-frame":
+                    raise RuntimeError("frame is cross-origin")
+                if session_id == "child-0" and fid is None:
+                    return {"nodes": make_nodes("ChildBtn", 3)}
+                if session_id == "child-0" and fid == "child-sub-0":
+                    return {"nodes": make_nodes("ChildSubBtn", 4)}
+                if session_id == "child-late" and fid is None:
+                    return {"nodes": make_nodes("LateBtn", 5)}
+            if method == "Target.attachToTarget":
+                return {"sessionId": "child-late"}
+            if method == "Target.getTargets":
+                return {"targetInfos": []}
+            if method == "Runtime.evaluate":
+                if "createTreeWalker" in params.get("expression", ""):
+                    return {"result": {"value": "childbtn latebtn"}}
+            return {}
+
+        with patch.object(harness.helpers, "cdp", fake_cdp):
+            frames = tab.ax._capture()
+
+        self.assertEqual(
+            [(f["url"], f["session_id"]) for f in frames],
+            [
+                ("", None),
+                ("https://same-proc.test/", None),
+                ("https://child-0.test/", "child-0"),
+                ("https://child-sub-0.test/", "child-0"),
+                ("https://late.test/", "child-late"),
+            ],
+        )
+
+        # BaseException during _capture() cancels all submitted pending futures.
+        cancel_harness, cancel_router, cancel_tab = self._make_real_ax_tab()
+        self._attach_ready_child(cancel_router, cancel_tab, "child-0", "frame-0", "https://child-0.test/")
+
+        submitted = []
+        cancelled = []
+        orig_submit = cancel_tab.ax._pool.submit
+
+        def tracking_submit(*args, **kwargs):
+            fut = orig_submit(*args, **kwargs)
+            orig_cancel = fut.cancel
+
+            def record_cancel():
+                cancelled.append(fut)
+                return orig_cancel()
+
+            fut.cancel = record_cancel
+            submitted.append(fut)
+            return fut
+
+        def failing_cdp(method, session_id=None, _response_timeout=5.0, **params):
+            if method == "Accessibility.getFullAXTree" and session_id == "owned-session":
+                raise RuntimeError("fatal capture error")
+            time.sleep(0.05)
+            return {"nodes": [], "frameTree": {"frame": {"id": "f", "url": ""}, "childFrames": []}}
+
+        with patch.object(cancel_harness.helpers, "cdp", failing_cdp), patch.object(cancel_tab.ax._pool, "submit", side_effect=tracking_submit):
+            with self.assertRaisesRegex(RuntimeError, "fatal capture error"):
+                cancel_tab.ax._capture()
+
+        self.assertGreaterEqual(len(submitted), 5)
+        for fut in submitted:
+            self.assertIn(fut, cancelled)
+
 
 class ScrollHelper(unittest.TestCase):
     def _make_real_ax_tab(self):
