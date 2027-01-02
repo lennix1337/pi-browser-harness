@@ -374,6 +374,7 @@ class _StreamPayloads:
         while self._bytes > STREAM_PAYLOAD_TAB_BYTES:
             _, (old, field, size) = self._records.popitem(last=False)
             old[field] = ""
+            old["evicted"] = True
             self._bytes -= size
 
     def discard(self, record):
@@ -436,6 +437,7 @@ def apply_websocket_event(entries, event, payloads):
             "timestamp": params.get("timestamp"),
             "payloadData": payload[:STREAM_PAYLOAD_STORE_LIMIT],
             "totalLength": len(payload),
+            "evicted": False,
         }
         entry["frames"].append(frame)
         while len(entry["frames"]) > WS_FRAME_LIMIT:
@@ -453,6 +455,28 @@ def apply_websocket_event(entries, event, payloads):
             payloads.discard(frame)
 
 
+def _sse_stream(entries, rid):
+    return entries.setdefault(rid, {
+        "requestId": rid,
+        "url": "",
+        "state": "open",
+        "status": None,
+        "droppedEvents": 0,
+        "errorMessage": None,
+        "events": deque(),
+    })
+
+
+def _enrich_sse_stream(stream, rid, network_entries):
+    if network_entries is not None:
+        net_entry = network_entries.get(rid)
+        if isinstance(net_entry, dict):
+            if not stream["url"] and isinstance(net_entry.get("url"), str):
+                stream["url"] = net_entry["url"]
+            if stream["status"] is None and net_entry.get("status") is not None:
+                stream["status"] = net_entry["status"]
+
+
 def apply_sse_event(entries, event, next_seq_fn, payloads, network_entries=None):
     method, params = event.get("method", ""), event.get("params") or {}
     rid = str(params.get("requestId", ""))
@@ -462,45 +486,21 @@ def apply_sse_event(entries, event, next_seq_fn, payloads, network_entries=None)
         if params.get("type") != "EventSource" and rid not in entries:
             return
         req = params.get("request") or {}
-        stream = entries.setdefault(rid, {
-            "requestId": rid,
-            "url": "",
-            "status": None,
-            "droppedEvents": 0,
-            "events": deque(),
-        })
+        stream = _sse_stream(entries, rid)
         if isinstance(req.get("url"), str) and req["url"]:
             stream["url"] = req["url"]
     elif method == "Network.responseReceived":
         if params.get("type") != "EventSource" and rid not in entries:
             return
         resp = params.get("response") or {}
-        stream = entries.setdefault(rid, {
-            "requestId": rid,
-            "url": "",
-            "status": None,
-            "droppedEvents": 0,
-            "events": deque(),
-        })
+        stream = _sse_stream(entries, rid)
         if not stream["url"] and isinstance(resp.get("url"), str) and resp["url"]:
             stream["url"] = resp["url"]
         if "status" in resp:
             stream["status"] = resp.get("status")
     elif method == "Network.eventSourceMessageReceived":
-        stream = entries.setdefault(rid, {
-            "requestId": rid,
-            "url": "",
-            "status": None,
-            "droppedEvents": 0,
-            "events": deque(),
-        })
-        if network_entries is not None:
-            net_entry = network_entries.get(rid)
-            if isinstance(net_entry, dict):
-                if not stream["url"] and isinstance(net_entry.get("url"), str):
-                    stream["url"] = net_entry["url"]
-                if stream["status"] is None and net_entry.get("status") is not None:
-                    stream["status"] = net_entry["status"]
+        stream = _sse_stream(entries, rid)
+        _enrich_sse_stream(stream, rid, network_entries)
         raw_data = params.get("data")
         data = raw_data if isinstance(raw_data, str) else ""
         event_name = params.get("eventName")
@@ -512,12 +512,30 @@ def apply_sse_event(entries, event, next_seq_fn, payloads, network_entries=None)
             "timestamp": params.get("timestamp"),
             "data": data[:STREAM_PAYLOAD_STORE_LIMIT],
             "totalLength": len(data),
+            "evicted": False,
         }
         stream["events"].append(message)
         while len(stream["events"]) > SSE_EVENT_LIMIT:
             payloads.discard(stream["events"].popleft())
             stream["droppedEvents"] += 1
         payloads.keep(message, "data")
+    elif method == "Network.loadingFinished":
+        if rid not in entries:
+            return
+        entries[rid]["state"] = "closed"
+    elif method == "Network.loadingFailed":
+        if params.get("type") != "EventSource" and rid not in entries:
+            return
+        stream = _sse_stream(entries, rid)
+        _enrich_sse_stream(stream, rid, network_entries)
+        stream["state"] = "error"
+        raw_err = params.get("errorText")
+        if isinstance(raw_err, str) and raw_err:
+            stream["errorMessage"] = raw_err
+        elif params.get("canceled"):
+            stream["errorMessage"] = "canceled"
+        else:
+            stream["errorMessage"] = "loadingFailed"
     else:
         return
     while len(entries) > SSE_STREAM_LIMIT:
@@ -3177,7 +3195,12 @@ class Tab:
                         apply_sse_event(self.sse_entries, event, self._next_sse_seq, self._stream_payloads, self.network_entries)
                     else:
                         apply_network_event(self.network_entries, event)
-                        if method in ("Network.requestWillBeSent", "Network.responseReceived"):
+                        if method in (
+                            "Network.requestWillBeSent",
+                            "Network.responseReceived",
+                            "Network.loadingFinished",
+                            "Network.loadingFailed",
+                        ):
                             apply_sse_event(self.sse_entries, event, self._next_sse_seq, self._stream_payloads, self.network_entries)
                         rid_str = str(params.get("requestId", ""))
                         entry = self.network_entries.get(rid_str) if rid_str else None
@@ -4144,6 +4167,8 @@ class Tab:
                     "url": entry["url"],
                     "state": entry["state"],
                     "status": entry["status"],
+                    "sentCount": entry["sentCount"],
+                    "receivedCount": entry["receivedCount"],
                     "droppedFrames": entry["droppedFrames"],
                     "errorMessage": entry["errorMessage"],
                 }
@@ -4151,25 +4176,35 @@ class Tab:
                 resp_headers = dict(entry.get("responseHeaders") or {})
                 raw_frames = [dict(frame) for frame in entry["frames"]]
             frames = []
+            total_matched = 0
             for frame in raw_frames:
                 if since is not None and frame["seq"] <= since:
                     continue
                 if direction is not None and frame["direction"] != direction:
                     continue
-                payload = frame["payloadData"][:max_payload]
-                total_len = frame["totalLength"]
-                frames.append({
-                    "seq": frame["seq"],
-                    "direction": frame["direction"],
-                    "opcode": frame["opcode"],
-                    "timestamp": frame["timestamp"],
-                    "payloadData": payload,
-                    "truncated": total_len > len(payload),
-                    "totalLength": total_len,
-                })
-                if len(frames) >= limit:
-                    break
+                total_matched += 1
+                if len(frames) < limit:
+                    payload = frame["payloadData"][:max_payload]
+                    total_len = frame["totalLength"]
+                    evicted = bool(frame.get("evicted", False))
+                    frames.append({
+                        "seq": frame["seq"],
+                        "direction": frame["direction"],
+                        "opcode": frame["opcode"],
+                        "timestamp": frame["timestamp"],
+                        "payloadData": payload,
+                        "truncated": (not evicted) and (total_len > len(payload)),
+                        "evicted": evicted,
+                        "totalLength": total_len,
+                    })
+            has_more = total_matched > len(frames)
+            if has_more:
+                print(
+                    f"[websocket_frames] warning: output truncated (returned={len(frames)}, totalMatched={total_matched}, limit={limit})"
+                )
             snapshot["frames"] = frames
+            snapshot["hasMore"] = has_more
+            snapshot["totalMatched"] = total_matched
             if include_handshake:
                 redact = bool(redact_sensitive)
                 snapshot["requestHeaders"] = _format_headers(req_headers, redact_sensitive=redact)
@@ -4183,6 +4218,7 @@ class Tab:
             limit=STREAM_LIST_DEFAULT_LIMIT,
             since=None,
             max_data=STREAM_PAYLOAD_DEFAULT_LIMIT,
+            include_meta=False,
         ):
             if request_id is not None:
                 _validate_request_id(request_id, "sse_events")
@@ -4191,12 +4227,17 @@ class Tab:
             _validate_body_limit(limit, "limit", "sse_events")
             _validate_optional_since(since, "sse_events")
             _validate_body_limit(max_data, "max_data", "sse_events")
+            if not isinstance(include_meta, bool):
+                raise ValueError("sse_events(include_meta=...) must be a boolean")
             tab.router.pump()
             matched = []
+            stream_summaries = []
             with tab.lock:
                 if request_id is not None:
                     stream = tab.sse_entries.get(request_id)
-                    streams = [stream] if stream is not None else []
+                    if stream is None:
+                        raise ValueError(f"Unknown SSE requestId: {request_id!r}")
+                    streams = [stream]
                 else:
                     streams = list(tab.sse_entries.values())
                 for stream in streams:
@@ -4204,8 +4245,19 @@ class Tab:
                         continue
                     rid = stream["requestId"]
                     url = stream["url"]
+                    state = stream["state"]
                     status = stream["status"]
                     dropped = stream["droppedEvents"]
+                    error_message = stream["errorMessage"]
+                    stream_summaries.append({
+                        "requestId": rid,
+                        "url": url,
+                        "state": state,
+                        "status": status,
+                        "eventCount": len(stream["events"]),
+                        "droppedEvents": dropped,
+                        "errorMessage": error_message,
+                    })
                     for ev in stream["events"]:
                         if since is not None and ev["seq"] <= since:
                             continue
@@ -4213,21 +4265,39 @@ class Tab:
                             continue
                         data = ev["data"][:max_data]
                         total_len = ev["totalLength"]
+                        evicted = bool(ev.get("evicted", False))
                         matched.append({
                             "requestId": rid,
                             "url": url,
+                            "state": state,
                             "status": status,
                             "seq": ev["seq"],
                             "eventName": ev["eventName"],
                             "eventId": ev["eventId"],
                             "timestamp": ev["timestamp"],
                             "data": data,
-                            "truncated": total_len > len(data),
+                            "truncated": (not evicted) and (total_len > len(data)),
+                            "evicted": evicted,
                             "totalLength": total_len,
                             "droppedEvents": dropped,
+                            "errorMessage": error_message,
                         })
             matched.sort(key=lambda item: item["seq"])
-            return matched[:limit]
+            total_matched = len(matched)
+            events = matched[:limit]
+            has_more = total_matched > len(events)
+            if has_more:
+                print(
+                    f"[sse_events] warning: output truncated (returned={len(events)}, totalMatched={total_matched}, limit={limit})"
+                )
+            if include_meta:
+                return {
+                    "events": events,
+                    "hasMore": has_more,
+                    "totalMatched": total_matched,
+                    "streams": stream_summaries,
+                }
+            return events
 
         def dialog(accept=True):
             tab.dialog_accept = bool(accept)

@@ -5384,13 +5384,18 @@ class StreamingTraffic(unittest.TestCase):
             "assert websockets()[0]['state'] == 'open'\n"
             "f_all = websocket_frames('ws-1')\n"
             "assert 'requestHeaders' not in f_all and 'responseHeaders' not in f_all\n"
+            "assert f_all['sentCount'] == 1 and f_all['receivedCount'] == 2\n"
+            "assert f_all['hasMore'] is False and f_all['totalMatched'] == 3\n"
             "assert [f['seq'] for f in f_all['frames']] == [1, 2, 3]\n"
             "assert f_all['frames'][0]['direction'] == 'sent' and f_all['frames'][0]['opcode'] == 1\n"
             "assert f_all['frames'][2]['direction'] == 'received' and f_all['frames'][2]['opcode'] == 2 and f_all['frames'][2]['payloadData'] == '/+8A'\n"
             "f_recv = websocket_frames('ws-1', direction='received', since=1, limit=1, max_payload=4)\n"
             "assert len(f_recv['frames']) == 1\n"
-            "assert f_recv['frames'][0] == {'seq': 2, 'direction': 'received', 'opcode': 1, 'timestamp': 10.3, 'payloadData': '0123', 'truncated': True, 'totalLength': 10}\n"
+            "assert f_recv['hasMore'] is True and f_recv['totalMatched'] == 2\n"
+            "assert f_recv['sentCount'] == 1 and f_recv['receivedCount'] == 2\n"
+            "assert f_recv['frames'][0] == {'seq': 2, 'direction': 'received', 'opcode': 1, 'timestamp': 10.3, 'payloadData': '0123', 'truncated': True, 'evicted': False, 'totalLength': 10}\n"
             "f_next = websocket_frames('ws-1', direction='received', since=2)\n"
+            "assert f_next['hasMore'] is False and f_next['totalMatched'] == 1\n"
             "assert [f['seq'] for f in f_next['frames']] == [3]\n"
             "hs_redacted = websocket_frames('ws-1', include_handshake=True)\n"
             "assert hs_redacted['requestHeaders']['Authorization'] == '[redacted]'\n"
@@ -5410,6 +5415,12 @@ class StreamingTraffic(unittest.TestCase):
             "assert hs_raw['responseHeaders']['Set-Cookie'] == 'ws=1; HttpOnly'"
         )
         self.assertEqual(res["status"], "ok", res.get("error"))
+        self.assertIn("[websocket_frames] warning: output truncated (returned=1, totalMatched=2, limit=1)", res["output"])
+
+        # No warning when result fits within limit
+        no_warn = tab.run("f = websocket_frames('ws-1', limit=10)\nassert f['hasMore'] is False and f['totalMatched'] == 3")
+        self.assertEqual(no_warn["status"], "ok", no_warn.get("error"))
+        self.assertNotIn("[websocket_frames] warning:", no_warn["output"])
 
         # Error transition
         harness.events.append({
@@ -5494,12 +5505,31 @@ class StreamingTraffic(unittest.TestCase):
             "assert sse_events(request_id='sse-1')[0]['data'] == 'Hello world'\n"
             "by_url = sse_events(urlContains='/api/stream', event_name='delta', since=1, max_data=4)\n"
             "assert len(by_url) == 1\n"
-            "assert by_url[0] == {'requestId': 'sse-1', 'url': 'https://ai.example/api/stream', 'status': 200, 'seq': 3, 'eventName': 'delta', 'eventId': 'e2', 'timestamp': 2.0, 'data': '0123', 'truncated': True, 'totalLength': 10, 'droppedEvents': 0}\n"
+            "assert by_url[0] == {'requestId': 'sse-1', 'url': 'https://ai.example/api/stream', 'state': 'open', 'status': 200, 'seq': 3, 'eventName': 'delta', 'eventId': 'e2', 'timestamp': 2.0, 'data': '0123', 'truncated': True, 'evicted': False, 'totalLength': 10, 'droppedEvents': 0, 'errorMessage': None}\n"
             "by_limit = sse_events(limit=2)\n"
-            "assert [e['seq'] for e in by_limit] == [1, 2]\n"
-            "assert sse_events(request_id='missing') == []"
+            "assert isinstance(by_limit, list) and [e['seq'] for e in by_limit] == [1, 2]\n"
+            "meta = sse_events(limit=2, include_meta=True)\n"
+            "assert isinstance(meta, dict)\n"
+            "assert [e['seq'] for e in meta['events']] == [1, 2]\n"
+            "assert meta['hasMore'] is True and meta['totalMatched'] == 3\n"
+            "assert len(meta['streams']) == 2\n"
+            "assert meta['streams'][0] == {'requestId': 'sse-1', 'url': 'https://ai.example/api/stream', 'state': 'open', 'status': 200, 'eventCount': 2, 'droppedEvents': 0, 'errorMessage': None}\n"
+            "meta['streams'][0]['state'] = 'mutated'\n"
+            "assert sse_events(request_id='sse-1', include_meta=True)['streams'][0]['state'] == 'open'"
         )
         self.assertEqual(res["status"], "ok", res.get("error"))
+        self.assertIn("[sse_events] warning: output truncated (returned=2, totalMatched=3, limit=2)", res["output"])
+
+        # No warning when all matched events fit within limit
+        no_warn = tab.run("m = sse_events(limit=10, include_meta=True)\nassert m['hasMore'] is False and m['totalMatched'] == 3")
+        self.assertEqual(no_warn["status"], "ok", no_warn.get("error"))
+        self.assertNotIn("[sse_events] warning:", no_warn["output"])
+
+        # Explicit unknown request_id raises ValueError
+        missing = tab.run("sse_events(request_id='missing')")
+        self.assertEqual(missing["status"], "error")
+        self.assertIn("ValueError", missing["error"])
+        self.assertIn("Unknown SSE requestId", missing["error"])
 
     def test_streaming_ring_buffers_and_http_eviction_isolation(self):
         harness, router, tab = make_tab(self)
@@ -5612,6 +5642,8 @@ class StreamingTraffic(unittest.TestCase):
             "assert websocket_frames('ws-child')['frames'][0]['payloadData'] == 'from-iframe'\n"
             "ev = sse_events(urlContains='iframe.example')\n"
             "assert len(ev) == 1 and ev[0]['data'] == 'iframe-sse'\n"
+            "meta = sse_events(urlContains='iframe.example', include_meta=True)\n"
+            "assert meta['totalMatched'] == 1 and meta['hasMore'] is False and len(meta['streams']) == 1\n"
             "1/0"
         )
         self.assertEqual(ro["status"], "error", "streaming helpers are read-only and must not set tab.effect")
@@ -5634,6 +5666,7 @@ class StreamingTraffic(unittest.TestCase):
             "websocket_frames('ws-main', max_payload=False)",
             "sse_events(request_id='')",
             "sse_events(request_id=42)",
+            "sse_events(request_id='missing')",
             "sse_events(urlContains='')",
             "sse_events(event_name='')",
             "sse_events(limit=0)",
@@ -5642,6 +5675,8 @@ class StreamingTraffic(unittest.TestCase):
             "sse_events(since=False)",
             "sse_events(max_data=0)",
             "sse_events(max_data=True)",
+            "sse_events(include_meta='yes')",
+            "sse_events(include_meta=1)",
         ]
         for expr in invalid_exprs:
             with self.subTest(expr=expr):
@@ -5684,6 +5719,160 @@ class StreamingTraffic(unittest.TestCase):
         self.assertEqual(tab.last_net, baseline_last_net)
         self.assertEqual(tab.inflight, {})
         self.assertGreaterEqual(counter[0], 1)
+
+    def test_stream_payload_eviction_sets_evicted_and_not_truncated(self):
+        harness, router, tab = make_tab(self)
+        # Budget fits ~1 payload of 400 chars (sys.getsizeof("a" * 400) ~ 449 bytes) but not 2
+        with patch.object(repl, "STREAM_PAYLOAD_TAB_BYTES", 600):
+            harness.events = [
+                {
+                    "method": "Network.webSocketCreated",
+                    "session_id": "owned-session",
+                    "params": {"requestId": "ws-evict", "url": "wss://x/ws"},
+                },
+                {
+                    "method": "Network.webSocketFrameReceived",
+                    "session_id": "owned-session",
+                    "params": {"requestId": "ws-evict", "timestamp": 1.0, "response": {"opcode": 1, "payloadData": "W" * 400}},
+                },
+                {
+                    "method": "Network.requestWillBeSent",
+                    "session_id": "owned-session",
+                    "params": {"requestId": "sse-evict", "type": "EventSource", "request": {"method": "GET", "url": "https://x/sse"}},
+                },
+                {
+                    "method": "Network.eventSourceMessageReceived",
+                    "session_id": "owned-session",
+                    "params": {"requestId": "sse-evict", "timestamp": 2.0, "eventName": "msg", "eventId": "1", "data": "S" * 400},
+                },
+                {
+                    "method": "Network.webSocketFrameSent",
+                    "session_id": "owned-session",
+                    "params": {"requestId": "ws-evict", "timestamp": 3.0, "response": {"opcode": 1, "payloadData": "N" * 400}},
+                },
+            ]
+            router.pump()
+
+            res = tab.run(
+                "wf = websocket_frames('ws-evict', max_payload=100)\n"
+                "assert len(wf['frames']) == 2\n"
+                "old_ws, new_ws = wf['frames']\n"
+                "assert old_ws['evicted'] is True and old_ws['truncated'] is False\n"
+                "assert old_ws['payloadData'] == '' and old_ws['totalLength'] == 400\n"
+                "assert new_ws['evicted'] is False and new_ws['truncated'] is True\n"
+                "assert new_ws['payloadData'] == 'N' * 100 and new_ws['totalLength'] == 400\n"
+                "wf_full = websocket_frames('ws-evict', max_payload=1000)\n"
+                "assert wf_full['frames'][1]['evicted'] is False and wf_full['frames'][1]['truncated'] is False\n"
+                "assert wf_full['frames'][1]['payloadData'] == 'N' * 400\n"
+                "se = sse_events(request_id='sse-evict', max_data=100)\n"
+                "assert len(se) == 1\n"
+                "assert se[0]['evicted'] is True and se[0]['truncated'] is False\n"
+                "assert se[0]['data'] == '' and se[0]['totalLength'] == 400"
+            )
+            self.assertEqual(res["status"], "ok", res.get("error"))
+
+            # Push a new SSE event to verify retained vs clipped SSE payload
+            harness.events.append({
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-evict", "timestamp": 4.0, "eventName": "msg", "eventId": "2", "data": "Z" * 400},
+            })
+            res2 = tab.run(
+                "se_clipped = sse_events(request_id='sse-evict', max_data=50)\n"
+                "assert se_clipped[1]['evicted'] is False and se_clipped[1]['truncated'] is True\n"
+                "assert se_clipped[1]['data'] == 'Z' * 50 and se_clipped[1]['totalLength'] == 400\n"
+                "se_full = sse_events(request_id='sse-evict', max_data=1000)\n"
+                "assert se_full[1]['evicted'] is False and se_full[1]['truncated'] is False\n"
+                "assert se_full[1]['data'] == 'Z' * 400"
+            )
+            self.assertEqual(res2["status"], "ok", res2.get("error"))
+
+    def test_sse_lifecycle_loading_finished_and_loading_failed(self):
+        harness, router, tab = make_tab(self)
+        harness.events = [
+            # Non-EventSource requests must not create SSE entries on finish or fail
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {"requestId": "http-1", "type": "Fetch", "request": {"method": "GET", "url": "https://x/api"}},
+            },
+            {
+                "method": "Network.loadingFinished",
+                "session_id": "owned-session",
+                "params": {"requestId": "http-1", "timestamp": 1.0, "encodedDataLength": 12},
+            },
+            {
+                "method": "Network.loadingFailed",
+                "session_id": "owned-session",
+                "params": {"requestId": "http-2", "type": "Fetch", "timestamp": 1.1, "errorText": "net::ERR_FAILED"},
+            },
+            # SSE stream 1: receives a message, then closes cleanly via loadingFinished
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-close", "type": "EventSource", "request": {"method": "GET", "url": "https://x/sse/close"}},
+            },
+            {
+                "method": "Network.responseReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-close", "type": "EventSource", "response": {"url": "https://x/sse/close", "status": 200}},
+            },
+            {
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-close", "timestamp": 2.0, "eventName": "done", "eventId": "1", "data": "bye"},
+            },
+            {
+                "method": "Network.loadingFinished",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-close", "timestamp": 2.5, "encodedDataLength": 42},
+            },
+            # SSE stream 2: receives a message, then fails via loadingFailed
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-err", "type": "EventSource", "request": {"method": "GET", "url": "https://x/sse/err"}},
+            },
+            {
+                "method": "Network.eventSourceMessageReceived",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-err", "timestamp": 3.0, "eventName": "delta", "eventId": "2", "data": "partial"},
+            },
+            {
+                "method": "Network.loadingFailed",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-err", "type": "EventSource", "timestamp": 3.5, "errorText": "net::ERR_CONNECTION_RESET"},
+            },
+            # SSE stream 3: fails before any message (canceled with empty errorText)
+            {
+                "method": "Network.requestWillBeSent",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-early-fail", "type": "EventSource", "request": {"method": "GET", "url": "https://x/sse/early"}},
+            },
+            {
+                "method": "Network.loadingFailed",
+                "session_id": "owned-session",
+                "params": {"requestId": "sse-early-fail", "type": "EventSource", "timestamp": 4.0, "errorText": "", "canceled": True},
+            },
+        ]
+        router.pump()
+
+        res = tab.run(
+            "meta = sse_events(include_meta=True)\n"
+            "by_id = {s['requestId']: s for s in meta['streams']}\n"
+            "assert set(by_id) == {'sse-close', 'sse-err', 'sse-early-fail'}\n"
+            "assert by_id['sse-close'] == {'requestId': 'sse-close', 'url': 'https://x/sse/close', 'state': 'closed', 'status': 200, 'eventCount': 1, 'droppedEvents': 0, 'errorMessage': None}\n"
+            "assert by_id['sse-err'] == {'requestId': 'sse-err', 'url': 'https://x/sse/err', 'state': 'error', 'status': None, 'eventCount': 1, 'droppedEvents': 0, 'errorMessage': 'net::ERR_CONNECTION_RESET'}\n"
+            "assert by_id['sse-early-fail'] == {'requestId': 'sse-early-fail', 'url': 'https://x/sse/early', 'state': 'error', 'status': None, 'eventCount': 0, 'droppedEvents': 0, 'errorMessage': 'canceled'}\n"
+            "close_evs = sse_events(request_id='sse-close')\n"
+            "assert len(close_evs) == 1 and close_evs[0]['state'] == 'closed' and close_evs[0]['errorMessage'] is None\n"
+            "err_evs = sse_events(request_id='sse-err')\n"
+            "assert len(err_evs) == 1 and err_evs[0]['state'] == 'error' and err_evs[0]['errorMessage'] == 'net::ERR_CONNECTION_RESET'\n"
+            "early = sse_events(request_id='sse-early-fail', include_meta=True)\n"
+            "assert early['events'] == [] and early['totalMatched'] == 0 and early['hasMore'] is False\n"
+            "assert early['streams'][0]['state'] == 'error' and early['streams'][0]['errorMessage'] == 'canceled'"
+        )
+        self.assertEqual(res["status"], "ok", res.get("error"))
 
 
 if __name__ == "__main__":
