@@ -2346,33 +2346,39 @@ class _TabAxHelpers(ax.AxHelpers):
                 main_ft_fut = self._pool.submit(self.cdp, "Page.getFrameTree")
         raise AssertionError("unreachable")
 
-    def _capture(self):
-        children, oopif_target_ids = self._prep_capture()
+    def _capture_waves(self, children, oopif_target_ids, pending_futs):
         captured_sids = set()
         main_ax_fut = self._pool.submit(self.cdp, "Accessibility.getFullAXTree")
         main_ft_fut = self._pool.submit(self.cdp, "Page.getFrameTree")
+        pending_futs.extend((main_ax_fut, main_ft_fut))
         child_wave1 = self._submit_child_wave1(children, captured_sids)
-        pending_futs = [main_ax_fut, main_ft_fut] + [
-            f for _, _, ax_f, ft_f, vis_f in child_wave1 for f in (ax_f, ft_f, vis_f)
-        ]
+        pending_futs.extend(f for _, _, ax_f, ft_f, vis_f in child_wave1 for f in (ax_f, ft_f, vis_f))
+
+        main_nodes, main_sub_futs = self._resolve_main_wave1_and_submit_wave2(main_ax_fut, main_ft_fut, oopif_target_ids)
+        pending_futs.extend(main_sub_futs)
+        child_wave2 = self._collect_child_wave1_and_submit_wave2(child_wave1)
+        pending_futs.extend(f for _, sub_futs in child_wave2 for f in sub_futs)
+
+        mapped = [f for f in (fut.result() for fut in main_sub_futs) if f is not None]
+        main_frames = [{"url": "", "nodes": main_nodes, "session_id": None}, *mapped]
+        child_frames = self._finish_child_wave2(child_wave2)
+
+        while True:
+            pending_children = [c for c in self._child_sessions() if c["session_id"] not in captured_sids]
+            if not pending_children:
+                break
+            batch_wave1 = self._submit_child_wave1(pending_children, captured_sids)
+            pending_futs.extend(f for _, _, ax_f, ft_f, vis_f in batch_wave1 for f in (ax_f, ft_f, vis_f))
+            batch_wave2 = self._collect_child_wave1_and_submit_wave2(batch_wave1)
+            pending_futs.extend(f for _, sub_futs in batch_wave2 for f in sub_futs)
+            child_frames.extend(self._finish_child_wave2(batch_wave2))
+        return [*main_frames, *child_frames]
+
+    def _capture(self):
+        children, oopif_target_ids = self._prep_capture()
+        pending_futs = []
         try:
-            main_nodes, main_sub_futs = self._resolve_main_wave1_and_submit_wave2(main_ax_fut, main_ft_fut, oopif_target_ids)
-            child_wave2 = self._collect_child_wave1_and_submit_wave2(child_wave1)
-            pending_futs.extend(main_sub_futs)
-            pending_futs.extend(f for _, sub_futs in child_wave2 for f in sub_futs)
-
-            mapped = [f for f in (fut.result() for fut in main_sub_futs) if f is not None]
-            main_frames = [{"url": "", "nodes": main_nodes, "session_id": None}, *mapped]
-            child_frames = self._finish_child_wave2(child_wave2)
-
-            while True:
-                pending_children = [c for c in self._child_sessions() if c["session_id"] not in captured_sids]
-                if not pending_children:
-                    break
-                batch_wave1 = self._submit_child_wave1(pending_children, captured_sids)
-                batch_wave2 = self._collect_child_wave1_and_submit_wave2(batch_wave1)
-                child_frames.extend(self._finish_child_wave2(batch_wave2))
-            return [*main_frames, *child_frames]
+            return self._capture_waves(children, oopif_target_ids, pending_futs)
         except BaseException:
             for fut in pending_futs:
                 fut.cancel()
@@ -2429,47 +2435,20 @@ class _TabAxHelpers(ax.AxHelpers):
         pending_futs = []
         try:
             if custom_capture:
-                info_fut = None if probe else self._pool.submit(self._info)
-                visible_fut = self._pool.submit(self._visible_text)
-                post_settle_fut = self._pool.submit(post_settle) if post_settle is not None else None
-                file_id_futs = self._submit_file_input_ids(self._child_sessions()) if need_files else []
-                pending_futs = [f for f in (info_fut, visible_fut, post_settle_fut) if f is not None] + [f for _, _, f in file_id_futs]
-                frames = self._capture()
+                children = self._child_sessions() if need_files else []
+                oopif_target_ids = None
             else:
                 children, oopif_target_ids = self._prep_capture()
-                captured_sids = set()
-                main_ax_fut = self._pool.submit(self.cdp, "Accessibility.getFullAXTree")
-                main_ft_fut = self._pool.submit(self.cdp, "Page.getFrameTree")
-                info_fut = None if probe else self._pool.submit(self._info)
-                visible_fut = self._pool.submit(self._visible_text)
-                post_settle_fut = self._pool.submit(post_settle) if post_settle is not None else None
-                file_id_futs = self._submit_file_input_ids(children) if need_files else []
-                child_wave1 = self._submit_child_wave1(children, captured_sids)
-                pending_futs = (
-                    [main_ax_fut, main_ft_fut]
-                    + [f for f in (info_fut, visible_fut, post_settle_fut) if f is not None]
-                    + [f for _, _, f in file_id_futs]
-                    + [f for _, _, ax_f, ft_f, vis_f in child_wave1 for f in (ax_f, ft_f, vis_f)]
-                )
-
-                main_nodes, main_sub_futs = self._resolve_main_wave1_and_submit_wave2(main_ax_fut, main_ft_fut, oopif_target_ids)
-                child_wave2 = self._collect_child_wave1_and_submit_wave2(child_wave1)
-                pending_futs.extend(main_sub_futs)
-                pending_futs.extend(f for _, sub_futs in child_wave2 for f in sub_futs)
-
-                mapped = [f for f in (fut.result() for fut in main_sub_futs) if f is not None]
-                main_frames = [{"url": "", "nodes": main_nodes, "session_id": None}, *mapped]
-                child_frames = self._finish_child_wave2(child_wave2)
-
-                while True:
-                    pending_children = [c for c in self._child_sessions() if c["session_id"] not in captured_sids]
-                    if not pending_children:
-                        break
-                    batch_wave1 = self._submit_child_wave1(pending_children, captured_sids)
-                    batch_wave2 = self._collect_child_wave1_and_submit_wave2(batch_wave1)
-                    child_frames.extend(self._finish_child_wave2(batch_wave2))
-
-                frames = [*main_frames, *child_frames]
+            info_fut = None if probe else self._pool.submit(self._info)
+            visible_fut = self._pool.submit(self._visible_text)
+            post_settle_fut = self._pool.submit(post_settle) if post_settle is not None else None
+            pending_futs.extend(f for f in (info_fut, visible_fut, post_settle_fut) if f is not None)
+            file_id_futs = self._submit_file_input_ids(children) if need_files else []
+            pending_futs.extend(f for _, _, f in file_id_futs)
+            if custom_capture:
+                frames = self._capture()
+            else:
+                frames = self._capture_waves(children, oopif_target_ids, pending_futs)
 
             info = probe or info_fut.result()
             url = info.get("url") if isinstance(info, dict) else ""
